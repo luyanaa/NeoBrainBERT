@@ -44,6 +44,14 @@ __all__ = ["StreamConsumer", "StreamStateError"]
 class StreamStateError(RuntimeError):
     """Checkpointed stream state contradicts the (monotonic) cache."""
 
+class StreamEOF(Exception):
+    """The producer declared the finite corpus fully consumed (P0-5).
+
+    Raised by the trainer AFTER the final checkpoint is saved: catching it
+    ends the training loop cleanly instead of replay-padding data the
+    exposure accounting already counts.
+    """
+
 
 class StreamConsumer:
     """Trainer-side consumer of a streaming shard cache.
@@ -103,7 +111,19 @@ class StreamConsumer:
         if self.starvation_after_limit not in ("wait", "stop"):
             raise ValueError("starvation after_limit must be 'wait' or 'stop'")
         self.starvation_poll_seconds = float(stv.get("poll_seconds", 30.0))
+        # Wait bounds (P0-5): unbounded starvation waits turn capacity
+        # misconfigurations into silent hangs, and a dead producer is
+        # indistinguishable from a slow one without the heartbeat.
+        self.max_starvation_wait_seconds = float(
+            stv.get("max_wait_seconds", 2 * 3600.0)
+        )
+        self.producer_heartbeat_timeout = float(
+            stv.get("producer_heartbeat_timeout", 900.0)
+        )
         self._replay_count = 0
+        # Explicit stream state (P0-5): training | starved | eof | stop | error.
+        self.state = "training"
+        self._terminal_decision: Optional[Dict[str, Any]] = None
 
         # cycle = sampler epoch over the current generation's plan.
         self.cycle = 0
@@ -240,95 +260,262 @@ class StreamConsumer:
     # ------------------------------------------------------------------
     # generation cycling
 
-    def cycle_end(self, global_step: int) -> bool:
-        """Handle the end of one sampling cycle.  Returns True if the loader changed.
+    def _producer_status(self) -> Dict[str, Any]:
+        """Best-effort read of the producer's state file (P0-5).
 
-        Tries to advance to the next complete generation.  On starvation the
-        default policy replays the current generation with a fresh plan; with
-        ``strict_determinism`` a :class:`GenerationStarvationError` propagates
-        (training must halt rather than silently duplicate data).
+        Returns ``{"finished": bool, "heartbeat_at": float|None,
+        "alive": bool|None}`` — ``alive`` is None when no heartbeat was ever
+        written (producer not started yet) rather than False, since startup
+        and death must be distinguishable.
         """
-        advanced_to: Optional[int] = None
+        path = self.cache.root_dir / "producer_state.json"
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"finished": False, "heartbeat_at": None, "alive": None}
+        hb = state.get("heartbeat_at")
+        alive = None
+        if hb is not None:
+            alive = (time.time() - float(hb)) < self.producer_heartbeat_timeout
+        return {
+            "finished": bool(state.get("finished", False)),
+            "heartbeat_at": hb,
+            "alive": alive,
+        }
+
+    def decide_cycle_end(self, global_step: int) -> Dict[str, Any]:
+        """The starvation state machine (P0-5).  Runs on the deciding rank
+        only — under distributed training its result must be broadcast and
+        applied uniformly, or the ranks diverge (or deadlock on a raise).
+
+        Returns a decision dict with ``action`` in
+        ``advance | replay | eof | stop | error`` plus context fields.
+        Terminal states are sticky: once eof/error is decided it never
+        re-decides, because data already consumed cannot be unconsumed.
+        """
+        if self._terminal_decision is not None:
+            return dict(self._terminal_decision)
+
+        view = self.cache.try_advance(strict_determinism=self.strict_determinism)
+        if view is not None:
+            return {"action": "advance", "generation": self.cache.current_generation}
+
+        producer = self._producer_status()
+        if producer["finished"]:
+            # EOF: the corpus is finite and fully produced.  Any further
+            # replay double-counts data the campaign already consumed — no
+            # policy may override this.
+            self._terminal_decision = {
+                "action": "eof",
+                "generation": int(self.generation),
+                "step": int(global_step),
+            }
+            return dict(self._terminal_decision)
+        if producer["alive"] is False:
+            self._terminal_decision = {
+                "action": "error",
+                "reason": (
+                    f"producer heartbeat stale: last beat "
+                    f"{time.time() - float(producer['heartbeat_at']):.0f}s ago "
+                    f"(timeout {self.producer_heartbeat_timeout}s) and corpus "
+                    "unfinished — waiting would hang forever"
+                ),
+                "generation": int(self.generation),
+                "step": int(global_step),
+            }
+            return dict(self._terminal_decision)
+
+        self._replay_count += 1
+        if self.starvation_policy == "stop":
+            return {
+                "action": "stop",
+                "reason": f"generation {self.generation}: starvation policy 'stop'",
+                "generation": int(self.generation),
+                "step": int(global_step),
+            }
+        must_wait = self.starvation_policy == "wait" or (
+            self.starvation_policy == "bounded_replay"
+            and self._replay_count > self.starvation_max_replay
+        )
+        if must_wait:
+            after = (
+                self.starvation_after_limit
+                if self.starvation_policy == "bounded_replay"
+                else "wait"
+            )
+            if after == "stop":
+                return {
+                    "action": "stop",
+                    "reason": (
+                        f"generation {self.generation}: replay limit "
+                        f"{self.starvation_max_replay} exceeded — halting per policy"
+                    ),
+                    "generation": int(self.generation),
+                    "step": int(global_step),
+                }
+            # Wait: block-poll, bounded, for the next complete generation.
+            # Correct whenever the producer is merely slow — replay would
+            # silently inflate sample exposures.  EOF and producer death are
+            # re-checked on every poll: the wait must end with the stream,
+            # not with the wall clock alone.
+            waited = 0.0
+            while True:
+                view = self.cache.try_advance(strict_determinism=False)
+                if view is not None:
+                    return {
+                        "action": "advance",
+                        "generation": self.cache.current_generation,
+                        "waited_seconds": round(waited, 3),
+                    }
+                producer = self._producer_status()
+                if producer["finished"]:
+                    self._terminal_decision = {
+                        "action": "eof",
+                        "generation": int(self.generation),
+                        "step": int(global_step),
+                        "waited_seconds": round(waited, 3),
+                    }
+                    return dict(self._terminal_decision)
+                if producer["alive"] is False:
+                    self._terminal_decision = {
+                        "action": "error",
+                        "reason": (
+                            "producer heartbeat stale during starvation wait "
+                            f"({time.time() - float(producer['heartbeat_at']):.0f}s "
+                            f"> {self.producer_heartbeat_timeout}s)"
+                        ),
+                        "generation": int(self.generation),
+                        "step": int(global_step),
+                        "waited_seconds": round(waited, 3),
+                    }
+                    return dict(self._terminal_decision)
+                if waited >= self.max_starvation_wait_seconds:
+                    self._terminal_decision = {
+                        "action": "error",
+                        "reason": (
+                            f"starvation wait exceeded "
+                            f"{self.max_starvation_wait_seconds}s with a live, "
+                            "unfinished producer: capacity or throughput "
+                            "misconfiguration — investigate instead of padding"
+                        ),
+                        "generation": int(self.generation),
+                        "step": int(global_step),
+                        "waited_seconds": round(waited, 3),
+                    }
+                    return dict(self._terminal_decision)
+                time.sleep(self.starvation_poll_seconds)
+                waited += self.starvation_poll_seconds
+
+        return {"action": "replay", "generation": int(self.generation)}
+
+    def apply_cycle_decision(self, decision: Mapping[str, Any], global_step: int) -> bool:
+        """Apply a (possibly broadcast) cycle-end decision.  Every rank runs
+        the same path so loader state, ledger and checkpoint coordinates
+        cannot diverge.  Returns True iff the loader changed (an advance).
+        Never raises for terminal states — the trainer checkpoints first and
+        inspects :attr:`state` instead.
+        """
+        action = decision["action"]
+
+        if action == "advance":
+            target = int(decision["generation"])
+            if target == self.generation and self._loader is not None:
+                return False
+            previous = self.generation
+            self.generation = target
+            self.cycle = 0
+            self.step_offset = 0
+            self._replay_count = 0
+            self.state = "training"
+            event: Dict[str, Any] = {
+                "event": "advance",
+                "step": int(global_step),
+                "from_generation": previous,
+                "to_generation": self.generation,
+            }
+            if "waited_seconds" in decision:
+                event["waited_seconds"] = decision["waited_seconds"]
+            self._append_ledger(event)
+            self.open()
+            return True
+
+        if action == "replay":
+            self.cycle += 1
+            self.step_offset = 0
+            self.state = "starved"
+            self._append_ledger(
+                {
+                    "event": "replay",
+                    "step": int(global_step),
+                    "generation": self.generation,
+                    "cycle": self.cycle,
+                    "replay_count": self._replay_count if self.manages_cache else None,
+                }
+            )
+            # Same generation, new cycle: the sampler plan depends on
+            # (seed, epoch) so a fresh epoch index yields a fresh permutation
+            # over the same pool.
+            if self._sampler is not None:
+                self._sampler.set_epoch(self.cycle)
+                self._sampler.set_step_offset(0)
+            return False
+
+        # Terminal states — eof / stop / error.  Sticky on every rank; an
+        # already-terminal consumer applying the same decision again is a
+        # no-op rather than a second ledger row.
+        already_terminal = self.state in ("eof", "error", "stop")
+        self.state = action if action in ("eof", "error") else "stop"
+        self._terminal_decision = dict(decision)
+        if not already_terminal:
+            self._append_ledger(
+                {
+                    "event": f"stream_{action}",
+                    "step": int(global_step),
+                    "generation": self.generation,
+                    "reason": decision.get("reason"),
+                    "waited_seconds": decision.get("waited_seconds"),
+                }
+            )
+        return False
+
+    def cycle_end(self, global_step: int) -> bool:
+        """Single-process convenience: decide + apply.  Under distributed
+        training the trainer must instead broadcast :meth:`decide_cycle_end`'s
+        result from the deciding rank and run :meth:`apply_cycle_decision` on
+        every rank.  Raises :class:`GenerationStarvationError` for terminal
+        stop/error decisions — single-process runs have no checkpoint
+        coordination to preserve, and the exception is the honest halt.
+        """
         if self.manages_cache:
-            view = self.cache.try_advance(strict_determinism=self.strict_determinism)
-            advanced_to = self.cache.current_generation if view is not None else None
+            decision = self.decide_cycle_end(global_step)
         else:
             # Non-managing ranks follow the cache state mutated by rank 0.
             current = self.cache.current_generation
             if current != self.generation:
-                advanced_to = current
-
-        if advanced_to is None and self.manages_cache:
-            # Starvation policy.  strict_determinism already raised inside
-            # try_advance; what remains is the configurable ladder.
-            self._replay_count += 1
-            if self.starvation_policy == "stop":
-                raise GenerationStarvationError(
-                    f"generation {self.generation}: starvation policy 'stop' — "
-                    "checkpoint and halt instead of replaying data"
+                decision = {"action": "advance", "generation": current}
+            elif self.state in ("eof", "error", "stop"):
+                decision = dict(self._terminal_decision or {"action": self.state})
+            else:
+                self.cycle += 1
+                self.step_offset = 0
+                self._append_ledger(
+                    {
+                        "event": "cycle_end",
+                        "step": int(global_step),
+                        "generation": self.generation,
+                        "cycle": self.cycle,
+                    }
                 )
-            if self.starvation_policy == "wait" or (
-                self.starvation_policy == "bounded_replay"
-                and self._replay_count > self.starvation_max_replay
-            ):
-                after = self.starvation_after_limit if self.starvation_policy == "bounded_replay" else "wait"
-                if after == "stop":
-                    raise GenerationStarvationError(
-                        f"generation {self.generation}: replay limit "
-                        f"{self.starvation_max_replay} exceeded — halting per policy"
-                    )
-                # Wait: block-poll for the next complete generation.  This is
-                # the correct behavior whenever the producer is merely slow —
-                # replay would silently inflate sample exposures.
-                waited = 0.0
-                while advanced_to is None:
-                    view = self.cache.try_advance(strict_determinism=False)
-                    if view is not None:
-                        advanced_to = self.cache.current_generation
-                        self._append_ledger(
-                            {
-                                "event": "starvation_wait",
-                                "step": int(global_step),
-                                "generation": self.generation,
-                                "waited_seconds": round(waited, 3),
-                            }
-                        )
-                        break
-                    time.sleep(self.starvation_poll_seconds)
-                    waited += self.starvation_poll_seconds
-
-        self.cycle += 1
-        self.step_offset = 0
-        if advanced_to is not None and advanced_to != self.generation:
-            previous = self.generation
-            self.generation = int(advanced_to)
-            self.cycle = 0
-            self._replay_count = 0
-            self._append_ledger(
-                {
-                    "event": "advance",
-                    "step": int(global_step),
-                    "from_generation": previous,
-                    "to_generation": self.generation,
-                }
+                if self._sampler is not None:
+                    self._sampler.set_epoch(self.cycle)
+                    self._sampler.set_step_offset(0)
+                return False
+        changed = self.apply_cycle_decision(decision, global_step)
+        if decision["action"] in ("stop", "error"):
+            raise GenerationStarvationError(
+                decision.get("reason") or f"stream terminal state: {decision['action']}"
             )
-            self.open()
-            return True
-
-        self._append_ledger(
-            {
-                "event": "replay" if self.manages_cache else "cycle_end",
-                "step": int(global_step),
-                "generation": self.generation,
-                "cycle": self.cycle,
-            }
-        )
-        # Same generation, new cycle: the sampler plan depends on (seed, epoch)
-        # so a fresh epoch index yields a fresh permutation over the same pool.
-        if self._sampler is not None:
-            self._sampler.set_epoch(self.cycle)
-            self._sampler.set_step_offset(0)
-        return False
+        return changed
 
     # ------------------------------------------------------------------
     # checkpointing
@@ -340,6 +527,11 @@ class StreamConsumer:
             "step_offset": int(self.step_offset),
             "seed": int(self.seed),
             "strict_determinism": bool(self.strict_determinism),
+            # P0-5: replay exposure and stream state must survive checkpoints —
+            # the bounded-replay ladder and terminal-state stickiness are
+            # usage accounting, not ephemera.
+            "replay_count": int(self._replay_count),
+            "stream_state": str(self.state),
         }
 
     def load_state_dict(self, state: Mapping[str, Any], *, global_step: int = 0) -> None:
@@ -352,6 +544,16 @@ class StreamConsumer:
         generation = int(state["generation"])
         self.cycle = int(state.get("cycle", 0))
         self.step_offset = int(state.get("step_offset", 0))
+        self._replay_count = int(state.get("replay_count", 0))
+        restored_state = str(state.get("stream_state", "training"))
+        if restored_state in ("eof", "error", "stop"):
+            # Terminal stream states are sticky across restarts: the data is
+            # gone or the producer is dead — resuming into silent replay
+            # would falsify the exposure accounting the checkpoint preserved.
+            self.state = restored_state
+            self._terminal_decision = {"action": restored_state}
+        else:
+            self.state = "training" if restored_state == "training" else "starved"
         cache_generation = self.cache.current_generation
 
         if cache_generation > generation:

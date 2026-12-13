@@ -9,6 +9,7 @@ bounded-replay starvation semantics.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 
@@ -214,6 +215,16 @@ def test_bounded_replay_starvation(tmp_path):
         tmp_path, 1 / 60, generation_target_hours=100.0, val_target_hours=100.0
     )
     _run_producer(config)
+
+    # P0-5: EOF overrides every starvation policy — replay padding applies
+    # only while the producer is unfinished.  Rewrite the state file as an
+    # in-progress producer (fresh heartbeat) so the bounded_replay ladder,
+    # not EOF, is what this test exercises.
+    state_path = tmp_path / "cache" / "producer_state.json"
+    state = json.loads(state_path.read_text())
+    state.pop("finished", None)
+    state["heartbeat_at"] = time.time()
+    state_path.write_text(json.dumps(state))
 
     from neobert.eeg.pipeline import EEGDataConfig
 

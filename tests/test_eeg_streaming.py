@@ -16,7 +16,7 @@ import torch
 from accelerate import Accelerator
 from accelerate.utils import ProjectConfiguration
 
-from neobert.eeg.cache import ShardCache
+from neobert.eeg.cache import GenerationStarvationError, ShardCache
 from neobert.eeg.pipeline import EEGDataConfig, run_pretraining
 from neobert.eeg.producer import Producer
 from neobert.eeg.streaming import StreamConsumer, StreamStateError
@@ -205,12 +205,26 @@ def test_generation_jump_on_resume(tmp_path):
     resumed_cache.close()
 
 
+def _mark_producer_unfinished(tmp_path):
+    """P0-5: replay padding applies only while the producer is unfinished —
+    rewrite the state file as an in-progress producer (fresh heartbeat, no
+    finished flag) so starvation exercises the replay ladder rather than EOF."""
+    state_path = tmp_path / "cache" / "producer_state.json"
+    state = json.loads(state_path.read_text())
+    state.pop("finished", None)
+    state["heartbeat_at"] = time.time()
+    state_path.write_text(json.dumps(state))
+
+
 def test_cycle_end_replay_padding_and_events(tmp_path):
-    """Exhausting the finite stream: try_advance returns starvation -> the
-    consumer replays the current generation with a fresh permutation and
-    logs replay events; the loader object is unchanged on replay."""
+    """Exhausting the stream while the producer is still running: try_advance
+    returns starvation -> the consumer replays the current generation with a
+    fresh permutation and logs replay events; the loader object is unchanged
+    on replay.  (Once the producer declares EOF, replay is forbidden — that
+    behavior is covered by test_stream_eof_terminal.)"""
     config, produced = _produce(tmp_path)
     assert produced >= 1
+    _mark_producer_unfinished(tmp_path)
     cache = ShardCache(tmp_path / "cache", quota_bytes=config["stream"]["quota_bytes"])
     consumer = StreamConsumer(
         cache, _data_cfg(tmp_path / "cache"), tmp_path / "ledger.jsonl",
@@ -422,3 +436,93 @@ def test_streaming_trainer_advances_across_generations(tmp_path):
     assert advance_rows[0]["to_generation"] >= 1
     gens = {row["generation"] for row in rows if "generation" in row}
     assert max(gens) >= 1
+
+
+def test_stream_eof_terminal(tmp_path):
+    """P0-5: once the producer declares the corpus finished, starvation must
+    decide eof — never replay — and the decision is sticky across further
+    cycle ends."""
+    config, produced = _produce(tmp_path)
+    assert produced >= 1
+    cache = ShardCache(tmp_path / "cache", quota_bytes=config["stream"]["quota_bytes"])
+    consumer = StreamConsumer(
+        cache, _data_cfg(tmp_path / "cache"), tmp_path / "ledger.jsonl",
+    )
+    consumer.open()
+    # Drain all complete generations; the producer already wrote finished=true.
+    for _ in range(40):
+        if not consumer.cycle_end(global_step=0):
+            break
+    assert consumer.state == "eof", f"expected eof, got {consumer.state}"
+    gen_at_eof = consumer.generation
+    # Sticky: further cycle ends keep reporting eof without replaying.
+    consumer.cycle_end(global_step=1)
+    assert consumer.state == "eof"
+    assert consumer.generation == gen_at_eof
+    events = [row["event"] for row in consumer.ledger_rows()]
+    assert "stream_eof" in events
+    cache.close()
+
+
+def test_stream_producer_death_is_error_not_hang(tmp_path):
+    """P0-5: a stale heartbeat with an unfinished corpus must produce an
+    error decision — waiting for a dead producer is a hang, replaying
+    through it is a lie."""
+    config, produced = _produce(tmp_path)
+    assert produced >= 1
+    state_path = tmp_path / "cache" / "producer_state.json"
+    state = json.loads(state_path.read_text())
+    state.pop("finished", None)
+    # Producer died two heartbeat-timeouts ago.
+    state["heartbeat_at"] = time.time() - 2000.0
+    state_path.write_text(json.dumps(state))
+
+    cache = ShardCache(tmp_path / "cache", quota_bytes=config["stream"]["quota_bytes"])
+    consumer = StreamConsumer(
+        cache, _data_cfg(tmp_path / "cache"), tmp_path / "ledger.jsonl",
+        starvation={"policy": "wait", "poll_seconds": 0.05, "producer_heartbeat_timeout": 900.0},
+    )
+    consumer.open()
+    for _ in range(40):
+        changed = True
+        try:
+            changed = consumer.cycle_end(global_step=0)
+        except GenerationStarvationError:
+            break
+        if not changed:
+            break
+    assert consumer.state == "error", f"expected error, got {consumer.state}"
+    assert any(
+        row["event"] == "stream_error" and "heartbeat" in (row.get("reason") or "")
+        for row in consumer.ledger_rows()
+    )
+    cache.close()
+
+
+def test_stream_replay_count_survives_checkpoint(tmp_path):
+    """P0-5: replay_count and stream state round-trip through state_dict —
+    exposure accounting must not reset on restart."""
+    config, produced = _produce(tmp_path)
+    assert produced >= 1
+    _mark_producer_unfinished(tmp_path)
+    cache = ShardCache(tmp_path / "cache", quota_bytes=config["stream"]["quota_bytes"])
+    consumer = StreamConsumer(
+        cache, _data_cfg(tmp_path / "cache"), tmp_path / "ledger.jsonl",
+    )
+    consumer.open()
+    for _ in range(40):
+        if not consumer.cycle_end(global_step=0):
+            break
+    # At least one replay happened while starving on the unfinished producer.
+    assert consumer._replay_count >= 1
+    snapshot = consumer.state_dict()
+    assert snapshot["replay_count"] == consumer._replay_count
+    assert snapshot["stream_state"] == "starved"
+
+    resumed = StreamConsumer(
+        cache, _data_cfg(tmp_path / "cache"), tmp_path / "ledger2.jsonl",
+    )
+    resumed.load_state_dict(snapshot)
+    assert resumed._replay_count == snapshot["replay_count"]
+    assert resumed.state == "starved"
+    cache.close()

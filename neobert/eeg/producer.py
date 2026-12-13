@@ -747,6 +747,10 @@ class Producer:
 
         def persist_counters() -> None:
             state["next_recording_id"], state["next_window_uid"] = self._allocator.snapshot()
+            # Heartbeat for consumer-side crash detection (P0-5): the file is
+            # rewritten per record anyway, so a running producer always has a
+            # fresh stamp; a dead one goes stale.
+            state["heartbeat_at"] = time.time()
             self._save_state(state)
 
         def finish_validation() -> None:
@@ -966,6 +970,13 @@ class Producer:
             self._save_state(state)
         else:
             _close_unfinalized(train_writer)
+        # EOF signal (P0-5): consumers waiting on the next generation can
+        # distinguish "producer is merely slow" from "the corpus is finite
+        # and done" — replay-padding past this point double-counts data the
+        # campaign already fully consumed.
+        state["finished"] = True
+        state["heartbeat_at"] = time.time()
+        self._save_state(state)
         return produced
 
     def close(self) -> None:

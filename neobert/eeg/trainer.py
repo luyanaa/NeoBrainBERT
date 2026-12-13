@@ -29,6 +29,8 @@ from ..scheduler import get_scheduler
 from .masking import EEGMasker, MaskSchedule
 from .model import EEGModelConfig, EEGNeoBERT, LUNAEGNeoBERT
 from .objectives import EEGBatch, EEGPretrainObjective
+from .cache import GenerationStarvationError
+from .streaming import StreamEOF
 
 __all__ = ["EEGTrainer", "build_trainer", "trainer"]
 
@@ -440,18 +442,47 @@ class EEGTrainer:
     def _stream_cycle_end(self) -> bool:
         """Advance the streaming consumer one cycle; True if the loader changed.
 
-        Cache mutation is single-writer: the main process advances and every
-        rank observes the result after a barrier, so all ranks rebuild over the
-        same view generation.
+        Rank-0-decides + broadcast (P0-5): only the cache-managing rank runs
+        the starvation state machine — including any bounded starvation wait —
+        and the decision is broadcast so every rank applies the identical
+        transition.  The pre-P0-5 design had non-managing ranks inferring
+        state after a barrier, which deadlocked whenever the managing rank
+        raised inside cycle_end and could not propagate eof/error at all.
+
+        Terminal handling: on eof/stop/error the checkpoint is saved BEFORE
+        the train loop is interrupted — the whole point of a bounded,
+        stateful stream is that the exposure record survives the halt.
         """
         consumer = self.stream_consumer
-        changed = False
-        if self.accelerator.is_main_process:
-            changed = consumer.cycle_end(self.global_step)
+        decision: Optional[dict] = None
         if self.accelerator.num_processes > 1:
-            self.accelerator.wait_for_everyone()
-            if not self.accelerator.is_main_process:
-                changed = consumer.cycle_end(self.global_step)
+            if self.accelerator.is_main_process:
+                decision = consumer.decide_cycle_end(self.global_step)
+            obj = [decision]
+            from accelerate.utils import broadcast_object_list
+            broadcast_object_list(obj, from_process=0)
+            decision = obj[0]
+        else:
+            decision = consumer.decide_cycle_end(self.global_step)
+        changed = consumer.apply_cycle_decision(decision, self.global_step)
+
+        if decision["action"] in ("eof", "stop", "error"):
+            # Checkpoint BEFORE interrupting the loop, on EVERY rank —
+            # accelerator.save_state is collective, so guarding it behind
+            # is_main_process would deadlock or corrupt the save.  eof ends
+            # training cleanly; stop/error propagate as the honest halt.
+            self._save_state()
+            if self.accelerator.num_processes > 1:
+                self.accelerator.wait_for_everyone()
+            if decision["action"] == "eof":
+                raise StreamEOF(
+                    f"stream finished at generation {consumer.generation}: "
+                    "corpus fully consumed, final checkpoint saved"
+                )
+            raise GenerationStarvationError(
+                decision.get("reason")
+                or f"stream terminal state: {decision['action']}"
+            )
         return changed
 
     def _rng_path(self) -> str:
@@ -781,9 +812,13 @@ class EEGTrainer:
                 self.epoch_step = 0
                 if streaming:
                     # End of a sampling cycle over the current generation.
-                    # Advance the cache (rank 0 mutates, others observe after
-                    # a barrier) and rebind the loader if the generation moved.
-                    changed = self._stream_cycle_end()
+                    # Rank 0 decides, every rank applies the same transition
+                    # (P0-5).  StreamEOF arrives after the final checkpoint:
+                    # break the loop instead of replaying consumed data.
+                    try:
+                        changed = self._stream_cycle_end()
+                    except StreamEOF:
+                        break
                     self.epoch = self.stream_consumer.cycle
                     if changed:
                         dataloader = self.stream_consumer.loader
