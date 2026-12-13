@@ -62,6 +62,7 @@ import fcntl
 import json
 import logging
 import os
+import shutil
 from pathlib import Path
 import sys
 import time
@@ -72,11 +73,10 @@ import zlib
 import numpy as np
 from .cache import CachePressureError, ShardCache, VAL_METADATA_GENERATION
 from .ingest import (
-    _canonical_subject,
+    _as_list,
     _get,
     _iter_source,
     ingest_records,
-    subject_is_val,
 )
 from .preprocess import PreprocessConfig
 from .shards import IdAllocator, ShardWriter
@@ -160,7 +160,12 @@ class Producer:
         self.cache = ShardCache(
             cache_dir,
             quota_bytes=int(_get(stream, "quota_bytes")),
-            install_mode=str(_get(stream, "install_mode", "copy")),
+            # 'auto' hardlinks when staging and cache share a filesystem and
+            # falls back to copying otherwise; the producer deletes its
+            # staging copy after every successful admission either way, so
+            # payloads exist exactly once on disk.
+            install_mode=str(_get(stream, "install_mode", "auto")),
+            disk_reserve_bytes=int(_get(stream, "disk_reserve_bytes", 256 * 1024 * 1024)),
         )
 
         # Exactly one producer per cache.  flock is kernel-held: it dies with
@@ -213,8 +218,31 @@ class Producer:
             for ds, h in by_dataset.items()
         }
         self.constraints = dict(_get(stream, "constraints", {}) or {})
+        # Governance: one policy object defines heldout/val routing for every
+        # record *before* bytes are written, and the writer receives the same
+        # expanded sets as a fail-closed second layer (P0-4).
+        from .governance import CorpusGovernancePolicy
+
+        self.policy = CorpusGovernancePolicy(
+            heldout_datasets=_get(stream, "heldout_datasets"),
+            heldout_subject_ids=_as_list(_get(stream, "heldout_subject_ids")),
+            skip_heldout=bool(_get(stream, "skip_heldout", True)),
+            val_fraction=self.val_fraction,
+            subject_alias_groups=_get(stream, "subject_alias_groups"),
+        )
+        # Byte-based generation cap (stream.generation_max_bytes): measured at
+        # shard admission, so it is immune to channel-count estimation error.
+        # Finalizing a generation is triggered by whichever of hours/bytes
+        # hits first; the cap is approximate because the unsealed tail shard
+        # is not yet counted.
+        gen_max = _get(stream, "generation_max_bytes")
+        self.generation_max_bytes = None if gen_max in (None, 0) else int(gen_max)
+        self._admitted_bytes: Dict[int, int] = {}
         self.continue_on_error = bool(_get(stream, "continue_on_error", True))
         self.backpressure_poll_seconds = float(_get(stream, "backpressure_poll_seconds", 10.0))
+        self.backpressure_timeout_seconds = float(
+            _get(stream, "backpressure_timeout_seconds", 3600.0)
+        )
         self.max_shard_bytes = int(_get(stream, "max_shard_bytes", 2 * 1024**3))
         self.shard_target_hours = _get(stream, "shard_target_hours")
         self.manifest_format = _get(stream, "manifest_format")
@@ -310,15 +338,61 @@ class Producer:
         def admit(row: Dict[str, Any]) -> None:
             payload_src = self.staging_dir / staging_subdir / row["shard_relpath"]
             manifest_src = self.staging_dir / staging_subdir / row["manifest_relpath"]
+
+            # Backpressure gate (P0-3): train shards of a generation further
+            # than max_prefetch_ahead beyond the consumer wait here, at the
+            # point where disk cost actually materializes.  Ingestion itself
+            # never blocks, so no record is ever dropped; at most one unsealed
+            # shard per (split, bucket) accumulates in staging.  Deadlock-free
+            # because the gate for generation k+1 opens exactly when the
+            # consumer publishes generation k, which requires only k's own
+            # shards.  Validation shards (split 1) must flow freely or the
+            # consumer's very first advance starves.
+            row_generation = int(row["generation"])
+            is_train = int(row.get("split", 0)) == 0  # SPLIT_TO_ID["train"] == 0
+            while is_train and row_generation - max(self.cache.current_generation, -1) > self.max_prefetch_ahead:
+                if not hasattr(admit, "_gate_logged"):
+                    log.info(
+                        "backpressure: generation %d shard waits at consumer generation %d",
+                        row_generation, self.cache.current_generation,
+                    )
+                    admit._gate_logged = True  # type: ignore[attr-defined]
+                self.sleep_fn(self.backpressure_poll_seconds)
+            pressure_started = self.clock()
             while True:
                 try:
                     self.cache.admit(row, payload_src, manifest_src)
-                    return
-                except CachePressureError:
-                    log.warning(
-                        "cache pressure admitting %s; waiting for consumer", row["shard_relpath"]
-                    )
+                    break
+                except CachePressureError as pressure_error:
+                    # Registered generations are never evictable, so pressure
+                    # with no debris means the working set does not fit the
+                    # quota.  Space frees only when the consumer advances and
+                    # retires generations — but the consumer needs the very
+                    # generations stuck here: a circular wait with no exit.
+                    # Fail loud rather than hang silently.
+                    if self.clock() - pressure_started > self.backpressure_timeout_seconds:
+                        raise ProducerError(
+                            f"cache pressure unresolved after "
+                            f"{self.backpressure_timeout_seconds:.0f}s admitting "
+                            f"{row['shard_relpath']}: the working set (validation + "
+                            "active generation + prefetch-ahead generations) does not "
+                            "fit quota_bytes — shrink generation_target_hours / "
+                            "generation_max_bytes, lower max_prefetch_ahead, or "
+                            "increase quota_bytes"
+                        ) from pressure_error
                     self.sleep_fn(self.backpressure_poll_seconds)
+            # The cache now owns the bytes (hardlinked or copied); the staging
+            # copy is by definition redundant.  Deleting it here is what makes
+            # staging disk usage bounded (P0-1).
+            payload_src.unlink(missing_ok=True)
+            manifest_src.unlink(missing_ok=True)
+            # Byte accounting keyed by (generation, split): validation shards
+            # carry writer-generation 0 like the first train generation, so a
+            # bare generation key would conflate them.
+            byte_key = (row_generation, int(row.get("split", 0)))
+            self._admitted_bytes[byte_key] = (
+                self._admitted_bytes.get(byte_key, 0) + int(row.get("size_bytes", 0))
+            )
 
         return admit
 
@@ -326,17 +400,28 @@ class Producer:
         """Retire cache shards of generations that never completed.
 
         A generation with resident train shards but no registered metadata is
-        abandoned (the producer died before finalize).  Those shards occupy
-        quota forever if left alone, and their names are immutable — so the
-        restarted producer never reuses the number; it retires the debris and
-        resumes at the next number.
-
-        Note on the crash window: admission is incremental but registration is
-        generation-end, so a producer dying *after* the last shard sealed but
-        *before* ``register_metadata`` also abandons that (complete) work.
-        That is intentional — restarting is always generation-monotonic.
+        abandoned (the producer died before finalize).  Because recording keys
+        are committed atomically *with* the metadata, an unregistered
+        generation consumed nothing durably: re-ingesting it under the same
+        number is exactly-once correct, so the debris is retired and the
+        number reused.  A *registered* generation must never be re-produced —
+        its keys are committed — so the counter fast-forwards past it.
         """
         from .shards import SPLIT_TO_ID
+
+        # Validation crash window: registered val metadata with val_done
+        # still false would otherwise reopen the val writer and re-register
+        # generation -1, corrupting its metadata.  Registered means complete —
+        # trust it.
+        if not state["val_done"]:
+            val_registered = self.cache.db.execute(
+                "SELECT 1 FROM metadata WHERE generation = ?",
+                (VAL_METADATA_GENERATION,),
+            ).fetchone() is not None
+            if val_registered:
+                state["val_done"] = True
+                self._save_state(state)
+                log.info("validation already registered; marking val_done")
 
         rows = self.cache.db.execute(
             """SELECT DISTINCT generation FROM shards
@@ -345,19 +430,25 @@ class Producer:
         ).fetchall()
         for (gen,) in rows:
             gen = int(gen)
-            if self.cache.db.execute(
+            registered = self.cache.db.execute(
                 "SELECT 1 FROM metadata WHERE generation = ?", (gen,)
-            ).fetchone() is not None:
-                continue
-            if gen >= int(state["next_generation"]):
-                dropped = self.cache.retire_generation(gen)
-                if dropped:
-                    log.warning(
-                        "abandoned generation %d: retired %d partial shards, skipping ahead",
-                        gen, len(dropped),
-                    )
-                    state["next_generation"] = max(int(state["next_generation"]), gen + 1)
+            ).fetchone() is not None
+            if registered:
+                # Crash between metadata registration and the state persist:
+                # the generation is complete and its recording keys are
+                # committed, so it must never be re-produced.  Skip ahead.
+                if gen >= int(state["next_generation"]):
+                    state["next_generation"] = gen + 1
                     self._save_state(state)
+                    log.info("fast-forwarding past registered generation %d", gen)
+                continue
+            dropped = self.cache.retire_generation(gen)
+            if dropped:
+                log.warning(
+                    "abandoned generation %d: retired %d partial shards; "
+                    "nothing was committed, generation number reusable",
+                    gen, len(dropped),
+                )
 
     # ------------------------------------------------------------------
     # streaming loop
@@ -387,6 +478,11 @@ class Producer:
             compression=self.compression,
             compression_level=self.compression_level,
             delta_encode=self.compression_delta,
+            # P0-4: the writer enforces the *same expanded* heldout sets the
+            # producer routes with — a heldout record reaching the train
+            # split raises instead of leaking, regardless of which path it
+            # arrived through.
+            **self.policy.writer_kwargs(),
         )
         if (
             self.subject_budget_windows is not None
@@ -428,8 +524,18 @@ class Producer:
 
         return select
 
-    def _finalize_and_register(self, writer: ShardWriter, generation: int, split: str) -> None:
+    def _finalize_and_register(
+        self,
+        writer: ShardWriter,
+        generation: int,
+        split: str,
+        record_keys: Optional[Sequence[str]] = None,
+    ) -> None:
         meta = writer.finalize()
+        # The recording keys commit atomically with the generation metadata
+        # (same SQLite transaction): a crash either preserves both or neither,
+        # so committed work is never duplicated and uncommitted work is never
+        # lost — exactly-once at recording granularity (P0-2).
         self.cache.register_metadata(
             generation,
             recordings_rows=writer.recordings_rows,
@@ -441,7 +547,12 @@ class Producer:
                 "max_abs_uv": meta["max_abs_uv"],
             },
             shard_relpaths=[r["shard_relpath"] for r in writer.shard_index_rows],
+            record_keys=list(record_keys) if record_keys else None,
         )
+        # Every payload of this writer is either admitted (cache-owned, the
+        # staging copy already unlinked at admission) or dropped.  Remove the
+        # staging subdir so disk accounting stays exact.
+        shutil.rmtree(writer.root_dir, ignore_errors=True)
 
     def run(self) -> int:
         """Run the streaming campaign.  Returns the number of generations produced.
@@ -469,6 +580,23 @@ class Producer:
                 "can never start a generation the consumer has not finished"
             )
 
+        # Explicit byte-cap configurations can be checked exactly at startup:
+        # the pipeline needs val + generation_max_bytes x (1 + prefetch_ahead)
+        # resident concurrently, worst case.  Hours-based generations are
+        # checked against measurement after the first generation instead —
+        # channel counts per bucket are not known before data is seen.
+        if self.generation_max_bytes is not None:
+            need = self.generation_max_bytes * (1 + self.max_prefetch_ahead)
+            if need > self.cache.quota_bytes:
+                raise ProducerError(
+                    f"capacity misconfiguration: generation_max_bytes "
+                    f"{self.generation_max_bytes / 1024**3:.1f} GiB x "
+                    f"(1 + prefetch {self.max_prefetch_ahead}) + validation "
+                    f"exceeds quota_bytes {self.cache.quota_bytes / 1024**3:.1f} GiB — "
+                    "the circular wait this creates is unrecoverable; shrink the "
+                    "generation or increase the quota"
+                )
+
         ws = float(self.preprocess.window_seconds)
         val_target_windows = max(1, int(self.val_target_hours * 3600.0 / ws))
         gen_target_windows = max(1, int(self.generation_target_hours * 3600.0 / ws))
@@ -481,88 +609,132 @@ class Producer:
         )
         val_writer: Optional[ShardWriter] = None
         val_windows = 0
+        val_keys: List[str] = []
         if not state["val_done"]:
             val_writer = self._open_writer(0, "val", state)
             log.info("validation writer open (target %.3f h)", self.val_target_hours)
 
         generation = int(state["next_generation"])
-        # No backpressure wait before the very first generation: validation is
-        # filled from the same stream, and waiting here with an unfinished val
-        # corpus deadlocks (consumer waits for val, val waits for records).
         train_writer = self._open_writer(generation, f"gen{generation}", state)
         train_windows = 0
+        gen_keys: List[str] = []
         produced = 0
+        capacity_checked = False
 
         def persist_counters() -> None:
             state["next_recording_id"], state["next_window_uid"] = self._allocator.snapshot()
             self._save_state(state)
 
+        def finish_validation() -> None:
+            nonlocal val_writer, val_windows, val_keys
+            if val_writer is None:
+                return
+            self._finalize_and_register(
+                val_writer, VAL_METADATA_GENERATION, "val", record_keys=val_keys
+            )
+            log.info("validation corpus complete: %d windows", val_windows)
+            val_writer = None
+            val_keys = []
+            state["val_done"] = True
+            self._save_state(state)
+
         stream_iter = self._round_robin_records()
+        positions: Dict[str, int] = {}
         try:
             for spec, record in stream_iter:
-                canonical = _canonical_subject(record)
-                is_val = subject_is_val(canonical, self.val_fraction)
-                if is_val:
-                    if val_writer is None:
-                        continue  # val closed: val subjects never enter train
-                    written = self._ingest_one(record, spec, val_writer, forced_split="val")
-                    val_windows += written
+                spec_name = str(_get(spec, "name", _get(spec, "dataset_id", "source")))
+                position = positions.get(spec_name, 0)
+                positions[spec_name] = position + 1
+                key = getattr(record, "source_key", None) or f"{spec_name}:{position}"
+
+                # Exactly-once (P0-2): the key is committed atomically with
+                # the generation that consumed the record, so a restart skips
+                # precisely the work already guaranteed durable.  SQLite point
+                # lookup, indexed by primary key — no unbounded in-memory set.
+                if self.cache.db.execute(
+                    "SELECT 1 FROM committed_recordings WHERE recording_key = ?", (key,)
+                ).fetchone() is not None:
+                    continue
+
+                if self.policy.is_heldout(record):
+                    # Governance routing (P0-4): heldout records are dropped
+                    # here — never written, never counted as train or val.
+                    continue
+
+                if self.policy.is_val(record):
+                    if val_writer is not None:
+                        written = self._ingest_one(record, spec, val_writer, forced_split="val")
+                        val_windows += written
+                        val_keys.append(key)
+                    # Val subjects never enter train — even after val closes.
                 else:
                     written = self._ingest_one(record, spec, train_writer, forced_split="train")
                     train_windows += written
+                    gen_keys.append(key)
                 persist_counters()
 
                 if val_writer is not None and val_windows >= val_target_windows:
-                    self._finalize_and_register(val_writer, VAL_METADATA_GENERATION, "val")
-                    log.info("validation corpus complete: %d windows", val_windows)
-                    val_writer = None
-                    state["val_done"] = True
-                    self._save_state(state)
+                    finish_validation()
 
-                if train_windows >= gen_target_windows:
-                    self._finalize_and_register(train_writer, generation, "train")
+                byte_cap_hit = (
+                    self.generation_max_bytes is not None
+                    and self._admitted_bytes.get((generation, 0), 0) >= self.generation_max_bytes
+                )
+                # A generation may not finalize while validation is still
+                # open.  Ordering invariant: validation registers before any
+                # train generation, because the consumer's first advance
+                # requires validation — finalizing gen0 early admits gen1
+                # shards whose backpressure gate blocks on consumer progress
+                # that can never happen, a circular wait (verified deadlock
+                # in test_no_train_records_dropped_under_backpressure).  While
+                # validation fills, generation 0 simply keeps growing; its
+                # admission gate is unconditionally open.
+                ready_to_finalize = val_writer is None
+                if ready_to_finalize and (train_windows >= gen_target_windows or (byte_cap_hit and train_windows > 0)):
+                    self._finalize_and_register(
+                        train_writer, generation, "train", record_keys=gen_keys
+                    )
                     log.info(
-                        "generation %d complete: %d windows (%.2f h)",
+                        "generation %d complete: %d windows (%.2f h, %s)",
                         generation, train_windows, _window_hours(train_windows, ws),
+                        "byte cap" if byte_cap_hit and train_windows < gen_target_windows else "target",
                     )
                     produced += 1
+
+                    # Measured capacity audit (once, after generation 0): the
+                    # resident footprint worst case is validation + the
+                    # in-consumption generation + prefetch-ahead generations.
+                    # Registered generations are never evictable, so a
+                    # misconfiguration here is a guaranteed circular wait —
+                    # fail fast while the operator can still fix the config.
+                    if not capacity_checked and generation == 0:
+                        capacity_checked = True
+                        measured = self._admitted_bytes.get((generation, 0), 0)
+                        val_bytes = self._admitted_bytes.get((0, 1), 0)
+                        worst = val_bytes + measured * (1 + self.max_prefetch_ahead)
+                        if measured > 0 and worst > self.cache.quota_bytes:
+                            raise ProducerError(
+                                f"measured capacity overflow: generation 0 admitted "
+                                f"{measured / 1024**3:.2f} GiB, validation "
+                                f"{val_bytes / 1024**3:.2f} GiB; worst-case resident "
+                                f"{worst / 1024**3:.2f} GiB > quota "
+                                f"{self.cache.quota_bytes / 1024**3:.2f} GiB — shrink "
+                                "generation_target_hours / generation_max_bytes, lower "
+                                "max_prefetch_ahead, or increase quota_bytes"
+                            )
+
                     generation += 1
                     state["next_generation"] = generation
                     self._save_state(state)
-                    # Backpressure: do not start a generation further than
-                    # max_prefetch_ahead beyond the consumer.  While blocked,
-                    # keep consuming the stream into the validation writer —
-                    # the consumer's advance requires val metadata, so starving
-                    # val here would deadlock the pipeline.  Train records seen
-                    # during the wait are dropped (bounded by val completion
-                    # time); generation numbers are unaffected.
-                    while generation - self.cache.current_generation > self.max_prefetch_ahead:
-                        if val_writer is None:
-                            log.info(
-                                "backpressure: generation %d waits at consumer generation %d",
-                                generation, self.cache.current_generation,
-                            )
-                            self.sleep_fn(self.backpressure_poll_seconds)
-                            continue
-                        try:
-                            spec, record = next(stream_iter)
-                        except StopIteration:
-                            break
-                        canonical = _canonical_subject(record)
-                        if subject_is_val(canonical, self.val_fraction):
-                            written = self._ingest_one(record, spec, val_writer, forced_split="val")
-                            val_windows += written
-                            persist_counters()
-                            if val_windows >= val_target_windows:
-                                self._finalize_and_register(val_writer, VAL_METADATA_GENERATION, "val")
-                                log.info("validation corpus complete: %d windows", val_windows)
-                                val_writer = None
-                                state["val_done"] = True
-                                self._save_state(state)
+                    # No wait loop: the next generation starts immediately,
+                    # ingestion never blocks, and no train record is ever
+                    # dropped.  Backpressure is applied where its cost
+                    # materializes — at shard admission (P0-3).
                     train_writer = self._open_writer(
                         generation, f"gen{generation}", state
                     )
                     train_windows = 0
+                    gen_keys = []
         except Exception:
             _close_unfinalized(train_writer)
             if val_writer is not None:
@@ -571,12 +743,20 @@ class Producer:
 
         # Source exhaustion: finalize whatever partial production exists so a
         # finite stream still yields a usable tail generation and validation.
-        if val_writer is not None and val_windows > 0:
-            self._finalize_and_register(val_writer, VAL_METADATA_GENERATION, "val")
-            state["val_done"] = True
-            self._save_state(state)
+        if val_writer is not None:
+            # Register even an empty validation split: hash-based subject
+            # selection can yield zero subjects in small corpora, and an
+            # unregistered validation means the consumer starves forever.
+            if val_windows == 0:
+                log.warning(
+                    "validation target unfilled at stream end: no hash-selected "
+                    "subject present in this corpus (val_fraction %.3f) — "
+                    "registering an empty validation split",
+                    self.val_fraction,
+                )
+            finish_validation()
         if train_windows > 0:
-            self._finalize_and_register(train_writer, generation, "train")
+            self._finalize_and_register(train_writer, generation, "train", record_keys=gen_keys)
             produced += 1
             state["next_generation"] = generation + 1
             self._save_state(state)

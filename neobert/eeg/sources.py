@@ -71,6 +71,12 @@ class SourceRecord:
     reference_type: str = "unknown"
     coords: np.ndarray | None = None
     canonical_subject_id: str | None = None
+    # Stable content identity for exactly-once streaming commits.  File
+    # sources use the resolved path (chunked files append the chunk index);
+    # synthetic sources derive it from the generator coordinates.  A record
+    # without one falls back to positional identity at the producer, which is
+    # weaker — order-dependent — so every first-party iterator sets it.
+    source_key: str | None = None
 
     def __post_init__(self) -> None:
         arr = np.asarray(self.signal)
@@ -379,6 +385,11 @@ def _record_from_mne_raw(
         dataset_id=dataset_id,
         subject_id=chosen_subject,
         session_id=chosen_session,
+        # Content identity: the file path plus the (possibly chunk-suffixed)
+        # session.  Chunked reads share the path but carry distinct
+        # ``-chunkNNNN`` sessions, so this key is unique per record and stable
+        # across restarts as long as the file does not change on disk.
+        source_key=f"{path.resolve()}|{chosen_session}",
         reference_type=reference_type,
         coords=chosen_coords,
     )
@@ -1050,6 +1061,9 @@ def iter_synthetic_records(
                 dataset_id=dataset_id,
                 subject_id=f"sub{subj:04d}",
                 session_id=f"ses-{sess + 1:02d}",
+                # Generator coordinates fully determine the content, so they
+                # are the stable content identity across restarts.
+                source_key=f"synthetic|{dataset_id}|{seed}|sub{subj:04d}|ses-{sess + 1:02d}",
                 reference_type="unknown",
             )
 

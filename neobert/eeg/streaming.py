@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 from torch.utils.data import DataLoader
 
-from .cache import ShardCache
+from .cache import GenerationStarvationError, ShardCache
 from .data import EEGCollator
 from .shards import DistributedChannelBucketSampler, ShardedEEGDataset
 
@@ -66,6 +66,7 @@ class StreamConsumer:
         strict_determinism: bool = False,
         manages_cache: bool = True,
         startup_timeout: float = 600.0,
+        starvation: Optional[Mapping[str, Any]] = None,
     ) -> None:
         self.cache = cache
         from .pipeline import EEGDataConfig  # lazy: pipeline imports streaming
@@ -86,6 +87,23 @@ class StreamConsumer:
         # view the main rank published.
         self.manages_cache = bool(manages_cache)
         self.startup_timeout = float(startup_timeout)
+        # Starvation policy at cycle boundaries.  "replay" (default) pads
+        # indefinitely — usable for smoke runs only.  "bounded_replay" caps
+        # consecutive replay cycles per generation and then either "wait"s
+        # (block-poll for the next complete generation: correct whenever the
+        # producer is merely slow) or "stop"s (raise GenerationStarvationError:
+        # the honest halt for finite corpora).  "wait"/"stop" as policy apply
+        # the after-limit behavior immediately, without any replay.
+        stv = dict(starvation or {})
+        self.starvation_policy = str(stv.get("policy", "replay"))
+        if self.starvation_policy not in ("replay", "bounded_replay", "wait", "stop"):
+            raise ValueError(f"unknown starvation policy {self.starvation_policy!r}")
+        self.starvation_max_replay = int(stv.get("max_replay_cycles", 3))
+        self.starvation_after_limit = str(stv.get("after_limit", "wait"))
+        if self.starvation_after_limit not in ("wait", "stop"):
+            raise ValueError("starvation after_limit must be 'wait' or 'stop'")
+        self.starvation_poll_seconds = float(stv.get("poll_seconds", 30.0))
+        self._replay_count = 0
 
         # cycle = sampler epoch over the current generation's plan.
         self.cycle = 0
@@ -240,12 +258,52 @@ class StreamConsumer:
             if current != self.generation:
                 advanced_to = current
 
+        if advanced_to is None and self.manages_cache:
+            # Starvation policy.  strict_determinism already raised inside
+            # try_advance; what remains is the configurable ladder.
+            self._replay_count += 1
+            if self.starvation_policy == "stop":
+                raise GenerationStarvationError(
+                    f"generation {self.generation}: starvation policy 'stop' — "
+                    "checkpoint and halt instead of replaying data"
+                )
+            if self.starvation_policy == "wait" or (
+                self.starvation_policy == "bounded_replay"
+                and self._replay_count > self.starvation_max_replay
+            ):
+                after = self.starvation_after_limit if self.starvation_policy == "bounded_replay" else "wait"
+                if after == "stop":
+                    raise GenerationStarvationError(
+                        f"generation {self.generation}: replay limit "
+                        f"{self.starvation_max_replay} exceeded — halting per policy"
+                    )
+                # Wait: block-poll for the next complete generation.  This is
+                # the correct behavior whenever the producer is merely slow —
+                # replay would silently inflate sample exposures.
+                waited = 0.0
+                while advanced_to is None:
+                    view = self.cache.try_advance(strict_determinism=False)
+                    if view is not None:
+                        advanced_to = self.cache.current_generation
+                        self._append_ledger(
+                            {
+                                "event": "starvation_wait",
+                                "step": int(global_step),
+                                "generation": self.generation,
+                                "waited_seconds": round(waited, 3),
+                            }
+                        )
+                        break
+                    time.sleep(self.starvation_poll_seconds)
+                    waited += self.starvation_poll_seconds
+
         self.cycle += 1
         self.step_offset = 0
         if advanced_to is not None and advanced_to != self.generation:
             previous = self.generation
             self.generation = int(advanced_to)
             self.cycle = 0
+            self._replay_count = 0
             self._append_ledger(
                 {
                     "event": "advance",

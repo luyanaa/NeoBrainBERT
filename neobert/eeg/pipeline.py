@@ -332,6 +332,8 @@ def run_pretraining(
             seed=seed,
             strict_determinism=bool(stream_cfg.get("strict_determinism", False)),
             manages_cache=accelerator.is_main_process,
+            startup_timeout=float(stream_cfg.get("startup_timeout_seconds", 600.0)),
+            starvation=stream_cfg.get("starvation"),
         )
         train_loader = stream_consumer.open()
         val_loader = build_val_loader(

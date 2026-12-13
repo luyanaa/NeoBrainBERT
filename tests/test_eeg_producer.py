@@ -212,8 +212,9 @@ def test_producer_backpressure_waits_for_consumer(tmp_path):
 
 
 def test_producer_restart_abandons_partial_generation(tmp_path):
-    """Kill the producer mid-generation, restart it: the partial generation is
-    retired and skipped, generation numbers never reused, ids monotonic."""
+    """Kill the producer mid-generation, restart it: the partial generation's
+    debris is retired and the generation is re-ingested exactly once — nothing
+    committed means nothing lost, and re-using the number is correct."""
     config = _config(tmp_path, n_subjects=64, sessions=1, duration_sec=30.0, gen_hours=1 / 180)
 
     # Phase 1: run a producer that we kill mid-generation by raising inside the
@@ -245,24 +246,27 @@ def test_producer_restart_abandons_partial_generation(tmp_path):
     assert debris >= 1
     cache.close()
 
-    # Phase 2: restart — cleanup must retire the debris and skip generation 0.
+    # Phase 2: restart — cleanup must retire the debris.  Because recording
+    # keys are committed atomically with generation metadata, the abandoned
+    # generation consumed nothing durably: it is re-ingested from scratch
+    # under the same number, which is exactly-once correct.
     produced = _run_producer(config)
     assert produced >= 1
     cache = ShardCache(cache_dir, quota_bytes=config["stream"]["quota_bytes"])
-    states = cache.db.execute(
-        "SELECT state, COUNT(*) FROM shards WHERE split = 0 AND generation = 0 GROUP BY state"
-    ).fetchall()
-    assert not any(state == "resident" for state, _n in states), (
-        "abandoned generation 0 shards still resident after restart"
-    )
     generations = [
         row[0]
         for row in cache.db.execute(
             "SELECT generation FROM metadata WHERE generation >= 0 ORDER BY generation"
         ).fetchall()
     ]
-    assert 0 not in generations, "abandoned generation number was reused"
-    assert min(generations) >= 1
+    assert generations and generations[0] == 0, (
+        f"generation 0 must be re-ingested from scratch, got {generations}"
+    )
+    # Exactly-once: no recording key committed twice.
+    dupes = cache.db.execute(
+        "SELECT recording_key FROM committed_recordings GROUP BY recording_key HAVING COUNT(*) > 1"
+    ).fetchall()
+    assert not dupes, f"duplicate committed recording keys: {dupes[:5]}"
     cache.close()
 
 

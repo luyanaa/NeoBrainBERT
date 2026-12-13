@@ -1,0 +1,241 @@
+"""Robustness tests for the streaming production loop (P0 review fixes).
+
+Covers the four correctness defects the 057-machine review exposed:
+P0-1 disk leaks (staging copies never deleted, retired generations never
+dropped), P0-2 restart duplication (no exactly-once guarantee), P0-3 train
+record dropping under backpressure, P0-4 heldout governance bypass — plus
+bounded-replay starvation semantics.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import pytest
+
+from neobert.eeg.cache import GenerationStarvationError, ShardCache
+from neobert.eeg.producer import Producer
+
+from tests.test_eeg_compression import _budget_producer_config
+
+
+def _run_producer(config):
+    with Producer(config) as producer:
+        return producer.run()
+
+
+def _usage(root):
+    total = 0
+    for path in root.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            total += path.stat().st_size
+    return total
+
+
+def test_disk_usage_bounded_and_staging_clean(tmp_path):
+    """P0-1: after a full multi-generation run the cache directory must be
+    bounded near the resident generations — not accumulating every generation
+    ever produced — and no staging payload may survive finalization."""
+    config = _budget_producer_config(
+        tmp_path, 1 / 60, generation_target_hours=1 / 720,
+        val_target_hours=1 / 240, quota_bytes=512 * 1024**2,
+    )
+    produced = _run_producer(config)
+    # Generation 0 defers finalization until validation completes (the
+    # ordering invariant), so it absorbs early train records; the targets
+    # above are sized so at least one further generation must still form.
+    assert produced >= 2, f"need multiple generations, got {produced}"
+
+    # No orphaned staging payloads: every admitted shard deletes its copy.
+    staging = tmp_path / "staging"
+    leftovers = [
+        p for p in staging.rglob("*")
+        if p.is_file() and (p.suffix in (".npy", ".bin") or "shard" in p.name)
+    ]
+    assert not leftovers, f"staging payload leak: {leftovers[:5]}"
+
+    # Advance through all generations.  Retirement is exact: after the final
+    # advance, the resident footprint must be validation + the last train
+    # generation only — everything the consumer passed is unlinked.
+    cache = ShardCache(tmp_path / "cache", quota_bytes=512 * 1024**2)
+    generations = [
+        int(row[0])
+        for row in cache.db.execute(
+            "SELECT generation FROM metadata WHERE generation >= 0 ORDER BY generation"
+        ).fetchall()
+    ]
+    for gen in generations:
+        cache.advance_generation(gen)
+    usage = cache.usage_bytes()
+    expected = cache.db.execute(
+        """SELECT COALESCE(SUM(size_bytes), 0) FROM shards
+             WHERE state = 'resident' AND (split = 1 OR generation = ?)""",
+        (generations[-1],),
+    ).fetchone()[0]
+    resident_gens = {
+        row[0]
+        for row in cache.db.execute(
+            "SELECT DISTINCT generation FROM shards WHERE state = 'resident' AND split = 0"
+        ).fetchall()
+    }
+    cache.close()
+    assert resident_gens == {generations[-1]}, (
+        f"resident train generations {sorted(resident_gens)} — retirement is not dropping passed generations (P0-1)"
+    )
+    assert usage == expected
+
+
+def test_exactly_once_across_restart(tmp_path):
+    """P0-2: run the producer to completion, then run a SECOND producer over
+    the same cache: it must consume zero records (all keys committed) and
+    produce zero additional generations."""
+    config = _budget_producer_config(
+        tmp_path, 1 / 60, generation_target_hours=100.0, val_target_hours=100.0
+    )
+    produced1 = _run_producer(config)
+    assert produced1 >= 1
+
+    cache = ShardCache(tmp_path / "cache", quota_bytes=512 * 1024**2)
+    keys_before = {
+        row[0] for row in cache.db.execute("SELECT recording_key FROM committed_recordings").fetchall()
+    }
+    assert keys_before, "no recording keys committed — exactly-once machinery absent"
+    cache.close()
+
+    produced2 = _run_producer(config)
+
+    cache = ShardCache(tmp_path / "cache", quota_bytes=512 * 1024**2)
+    keys_after = {
+        row[0] for row in cache.db.execute("SELECT recording_key FROM committed_recordings").fetchall()
+    }
+    dupes = cache.db.execute(
+        "SELECT recording_key FROM committed_recordings GROUP BY recording_key HAVING COUNT(*) > 1"
+    ).fetchall()
+    cache.close()
+    assert not dupes, f"duplicate recording keys after re-run: {dupes[:5]}"
+    assert keys_after == keys_before, (
+        f"second run consumed {len(keys_after - keys_before)} already-committed records"
+    )
+    assert produced2 == 0, (
+        f"second run produced {produced2} new generations from already-committed records"
+    )
+
+
+def test_no_train_records_dropped_under_backpressure(tmp_path):
+    """P0-3: with prefetch backpressure engaged (consumer absent), every
+    train-routed record must still be ingested — the old design dropped them
+    silently.  Compare window counts against an unblocked baseline."""
+    base_config = _budget_producer_config(
+        tmp_path / "base", 1 / 60, generation_target_hours=100.0, val_target_hours=100.0,
+    )
+    produced = _run_producer(base_config)
+    assert produced >= 1
+
+    # Baseline window totals per shard accounting: every admitted train
+    # shard's n_rows across all generations the run produced.
+    cache = ShardCache(tmp_path / "base" / "cache", quota_bytes=512 * 1024**2)
+    baseline_windows = cache.db.execute(
+        "SELECT COALESCE(SUM(n_rows), 0) FROM shards WHERE split = 0"
+    ).fetchone()[0]
+    assert baseline_windows > 0
+    cache.close()
+
+    # Backpressured run: consumer never advances, prefetch cap 1.
+    bp_config = _budget_producer_config(
+        tmp_path / "bp", 1 / 60, generation_target_hours=1 / 180,
+        val_target_hours=1 / 180, max_prefetch_ahead=1,
+    )
+
+    def consumer():
+        cache = ShardCache(tmp_path / "bp" / "cache", quota_bytes=512 * 1024**2)
+        end = time.monotonic() + 60.0
+        while time.monotonic() < end and not stop.is_set():
+            try:
+                cache.try_advance()
+            except GenerationStarvationError:
+                pass
+            time.sleep(0.05)
+        cache.close()
+
+    stop = threading.Event()
+    result = {"error": None}
+    def producer_thread():
+        try:
+            _run_producer(bp_config)
+        except Exception as error:  # pragma: no cover - diagnostic
+            result["error"] = error
+
+    thread = threading.Thread(target=producer_thread, daemon=True)
+    pump = threading.Thread(target=consumer, daemon=True)
+    thread.start()
+    pump.start()
+    thread.join(timeout=120.0)
+    stop.set()
+    pump.join(timeout=5.0)
+    assert not thread.is_alive(), "producer stuck despite consumer advancing"
+    assert result["error"] is None
+
+    cache = ShardCache(tmp_path / "bp" / "cache", quota_bytes=512 * 1024**2)
+    bp_windows = cache.db.execute(
+        "SELECT COALESCE(SUM(n_rows), 0) FROM shards WHERE split = 0"
+    ).fetchone()[0]
+    cache.close()
+    assert bp_windows == baseline_windows, (
+        f"train windows lost under backpressure: {bp_windows} vs baseline {baseline_windows}"
+    )
+
+
+def test_heldout_records_never_written(tmp_path):
+    """P0-4: a source marked heldout must produce zero windows anywhere —
+    the old producer bypassed the writer-side guard by construction."""
+    config = _budget_producer_config(
+        tmp_path, 1 / 60, heldout_datasets=["synthetic"],
+    )
+    produced = _run_producer(config)
+    assert produced == 0, f"heldout-only corpus produced {produced} generations"
+
+    cache = ShardCache(tmp_path / "cache", quota_bytes=512 * 1024**2)
+    rows = cache.db.execute("SELECT COUNT(*) FROM shards").fetchone()[0]
+    # An empty validation registration (generation -1, zero shards) is fine;
+    # no *train generation* may be registered, and no shard may exist.
+    meta = cache.db.execute("SELECT COUNT(*) FROM metadata WHERE generation >= 0").fetchone()[0]
+    cache.close()
+    assert rows == 0, f"{rows} shards written for a fully heldout corpus"
+    assert meta == 0
+
+
+def test_bounded_replay_starvation(tmp_path):
+    """bounded_replay replays up to the cap, then raises per after_limit=stop
+    when the producer never delivers a next generation."""
+    from neobert.eeg.streaming import StreamConsumer
+
+    config = _budget_producer_config(
+        tmp_path, 1 / 60, generation_target_hours=100.0, val_target_hours=100.0
+    )
+    _run_producer(config)
+
+    from neobert.eeg.pipeline import EEGDataConfig
+
+    cache = ShardCache(tmp_path / "cache", quota_bytes=512 * 1024**2)
+    consumer = StreamConsumer(
+        cache,
+        EEGDataConfig(
+            corpus_dir=str(tmp_path / "cache" / "view"),
+            bucket_batch_sizes={0: 2},
+            val_batch_size=2,
+            num_workers=0,
+            pin_memory=False,
+            verify_manifest=False,
+        ),
+        ledger_path=tmp_path / "ledger.jsonl",
+        starvation={"policy": "bounded_replay", "max_replay_cycles": 2, "after_limit": "stop"},
+    )
+    consumer.open()
+    assert consumer.generation == 0
+    # The finite corpus is exhausted: no further generation will ever arrive.
+    for cycle in range(2):
+        assert consumer.cycle_end(global_step=cycle) is False
+    with pytest.raises(GenerationStarvationError):
+        consumer.cycle_end(global_step=2)
+    cache.close()

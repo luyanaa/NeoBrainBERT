@@ -185,7 +185,10 @@ def test_admit_rejects_size_mismatch(tmp_path, gen0):
 
 
 def test_quota_eviction_order_and_protection(tmp_path):
-    """Only older prefetch evicts, never the in-flight generation, val, or active."""
+    """Eviction victims are unregistered debris only — never the in-flight
+    generation, never validation, never a registered generation (evicting a
+    registered generation is silent corpus loss, so pressure must fail loud
+    once debris is exhausted)."""
     gens = {
         g: _build_generation(tmp_path / f"gen{g}", g, n_records=2, seed=10 + g)
         for g in (1, 2, 3)
@@ -196,19 +199,20 @@ def test_quota_eviction_order_and_protection(tmp_path):
         g: sum(int(r["size_bytes"]) for r in gens[g]["index_rows"]) for g in gens
     }
     val_bytes = sum(int(r["size_bytes"]) for r in val["index_rows"])
-    # Fits val + active gen1 + prefetch gen2 + prefetch gen3 fully.
+    # Fits val + active gen1 + debris gen2 + debris gen3 fully.
     quota = val_bytes + gen_bytes[1] + gen_bytes[2] + gen_bytes[3] + 1
     cache = ShardCache(tmp_path / "cache", quota_bytes=quota)
 
     cache.register_metadata(-1, val["recordings"], val["subjects"], val["config"], shard_relpaths=[r["shard_relpath"] for r in val["index_rows"]])
-    for g in gens:
-        _register(cache, g, gens[g])
+    # gen1 registered (committed corpus); gen2/gen3 admitted WITHOUT metadata —
+    # prefetch debris, the only legitimate eviction victims.
+    _register(cache, 1, gens[1])
 
     _admit_generation(cache, val)
     _admit_generation(cache, gens[1])
     cache.advance_generation(1)
-    # Prefetch gen2 fully, then shrink the quota so gen3 prefetch must evict.
     _admit_generation(cache, gens[2])
+    # Shrink the quota so gen3 debris admission must evict gen2 debris.
     cache.quota_bytes = val_bytes + gen_bytes[1] + gen_bytes[3] + 1
 
     results = _admit_generation(cache, gens[3])
@@ -217,16 +221,21 @@ def test_quota_eviction_order_and_protection(tmp_path):
 
     gen2_names = {r["shard_relpath"] for r in gens[2]["index_rows"]}
     gen3_names = {r["shard_relpath"] for r in gens[3]["index_rows"]}
-    # Victims come only from the older prefetch generation, never gen3 itself.
+    # Victims come only from unregistered gen2 debris, never the in-flight gen3.
     assert set(evicted) <= gen2_names
     assert not (set(evicted) & gen3_names)
 
     resident = {r["shard_relpath"] for r in cache.resident_rows()}
-    # The in-flight generation completed in full; active and val are intact.
     assert gen3_names <= resident
     assert {r["shard_relpath"] for r in gens[1]["index_rows"]} <= resident
     assert {r["shard_relpath"] for r in val["index_rows"]} <= resident
     assert cache.usage_bytes() <= quota
+
+    # Once every unregistered victim is gone, pressure fails loud — evicting
+    # registered gen1 or validation would be silent corpus loss.
+    cache.quota_bytes = 1
+    with pytest.raises(CachePressureError):
+        _admit_generation(cache, gens[2])
     cache.close()
 
 

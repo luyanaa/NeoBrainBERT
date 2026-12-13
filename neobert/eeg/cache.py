@@ -127,20 +127,28 @@ class ShardCache:
         quota_bytes: int,
         verify_hashes: bool = True,
         install_mode: str = "copy",
+        disk_reserve_bytes: int = 256 * 1024 * 1024,
     ) -> None:
         if quota_bytes < 1:
             raise ValueError("quota_bytes must be positive")
-        if install_mode not in ("copy", "link"):
-            raise ValueError("install_mode must be 'copy' or 'link'")
+        if install_mode not in ("copy", "link", "auto"):
+            raise ValueError("install_mode must be 'copy', 'link' or 'auto'")
         self.root_dir = Path(root_dir)
         self.quota_bytes = int(quota_bytes)
         self.verify_hashes = bool(verify_hashes)
         # 'link' installs payloads by hardlink instead of copying: zero extra
-        # space and instant admission on the same volume.  This is the right
-        # mode when producer and cache share a filesystem (and the only sane
-        # way to simulate large corpora from sparse files); use 'copy' when
-        # the producer's output may be mutated or reclaimed independently.
+        # space and instant admission on the same volume.  'auto' tries the
+        # hardlink first and falls back to a copy (cross-device staging); it
+        # is the right default when producer and cache *usually* share a
+        # filesystem.  The producer deletes its staging copy after a
+        # successful admission either way, so 'auto' is a zero-copy atomic
+        # move whenever possible.  Use 'copy' only when the producer's
+        # output may be mutated or reclaimed independently.
         self.install_mode = install_mode
+        # Free-space floor the eviction loop enforces with statvfs: sqlite
+        # accounting tracks only cache-owned bytes, but the volume is shared
+        # with staging, views, checkpoints and the OS.
+        self.disk_reserve_bytes = int(disk_reserve_bytes)
 
         self.store_dir = self.root_dir / "store"
         self.store_dir.mkdir(parents=True, exist_ok=True)
@@ -222,6 +230,13 @@ class ShardCache:
                  subjects_json TEXT NOT NULL,
                  config_json TEXT NOT NULL,
                  shards_json TEXT
+               )"""
+        )
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS committed_recordings (
+                 recording_key TEXT PRIMARY KEY,
+                 generation INTEGER NOT NULL,
+                 committed_at REAL NOT NULL
                )"""
         )
         # Caches written before the completeness column existed.
@@ -307,12 +322,18 @@ class ShardCache:
     def _evict_to_quota(
         self, needed_bytes: int = 0, exclude_generation: Optional[int] = None
     ) -> List[str]:
-        """Drop prefetch shards farthest-future-first until quota holds.
+        """Drop unregistered shards until quota holds, newest-first.
 
-        Only train shards of generations *ahead* of the current one are
-        droppable — they are prefetch, and the farthest-future ones are the
-        least valuable because they are farthest from consumption.  Ties break
-        toward larger shards (fewer evictions to reclaim the same space).
+        Eviction is a debris-recovery valve, not a prefetch budget mechanism:
+        a generation whose metadata is registered is part of the committed
+        corpus — its recording keys are consumed — so evicting it converts a
+        transient space problem into permanent, silent corpus loss (the
+        consumer skips the incomplete generation and the records can never
+        be re-ingested).  The active and grace generations are likewise
+        untouchable because in-flight cycles read them.  What remains is
+        unregistered prefetch debris and crash leftovers; when none suffice,
+        :class:`CachePressureError` is the correct fail-loud outcome.
+        Ties break toward larger shards (fewer evictions for the same space).
 
         ``exclude_generation`` protects the generation currently being
         admitted: without it, incremental prefetch of a generation that does
@@ -323,27 +344,43 @@ class ShardCache:
         """
         evicted: List[str] = []
         while True:
-            over = self.usage_bytes() + needed_bytes - self.quota_bytes
-            if over <= 0:
+            # Two independent ceilings: sqlite accounting (cache-owned bytes
+            # against the logical quota) AND the real filesystem headroom
+            # against the reserve floor.  The second is what a shared 50 GB
+            # data disk actually enforces; shards evicted to satisfy it are
+            # the same farthest-future prefetch victims.
+            over_quota = self.usage_bytes() + needed_bytes - self.quota_bytes
+            free = shutil.disk_usage(self.store_dir).free
+            over_disk = needed_bytes - max(0, free - self.disk_reserve_bytes)
+            if over_quota <= 0 and over_disk <= 0:
                 return evicted
+            over = max(over_quota, over_disk)
             rows = self.db.execute(
                 """SELECT shard_relpath, split, generation, size_bytes, manifest_relpath
                      FROM shards WHERE state = 'resident'
-                     ORDER BY generation DESC, size_bytes DESC"""
+                     ORDER BY ABS(generation - ?) DESC, size_bytes DESC""",
+                (self.current_generation,),
             ).fetchall()
             victim = None
             for rel, split, gen, _size, _mrel in rows:
                 if (
                     split != SPLIT_TO_ID["val"]
-                    and gen > self.current_generation
                     and gen != exclude_generation
+                    # Registered metadata means the generation is part of the
+                    # committed corpus: evicting it is silent data loss, not
+                    # cache management.  Unregistered shards — prefetch debris,
+                    # crash leftovers — are the only legitimate victims.
+                    and self.db.execute(
+                        "SELECT 1 FROM metadata WHERE generation = ?", (int(gen),)
+                    ).fetchone() is None
                 ):
                     victim = (rel, _mrel)
                     break
             if victim is None:
                 raise CachePressureError(
-                    f"cannot free {over} bytes: only validation and active-generation "
-                    f"(gen {self.current_generation}) shards remain resident; "
+                    f"cannot free {over} bytes: only validation, registered-corpus, "
+                    f"and active-generation (gen {self.current_generation}) shards "
+                    "remain resident — the working set exceeds quota; "
                     "increase quota_bytes or shrink generation size"
                 )
             rel, mrel = victim
@@ -424,24 +461,25 @@ class ShardCache:
 
         payload_dst = self.store_dir / rel
         payload_dst.parent.mkdir(parents=True, exist_ok=True)
-        if self.install_mode == "link":
-            payload_dst.unlink(missing_ok=True)
-            os.link(payload_src, payload_dst)
-        else:
-            tmp = payload_dst.with_name(payload_dst.name + ".tmp")
-            shutil.copyfile(payload_src, tmp)
-            os.replace(tmp, payload_dst)
+        def install(src: Path, dst: Path) -> None:
+            if self.install_mode in ("link", "auto"):
+                try:
+                    dst.unlink(missing_ok=True)
+                    os.link(src, dst)
+                    return
+                except OSError:
+                    if self.install_mode == "link":
+                        raise
+            tmp = dst.with_name(dst.name + ".tmp")
+            shutil.copyfile(src, tmp)
+            os.replace(tmp, dst)
+
+        install(payload_src, payload_dst)
 
         mrel = str(shard_index_row["manifest_relpath"])
         manifest_dst = self.store_dir / mrel
         manifest_dst.parent.mkdir(parents=True, exist_ok=True)
-        if self.install_mode == "link":
-            manifest_dst.unlink(missing_ok=True)
-            os.link(manifest_src, manifest_dst)
-        else:
-            mtmp = manifest_dst.with_name(manifest_dst.name + ".tmp")
-            shutil.copyfile(manifest_src, mtmp)
-            os.replace(mtmp, manifest_dst)
+        install(manifest_src, manifest_dst)
 
         self.db.execute(
             """INSERT OR REPLACE INTO shards
@@ -476,6 +514,7 @@ class ShardCache:
         subjects: Sequence[str],
         config: Mapping[str, Any],
         shard_relpaths: Optional[Sequence[str]] = None,
+        record_keys: Optional[Sequence[str]] = None,
     ) -> None:
         """Register one generation's recordings rows, subjects and preprocessing config.
 
@@ -505,7 +544,23 @@ class ShardCache:
                 else None,
             ),
         )
+        if record_keys:
+            # Exactly-once recording commit, atomic with the generation's
+            # metadata: a producer crash *before* this commit leaves neither
+            # the metadata nor the keys behind, so restarting re-ingests the
+            # unfinished generation's recordings instead of losing them.
+            self.db.executemany(
+                "INSERT OR IGNORE INTO committed_recordings"
+                " (recording_key, generation, committed_at) VALUES (?, ?, ?)",
+                [(str(key), int(generation), time.time()) for key in record_keys],
+            )
         self.db.commit()
+
+    def committed_recording_keys(self) -> frozenset:
+        """All recording keys ever committed through registered generations."""
+        return frozenset(
+            row[0] for row in self.db.execute("SELECT recording_key FROM committed_recordings")
+        )
 
     # ------------------------------------------------------------------
     # generation advancement & view publication
@@ -671,6 +726,24 @@ class ShardCache:
                 "UPDATE shards SET state = 'retired' WHERE shard_relpath = ?", (rel,)
             )
         self.db.commit()
+
+        # Reclaim stale view directories.  view_gen<N> hardlinks the store
+        # inodes, so a leftover view defeats every retirement above: the
+        # unlinked store payload stays allocated on disk.  We keep the current
+        # view and its immediate predecessor — a lagging non-managing rank
+        # observed through the symlink may still be mid-cycle on the previous
+        # generation — and drop anything older.  Safety property: dropped
+        # views are >= 2 generations behind, which no in-flight cycle may
+        # reference (cycles never span two advances), and memmaps/open files
+        # pin inodes anyway, so only lazy per-read opens (compressed shards)
+        # could notice — exactly the case the one-generation grace covers.
+        for stale in sorted(self.root_dir.glob("view_gen*")):
+            try:
+                stale_gen = int(stale.name[len("view_gen"):])
+            except ValueError:
+                continue
+            if stale_gen < generation - 1 and stale.is_dir() and not stale.is_symlink():
+                shutil.rmtree(stale, ignore_errors=True)
 
         self._evict_to_quota()
         return view_dir
