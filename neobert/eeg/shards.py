@@ -70,6 +70,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset, Sampler
 
+from . import shardcodec
 from .data import EEGAugment, EEGCollator, canonicalize_coords, coords_from_names
 from .preprocess import (
     CHANNEL_BUCKET_PAD_TARGETS,
@@ -254,9 +255,23 @@ class ShardWriter:
         window_uid_start: int = 0,
         on_shard_sealed: Optional[Any] = None,
         id_allocator: Optional[IdAllocator] = None,
+        compression: str = "none",
+        compression_level: int = 3,
+        delta_encode: bool = False,
+        block_target_bytes: int = 256 * 1024,
     ) -> None:
         if max_shard_bytes < _ALIGN_BYTES:
             raise ValueError("max_shard_bytes must be >= 64")
+        compression = str(compression).lower()
+        if compression not in ("none", "zstd", "zlib"):
+            raise ValueError("compression must be 'none', 'zstd' or 'zlib'")
+        self.compression = compression
+        self._codec_id = shardcodec.resolve_codec(compression) if compression != "none" else 0
+        self._compression_level = int(compression_level)
+        self._delta_encode = bool(delta_encode)
+        if block_target_bytes < 4096:
+            raise ValueError("block_target_bytes must be >= 4096")
+        self.block_target_bytes = int(block_target_bytes)
         if generation < 0:
             raise ValueError("generation must be >= 0")
         self.root_dir = Path(root_dir)
@@ -299,6 +314,14 @@ class ShardWriter:
         self._shard_offsets: Dict[Tuple[int, int], int] = defaultdict(int)
         self._shard_relpaths: Dict[Tuple[int, int], str] = {}
         self._pending_rows: Dict[Tuple[int, int], List[Dict[str, Any]]] = defaultdict(list)
+        # Compressed mode: pending windows accumulate in a block buffer until
+        # it reaches block_target_bytes raw, then compress+write as one block.
+        self._block_buffers: Dict[Tuple[int, int], List[bytes]] = defaultdict(list)
+        self._block_raw_bytes: Dict[Tuple[int, int], int] = defaultdict(int)
+        self._block_windows: Dict[Tuple[int, int], int] = defaultdict(int)
+        self._block_counts: Dict[Tuple[int, int], int] = defaultdict(int)
+        self._n_windows_in_shard: Dict[Tuple[int, int], int] = defaultdict(int)
+        self._block_index_entries: Dict[Tuple[int, int], List[Tuple[int, int, int, int]]] = {}
 
         self._shard_index_rows: List[Dict[str, Any]] = []
         self._recordings: List[Dict[str, Any]] = []
@@ -319,6 +342,11 @@ class ShardWriter:
         # consumer that must not die mid-generation (the rolling producer)
         # catches inside its own callback.
         self._on_shard_sealed = on_shard_sealed
+        # Optional window-selection hook, set post-construction by the
+        # streaming producer (see Producer._make_window_selector): receives
+        # the time-ordered passing window indices of one record, returns the
+        # subset to write, or None for "write everything".
+        self._window_selector = None
         self._window_counts: Dict[str, int] = {"train": 0, "val": 0}
         self._bucket_counts: Dict[str, int] = {str(b): 0 for b in range(4)}
         self._finalized = False
@@ -369,9 +397,29 @@ class ShardWriter:
 
     def _seal_shard(self, key: Tuple[int, int]) -> None:
         """Close the open shard for ``key``, hash it, and write its manifest."""
+        if self.compression != "none":
+            self._flush_block(key)
         handle = self._shard_handles.pop(key, None)
         if handle is None:
             return
+        if self.compression != "none":
+            # Compressed shards are self-describing: block index followed by a
+            # fixed footer appended after the last compressed block, before
+            # the file is closed and hashed.
+            entries = self._block_index_entries.pop(key, [])
+            index_offset = self._shard_offsets[key]
+            index_bytes = shardcodec.pack_index(entries)
+            handle.write(index_bytes)
+            handle.write(
+                shardcodec.pack_footer(
+                    self._codec_id,
+                    self._delta_encode,
+                    len(entries),
+                    self._n_windows_in_shard[key],
+                    index_offset,
+                    len(index_bytes),
+                )
+            )
         handle.close()
         split_id, bucket = key
         relpath = self._shard_relpaths.pop(key)
@@ -405,6 +453,8 @@ class ShardWriter:
         )
         self._shard_offsets[key] = 0
         self._shard_indices[key] += 1
+        self._block_counts[key] = 0
+        self._n_windows_in_shard[key] = 0
         if self._on_shard_sealed is not None:
             self._on_shard_sealed(dict(self._shard_index_rows[-1]))
 
@@ -437,6 +487,62 @@ class ShardWriter:
             self._shard_offsets[key] = offset
 
         return handle, self._shard_relpaths[key], offset
+
+    def _ensure_shard_open(self, key: Tuple[int, int]) -> None:
+        """Open the current compressed-shard file for ``key`` if needed."""
+        if key in self._shard_handles:
+            return
+        split_id, bucket = key
+        relpath = f"shards/{self._shard_stem(split_id, bucket, self._shard_indices[key])}.bin"
+        path = self.root_dir / relpath
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._shard_handles[key] = path.open("wb")
+        self._shard_relpaths[key] = relpath
+        self._shard_offsets[key] = 0
+
+    def _flush_block(self, key: Tuple[int, int]) -> None:
+        """Compress and append the pending block of ``key`` to its shard.
+
+        Never rotates: rotation happens at block boundaries in
+        :meth:`_rotate_compressed_shard`, before the first window of a new
+        block is buffered, so every pending row's ``block_id`` refers to the
+        shard currently open.
+        """
+        n_windows = self._block_windows[key]
+        if n_windows == 0:
+            return
+        raw = b"".join(self._block_buffers[key])
+        blob = shardcodec.compress_block(raw, self._codec_id, self._compression_level)
+        self._ensure_shard_open(key)
+        handle = self._shard_handles[key]
+        offset = self._shard_offsets[key]
+        entries = self._block_index_entries.setdefault(key, [])
+        entries.append((offset, len(blob), len(raw), n_windows))
+        handle.write(blob)
+        self._shard_offsets[key] = offset + len(blob)
+        self._block_counts[key] += 1
+        self._block_buffers[key] = []
+        self._block_raw_bytes[key] = 0
+        self._block_windows[key] = 0
+
+    def _rotate_compressed_shard(self, key: Tuple[int, int]) -> None:
+        """Seal and reopen when the current compressed shard is full.
+
+        Must only be called with an empty block buffer; the capacity check is
+        conservative (assumes incompressible blocks) so a sealed shard can
+        overshoot its cap by at most one block, mirroring uncompressed
+        rotation semantics.
+        """
+        if self._block_windows[key] != 0:
+            raise RuntimeError("rotation requires an empty block buffer")
+        if key not in self._shard_handles:
+            return
+        cap = self._shard_cap_bytes(key)
+        if self._shard_offsets[key] + 2 * self.block_target_bytes <= cap:
+            return
+        self._seal_shard(key)
+        self._block_counts[key] = 0
+        self._n_windows_in_shard[key] = 0
 
     def add_record(
         self,
@@ -521,6 +627,13 @@ class ShardWriter:
             raise ValueError("channel_names length must match signal channels")
 
         passing = np.nonzero(qc_result.window_pass)[0]
+        if self._window_selector is not None:
+            # Budget hook (streaming producer): a callable receiving the time-
+            # ordered passing indices plus the canonical subject id, returning
+            # the subset to write (or None for everything).
+            selected = self._window_selector(passing, canon_subj, ds_lower)
+            if selected is not None:
+                passing = np.asarray(sorted(int(p) for p in selected), dtype=passing.dtype)
         if passing.size == 0:
             return 0
 
@@ -581,20 +694,38 @@ class ShardWriter:
         )
 
         written = 0
+        compressed = self.compression != "none"
         for w_idx in passing:
             start = int(qc_result.window_starts[w_idx])
             seg = qc_result.signal_uv[:, start : start + win_samples]
             quant = np.clip(np.rint(seg * inv_scale), -32767, 32767).astype(
                 np.int16, copy=False
             )
-            raw_bytes = np.ascontiguousarray(quant).tobytes()
-            handle, relpath, byte_offset = self._open_or_rotate_shard(
-                key, len(raw_bytes)
-            )
-            handle.write(raw_bytes)
-            self._shard_offsets[key] = byte_offset + len(raw_bytes)
+            quant = np.ascontiguousarray(quant)
+            if compressed:
+                if self._block_windows[key] == 0:
+                    self._rotate_compressed_shard(key)
+                if self._delta_encode:
+                    quant = shardcodec.delta_encode(quant)
+                window_bytes = quant.tobytes()
+                byte_offset = self._block_raw_bytes[key]
+                self._block_buffers[key].append(window_bytes)
+                self._block_raw_bytes[key] += len(window_bytes)
+                self._block_windows[key] += 1
+                block_id = self._block_counts[key]
+                if self._block_raw_bytes[key] >= self.block_target_bytes:
+                    self._flush_block(key)
+            else:
+                raw_bytes = quant.tobytes()
+                handle, relpath, byte_offset = self._open_or_rotate_shard(
+                    key, len(raw_bytes)
+                )
+                handle.write(raw_bytes)
+                self._shard_offsets[key] = byte_offset + len(raw_bytes)
+                block_id = None
 
             mask_hex = pack_valid_mask(qc_result.channel_window_valid[w_idx]).hex()
+            row_extra = {"block_id": block_id} if compressed else {}
             self._pending_rows[key].append(
                 {
                     "window_uid": (
@@ -608,13 +739,20 @@ class ShardWriter:
                     "canonical_subject_id": canon_subj,
                     "subject_index": subject_idx,
                     "byte_offset": byte_offset,
+                    # Position of this window on the source recording's
+                    # timeline (index into qc_result.window_starts).  Required
+                    # for time-stratified sampling audit and for ordering
+                    # windows within a recording without re-running QC.
+                    "window_index": int(w_idx),
                     "n_channels": n_channels,
                     "window_samples": win_samples,
                     "channel_bucket": bucket,
                     "valid_mask_hex": mask_hex,
                     "reference_type": ref_id,
+                    **row_extra,
                 }
             )
+            self._n_windows_in_shard[key] += 1
             if self._id_allocator is None:
                 self._next_window_uid += 1
             self._window_counts[ID_TO_SPLIT[split_id]] += 1
@@ -659,7 +797,10 @@ class ShardWriter:
         """Seal open shards, assert split invariants, write index + metadata."""
         if self._finalized:
             raise RuntimeError("ShardWriter has already been finalized")
-        for key in list(self._shard_handles):
+        # Compressed shards may hold rows entirely in the pending block
+        # buffer with no file opened yet; seal every key with either state.
+        seal_keys = set(self._shard_handles) | set(self._pending_rows)
+        for key in sorted(seal_keys):
             self._seal_shard(key)
         self._close_handles()
 
@@ -802,6 +943,14 @@ def verify_shard_corpus(root_dir: Union[str, Path], deep: bool = False) -> Dict[
                 f"shard {rel} row count mismatch: index says {shard['n_rows']}, "
                 f"manifest has {len(rows)}"
             )
+        compressed_header = None
+        if shardcodec.probe_compressed(shard_path):
+            compressed_header = shardcodec.read_compressed_header(shard_path)
+            if compressed_header["n_windows"] != len(rows):
+                raise ValueError(
+                    f"compressed shard {rel} footer window count "
+                    f"{compressed_header['n_windows']} != manifest rows {len(rows)}"
+                )
         total_rows += len(rows)
         is_train = int(shard["split"]) == SPLIT_TO_ID["train"]
         for row in rows:
@@ -814,10 +963,23 @@ def verify_shard_corpus(root_dir: Union[str, Path], deep: bool = False) -> Dict[
                     raise ValueError(
                         f"held-out subject {row['canonical_subject_id']!r} found in train shard {rel}"
                     )
-            end_byte = (
-                int(row["byte_offset"])
-                + int(row["n_channels"]) * int(row["window_samples"]) * 2
-            )
+            window_bytes = int(row["n_channels"]) * int(row["window_samples"]) * 2
+            if compressed_header is not None:
+                block_id = int(row.get("block_id", -1))
+                entries = compressed_header["entries"]
+                if block_id < 0 or block_id >= len(entries):
+                    raise ValueError(
+                        f"window_uid={row['window_uid']} has invalid block_id "
+                        f"{block_id} in compressed shard {rel}"
+                    )
+                _, _, raw_len, _ = entries[block_id]
+                if int(row["byte_offset"]) + window_bytes > raw_len:
+                    raise ValueError(
+                        f"window_uid={row['window_uid']} exceeds block {block_id} "
+                        f"of compressed shard {rel}"
+                    )
+                continue
+            end_byte = int(row["byte_offset"]) + window_bytes
             if end_byte > size:
                 raise ValueError(
                     f"window_uid={row['window_uid']} exceeds shard {rel} size "
@@ -856,6 +1018,7 @@ class ShardedEEGDataset(Dataset):
         verify: bool = True,
         generation: Optional[int] = None,
         memmap_capacity: int = 1024,
+        block_cache_capacity: int = 256,
     ) -> None:
         if split not in ("train", "val"):
             raise ValueError("split must be 'train' or 'val'")
@@ -914,11 +1077,17 @@ class ShardedEEGDataset(Dataset):
         self._subject_index = np.empty(n_total, dtype=np.int32)
         self._window_uid = np.empty(n_total, dtype=np.int64)
         self._shard_slot = np.empty(n_total, dtype=np.int32)
+        self._block_id = np.zeros(n_total, dtype=np.int32)
         self._valid_mask_packed = np.zeros((n_total, _MASK_BYTES), dtype=np.uint8)
+        self._window_index = np.empty(n_total, dtype=np.int32)
         self._n_subjects = 0
         self._n_datasets = 0
 
         self._shard_relpaths: List[str] = []
+        # Compressed-shard block metadata, keyed by shard slot.  Probed once
+        # per shard at load time (footer magic); the small index is kept in
+        # RAM, compressed payloads never enter memmap.
+        self._shard_headers: Dict[int, Dict[str, Any]] = {}
         pos = 0
         for slot, shard in enumerate(shard_entries):
             rows = _read_table(self.root_dir / shard["manifest_relpath"], fmt)
@@ -928,10 +1097,16 @@ class ShardedEEGDataset(Dataset):
                     f"index says {shard['n_rows']}, manifest has {len(rows)}"
                 )
             self._shard_relpaths.append(str(shard["shard_relpath"]))
+            shard_path = self.root_dir / str(shard["shard_relpath"])
+            if shardcodec.probe_compressed(shard_path):
+                self._shard_headers[slot] = shardcodec.read_compressed_header(shard_path)
             for row in rows:
                 i = pos
                 self._byte_offset[i] = int(row["byte_offset"])
+                if slot in self._shard_headers:
+                    self._block_id[i] = int(row.get("block_id", -1))
                 n_ch = int(row["n_channels"])
+                self._window_index[i] = int(row.get("window_index", -1))
                 self._n_channels[i] = n_ch
                 self._window_samples_col[i] = int(row["window_samples"])
                 self._channel_bucket[i] = int(row["channel_bucket"])
@@ -1000,6 +1175,14 @@ class ShardedEEGDataset(Dataset):
         if self.memmap_capacity < 1:
             raise ValueError("memmap_capacity must be >= 1")
         self._memmaps = _MemmapLRU(self.memmap_capacity)
+        # Decompressed-block LRU, per worker process.  Decompression, not
+        # cache hits, is the primary throughput mechanism: batches draw
+        # windows randomly, so blocks (~256 KiB) are small enough that
+        # inflating one costs well under a millisecond.
+        self.block_cache_capacity = int(block_cache_capacity)
+        if self.block_cache_capacity < 1:
+            raise ValueError("block_cache_capacity must be >= 1")
+        self._blocks: "OrderedDict[Tuple[int, int], bytes]" = OrderedDict()
 
     def __len__(self) -> int:
         return self._length
@@ -1022,6 +1205,7 @@ class ShardedEEGDataset(Dataset):
             "canonical_subject_id": str(rec_meta.get("canonical_subject_id", "")),
             "subject_index": int(self._subject_index[i]),
             "shard_relpath": self._shard_relpaths[int(self._shard_slot[i])],
+            "window_index": int(self._window_index[i]),
             "byte_offset": int(self._byte_offset[i]),
             "n_channels": n_ch,
             "window_samples": int(self._window_samples_col[i]),
@@ -1039,7 +1223,52 @@ class ShardedEEGDataset(Dataset):
     def __getstate__(self) -> Dict[str, Any]:
         state = self.__dict__.copy()
         state["_memmaps"] = _MemmapLRU(self.memmap_capacity)
+        state["_blocks"] = OrderedDict()
         return state
+
+    def _read_compressed_window(
+        self,
+        slot: int,
+        header: Dict[str, Any],
+        block_id: int,
+        byte_offset: int,
+        n_ch: int,
+        win_len: int,
+    ) -> np.ndarray:
+        """Inflate the block holding one window and slice the window out.
+
+        Blocks are small (~256 KiB) so the random-access amplification stays
+        proportional to the block, never the shard; this is what keeps a
+        compressed corpus compatible with the shuffled batch sampler.
+        """
+        key = (slot, block_id)
+        block = self._blocks.pop(key, None)
+        if block is None:
+            entries = header["entries"]
+            if block_id < 0 or block_id >= len(entries):
+                raise ValueError(
+                    f"invalid block_id {block_id} for compressed shard "
+                    f"{self._shard_relpaths[slot]}"
+                )
+            off, clen, raw_len, _ = entries[block_id]
+            with open(self.root_dir / self._shard_relpaths[slot], "rb") as fh:
+                fh.seek(off)
+                blob = fh.read(clen)
+            block = shardcodec.decompress_block(blob, header["codec_id"], raw_len)
+            if len(block) != raw_len:
+                raise ValueError(
+                    f"corrupt block {block_id} in {self._shard_relpaths[slot]}: "
+                    f"inflated {len(block)} != index {raw_len}"
+                )
+        self._blocks[key] = block  # refresh recency (hit or miss)
+        while len(self._blocks) > self.block_cache_capacity:
+            self._blocks.popitem(last=False)
+        arr = np.frombuffer(
+            block, dtype=np.int16, count=n_ch * win_len, offset=byte_offset
+        ).reshape(n_ch, win_len)
+        if header["delta"]:
+            arr = shardcodec.delta_decode(arr)
+        return arr
 
     def __getitem__(self, index: int) -> Dict[str, torch.Tensor]:
         if index < 0:
@@ -1052,9 +1281,17 @@ class ShardedEEGDataset(Dataset):
         n_ch = int(self._n_channels[i])
         win_len = int(self._window_samples_col[i])
         elem_offset = int(self._byte_offset[i]) // 2
+        slot = int(self._shard_slot[i])
 
-        mm = self._get_memmap(self._shard_relpaths[int(self._shard_slot[i])])
-        raw_i16 = mm[elem_offset : elem_offset + n_ch * win_len].reshape(n_ch, win_len)
+        header = self._shard_headers.get(slot)
+        if header is None:
+            mm = self._get_memmap(self._shard_relpaths[slot])
+            raw_i16 = mm[elem_offset : elem_offset + n_ch * win_len].reshape(n_ch, win_len)
+        else:
+            raw_i16 = self._read_compressed_window(
+                slot, header, int(self._block_id[i]),
+                int(self._byte_offset[i]), n_ch, win_len,
+            )
         seg = raw_i16.astype(np.float32) * rec["scale_uv_per_lsb"]
 
         if self.normalization == "robust":

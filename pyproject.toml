@@ -44,4 +44,5 @@ eeg = [
     "braindecode>=0.8",
     "moabb>=1.1",
     "mat73>=0.6",
+    "zstandard>=0.23",
 ]
