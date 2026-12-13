@@ -277,17 +277,18 @@ def test_advance_generation_view_is_training_ready(tmp_path, gen0, valgen):
     # Deep verify passes because the view hardlinks verified inodes.
     verify_shard_corpus(view, deep=True)
 
-    # Prefetch gen1, then advance: gen0 payloads leave the store, but the
-    # already-published gen0 view stays fully readable (generation-boundary
-    # safety for a sampling cycle still in flight).
+    # Prefetch gen1, then advance: the rolling cache keeps gen0 resident —
+    # the persistent pool only shrinks at the high watermark.  gen1's view is
+    # cumulative: gen0 + gen1 shards.
     _admit_generation(cache, gen1)
     cache.advance_generation(1)
     resident = {r["shard_relpath"] for r in cache.resident_rows()}
     assert {r["shard_relpath"] for r in gen1["index_rows"]} <= resident
-    assert not ({r["shard_relpath"] for r in gen0["index_rows"]} & resident)
+    assert {r["shard_relpath"] for r in gen0["index_rows"]} <= resident, \
+        "cumulative snapshot: gen0 shards must survive the advance to gen1"
 
-    # The old view directory contents remain complete even though the payloads
-    # were unlinked from the store: hardlinked inodes keep them alive.
+    # The frozen gen0 view remains complete and correct — snapshot membership
+    # is pinned at publish time regardless of what later views contain.
     old_view_dir = cache.root_dir / "view_gen0"
     assert old_view_dir.is_dir()
     verify_shard_corpus(old_view_dir, deep=True)
@@ -295,10 +296,11 @@ def test_advance_generation_view_is_training_ready(tmp_path, gen0, valgen):
     assert len(ds_old) == 9
     assert torch.isfinite(ds_old[3]["patches"]).all()
 
-    # The new view exposes only gen1 train + val.
+    # The new view is cumulative: subjects of BOTH generations are exposed.
     ds_new = ShardedEEGDataset(view, split="train", verify=True)
     subjects = {ds_new.row(i)["canonical_subject_id"] for i in range(len(ds_new))}
-    assert subjects == set(gen1["subjects"])
+    assert subjects == set(gen0["subjects"]) | set(gen1["subjects"])
+    assert len(ds_new) == 18  # 2 generations x 3 records x 3 windows
     cache.close()
 
 
@@ -334,7 +336,8 @@ def test_rolling_simulation_scaled(tmp_path):
         g: sum(int(r["size_bytes"]) for r in gens[g]["index_rows"]) for g in gens
     }
     val_bytes = sum(int(r["size_bytes"]) for r in val["index_rows"])
-    quota = val_bytes + max(gen_bytes.values()) * 2 + 1
+    # Append-only mode: everything fits, nothing is ever evicted.
+    quota = val_bytes + sum(gen_bytes.values()) + 1
 
     cache = ShardCache(tmp_path / "cache", quota_bytes=quota)
     cache.register_metadata(-1, val["recordings"], val["subjects"], val["config"], shard_relpaths=[r["shard_relpath"] for r in val["index_rows"]])
@@ -366,8 +369,78 @@ def test_rolling_simulation_scaled(tmp_path):
         assert cache.usage_bytes() <= quota, f"quota exceeded after advancing to gen{gen}"
         verify_shard_corpus(view, deep=True)
         ds = ShardedEEGDataset(view, split="train", verify=True)
+        # Cumulative snapshot: the pool at gen N is the union of everything
+        # admitted so far — cross-generation mixing comes free.
         subjects = {ds.row(i)["canonical_subject_id"] for i in range(len(ds))}
-        assert subjects == set(gens[gen]["subjects"])
+        expected = set().union(*[set(gens[g]["subjects"]) for g in range(gen + 1)])
+        assert subjects == expected
+    cache.close()
+
+
+def test_rolling_eviction_high_watermark(tmp_path):
+    """Rolling cache eviction at the high watermark: when the quota cannot
+    hold the cumulative pool, the oldest registered generations leave FUTURE
+    views — but frozen snapshots keep their hardlinked inodes, so in-flight
+    cycles are never corrupted."""
+    n_gens = 4
+    gens = {
+        g: _build_generation(
+            tmp_path / f"gen{g}", g, n_records=2, seed=20 + g, max_shard_bytes=60_000
+        )
+        for g in range(n_gens)
+    }
+    val = _build_generation(tmp_path / "val", 0, n_records=1, with_val=True, seed=97)
+    gen_bytes = {
+        g: sum(int(r["size_bytes"]) for r in gens[g]["index_rows"]) for g in gens
+    }
+    val_bytes = sum(int(r["size_bytes"]) for r in val["index_rows"])
+    # Tight quota: cannot hold the full pool — forces rolling eviction.
+    quota = val_bytes + max(gen_bytes.values()) * 2 + 1
+
+    cache = ShardCache(tmp_path / "cache", quota_bytes=quota)
+    cache.register_metadata(-1, val["recordings"], val["subjects"], val["config"], shard_relpaths=[r["shard_relpath"] for r in val["index_rows"]])
+    for g in range(n_gens):
+        _register(cache, g, gens[g])
+    _admit_generation(cache, val)
+    _admit_generation(cache, gens[0])
+    view = cache.advance_generation(0)
+
+    evicted_gen0_seen = False
+    for gen in range(1, n_gens):
+        _admit_generation(cache, gens[gen])
+        # Logical quota always holds — eviction keeps SQLite accounting in
+        # bounds even when hardlink pinning delays physical reclamation.
+        assert cache.usage_bytes() <= quota, f"quota exceeded after admitting gen{gen}"
+        view = cache.advance_generation(gen)
+        verify_shard_corpus(view, deep=True)
+
+        # Frozen-snapshot integrity: the moment gen0's shards are evicted
+        # from the store, the gen0/gen1 views that linked them must STILL be
+        # fully readable — hardlinked inodes outlive store unlinking, which
+        # is exactly what keeps in-flight cycles uncorrupted.
+        resident_now = {r["shard_relpath"] for r in cache.resident_rows()}
+        gen0_names = {r["shard_relpath"] for r in gens[0]["index_rows"]}
+        if not (gen0_names & resident_now) and not evicted_gen0_seen:
+            evicted_gen0_seen = True
+            for stale_name in (f"view_gen{gen - 1}",):
+                frozen_dir = cache.root_dir / stale_name
+                if frozen_dir.is_dir():
+                    frozen = ShardedEEGDataset(frozen_dir, split="train", verify=False)
+                    assert len(frozen) > 0
+                    assert torch.isfinite(frozen[0]["patches"]).all()
+
+    # Oldest-first rolling eviction: gen0's shards must be the first victims
+    # once newer generations need the space.
+    assert evicted_gen0_seen, "gen0 should have been rolled out of the pool"
+    resident = {r["shard_relpath"] for r in cache.resident_rows()}
+    assert not (gen0_names & resident)
+
+    ds_final = ShardedEEGDataset(view, split="train", verify=True)
+    final_subjects = {ds_final.row(i)["canonical_subject_id"] for i in range(len(ds_final))}
+    assert not (set(gens[0]["subjects"]) & final_subjects), \
+        "evicted generation must disappear from new views"
+    # The newest generation is always present.
+    assert set(gens[n_gens - 1]["subjects"]) <= final_subjects
     cache.close()
 
 
@@ -677,16 +750,12 @@ def test_publication_journal_published_crash_completes_commit(tmp_path, gen0, va
         "reconciliation must complete the commit, not roll it back"
     )
     assert cache2.db.execute("SELECT COUNT(*) FROM publication_journal").fetchone()[0] == 0
-    # Generation 0's train shards are retired in metadata.
-    retired = cache2.db.execute(
-        "SELECT COUNT(*) FROM shards WHERE state = 'retired' AND generation = 0 AND split = 0"
+    # Rolling cache: advancing does NOT retire generation 0 — its shards
+    # stay resident in the persistent pool (cumulative snapshots).
+    resident = cache2.db.execute(
+        "SELECT COUNT(*) FROM shards WHERE state = 'resident' AND generation = 0 AND split = 0"
     ).fetchone()[0]
-    assert retired > 0
-    # And their payloads were unlinked from the store.
-    for (rel,) in cache2.db.execute(
-        "SELECT shard_relpath FROM shards WHERE state = 'retired' AND generation = 0"
-    ).fetchall():
-        assert not (cache2.store_dir / rel).exists()
+    assert resident > 0
     cache2.close()
 
 

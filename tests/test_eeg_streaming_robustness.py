@@ -56,9 +56,11 @@ def test_disk_usage_bounded_and_staging_clean(tmp_path):
     ]
     assert not leftovers, f"staging payload leak: {leftovers[:5]}"
 
-    # Advance through all generations.  Retirement is exact: after the final
-    # advance, the resident footprint must be validation + the last train
-    # generation only — everything the consumer passed is unlinked.
+    # Advance through all generations.  Rolling cache (persistent pool):
+    # nothing is retired at generation boundaries, so with a quota that fits
+    # the whole corpus the resident footprint is validation + EVERY train
+    # generation, and usage accounting is exact against the shard index.
+    # Boundedness-under-pressure is covered by test_rolling_eviction_high_watermark.
     cache = ShardCache(tmp_path / "cache", quota_bytes=512 * 1024**2)
     generations = [
         int(row[0])
@@ -71,8 +73,7 @@ def test_disk_usage_bounded_and_staging_clean(tmp_path):
     usage = cache.usage_bytes()
     expected = cache.db.execute(
         """SELECT COALESCE(SUM(size_bytes), 0) FROM shards
-             WHERE state = 'resident' AND (split = 1 OR generation = ?)""",
-        (generations[-1],),
+             WHERE state = 'resident' AND (split = 1 OR generation >= 0)""",
     ).fetchone()[0]
     resident_gens = {
         row[0]
@@ -81,10 +82,12 @@ def test_disk_usage_bounded_and_staging_clean(tmp_path):
         ).fetchall()
     }
     cache.close()
-    assert resident_gens == {generations[-1]}, (
-        f"resident train generations {sorted(resident_gens)} — retirement is not dropping passed generations (P0-1)"
+    assert resident_gens == set(generations), (
+        f"resident train generations {sorted(resident_gens)} — cumulative pool "
+        "must retain everything the quota can hold"
     )
     assert usage == expected
+    assert usage <= 512 * 1024**2
 
 
 def test_exactly_once_across_restart(tmp_path):

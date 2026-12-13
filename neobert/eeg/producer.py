@@ -429,12 +429,14 @@ class Producer:
                     self.cache.admit(row, payload_src, manifest_src)
                     break
                 except CachePressureError as pressure_error:
-                    # Registered generations are never evictable, so pressure
-                    # with no debris means the working set does not fit the
-                    # quota.  Space frees only when the consumer advances and
-                    # retires generations — but the consumer needs the very
-                    # generations stuck here: a circular wait with no exit.
-                    # Fail loud rather than hang silently.
+                    # Pressure here means eviction could not free enough:
+                    # debris is gone and rolling eviction only spares the
+                    # irreducible working set (validation + active generation
+                    # + the in-admission generation).  Space can still free
+                    # as the consumer advances — pinned inodes release at
+                    # view rotation — so keep waiting, but not forever: a
+                    # quota that cannot hold the working set never resolves,
+                    # and a silent hang reads as a healthy producer.
                     if self.clock() - pressure_started > self.backpressure_timeout_seconds:
                         raise ProducerError(
                             f"cache pressure unresolved after "

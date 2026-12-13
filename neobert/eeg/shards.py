@@ -1434,9 +1434,11 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
     8 ranks — at corpus scale.
 
     Generation semantics: the sampler plans over whatever rows the dataset
-    exposes (i.e. the shards of the active generation).  Because shard
-    retirement happens only at generation boundaries, a plan never references
-    an evicted shard within its own epoch/cycle.
+    exposes — under the rolling cache that is the cumulative snapshot view
+    (every pool shard born up to the active generation), so cross-generation
+    mixing is the default distribution.  Frozen views hardlink their members,
+    so even rolling watermark eviction cannot pull a shard from under an
+    in-flight cycle: the inode lives in the view until rotation.
     """
 
     is_distributed_bucket_sampler: bool = True

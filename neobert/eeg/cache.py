@@ -465,11 +465,17 @@ class ShardCache:
             )
             self.db.commit()
 
+            # Rolling-cache view (cumulative snapshot): generation N's view is
+            # every resident train shard born at or before N, plus validation —
+            # the persistent pool as visible at this snapshot.  A shard evicted
+            # by the rolling watermark stops appearing in FUTURE views, but
+            # views that already linked it keep their hardlinks and their
+            # cycles complete intact: snapshot membership is frozen at publish.
             view_rows = [
                 row
                 for row in self.resident_rows()
                 if row["split"] == SPLIT_TO_ID["val"]
-                or (row["split"] == SPLIT_TO_ID["train"] and row["generation"] == generation)
+                or (row["split"] == SPLIT_TO_ID["train"] and row["generation"] <= generation)
             ]
             self._build_view(generation, view_rows)
 
@@ -482,27 +488,16 @@ class ShardCache:
             )
             self.db.commit()
 
-        # COMMITTED phase: pointer flip and retirement metadata in one
-        # transaction, then best-effort file reclamation.  A crash anywhere
-        # in here replays from 'published' and redoes exactly these steps.
-        retired = self.db.execute(
-            """SELECT shard_relpath, manifest_relpath FROM shards
-                 WHERE state = 'resident' AND split = ? AND generation < ?""",
-            (SPLIT_TO_ID["train"], generation),
-        ).fetchall()
+        # COMMITTED phase: flip the pointer and close the journal in one
+        # transaction.  Rolling cache (persistent pool): advancing no longer
+        # retires older generations — published shards stay resident until the
+        # high-watermark eviction in _evict_to_quota, and their store files
+        # survive because views pin the inodes they snapshot.
         self._set_current_generation(generation)
-        for rel, _mrel in retired:
-            self.db.execute(
-                "UPDATE shards SET state = 'retired' WHERE shard_relpath = ?", (rel,)
-            )
         self.db.execute(
             "DELETE FROM publication_journal WHERE generation = ?", (generation,)
         )
         self.db.commit()
-
-        for rel, mrel in retired:
-            (self.store_dir / rel).unlink(missing_ok=True)
-            (self.store_dir / mrel).unlink(missing_ok=True)
 
         # Reclaim stale view directories.  view_gen<N> hardlinks the store
         # inodes, so a leftover view defeats every retirement above: the
@@ -607,17 +602,24 @@ class ShardCache:
     def _evict_to_quota(
         self, needed_bytes: int = 0, exclude_generation: Optional[int] = None
     ) -> List[str]:
-        """Drop unregistered shards until quota holds, newest-first.
+        """Drop shards until quota holds: debris first, then rolling eviction.
 
-        Eviction is a debris-recovery valve, not a prefetch budget mechanism:
-        a generation whose metadata is registered is part of the committed
-        corpus — its recording keys are consumed — so evicting it converts a
-        transient space problem into permanent, silent corpus loss (the
-        consumer skips the incomplete generation and the records can never
-        be re-ingested).  The active and grace generations are likewise
-        untouchable because in-flight cycles read them.  What remains is
-        unregistered prefetch debris and crash leftovers; when none suffice,
-        :class:`CachePressureError` is the correct fail-loud outcome.
+        Rolling cache (persistent pool): two victim phases.
+        Phase 1 is unregistered prefetch debris and crash leftovers, farthest-
+        future first — never part of the committed corpus, so dropping it
+        loses nothing.  Phase 2 is the high-watermark rolling eviction of the
+        registered pool: oldest birth generation first, everything except the
+        active generation and unpublished prefetch.  Frozen snapshot views
+        hardlink their members' inodes, so unlinked-but-linked shards remain
+        readable to in-flight cycles until their view rotates away — eviction
+        never corrupts a published snapshot, it only shrinks what FUTURE
+        snapshots contain.  Caveat: pinned inodes delay physical reclamation
+        by up to the two-generation view grace, so under a tight physical
+        disk the loop may over-evict (retention shrinks, correctness holds);
+        consumer leases (P1) are the precise fix.  When even the irreducible
+        working set — validation + active generation + unpublished prefetch —
+        exceeds the quota, :class:`CachePressureError` is the correct
+        fail-loud outcome.
         Ties break toward larger shards (fewer evictions for the same space).
 
         ``exclude_generation`` protects the generation currently being
@@ -647,26 +649,61 @@ class ShardCache:
                 (self.current_generation,),
             ).fetchall()
             victim = None
+            # Phase 1 — unregistered debris (prefetch overshoot, crash
+            # leftovers).  Not yet part of the corpus: dropping it never
+            # shrinks training data.  Farthest-from-current first, larger
+            # shards first (the row ordering above).
+            debris = []
             for rel, split, gen, _size, _mrel in rows:
                 if (
                     split != SPLIT_TO_ID["val"]
                     and gen != exclude_generation
-                    # Registered metadata means the generation is part of the
-                    # committed corpus: evicting it is silent data loss, not
-                    # cache management.  Unregistered shards — prefetch debris,
-                    # crash leftovers — are the only legitimate victims.
                     and self.db.execute(
                         "SELECT 1 FROM metadata WHERE generation = ?", (int(gen),)
                     ).fetchone() is None
                 ):
                     victim = (rel, _mrel)
                     break
+            # Phase 2 — rolling eviction of the committed corpus at the high
+            # watermark: oldest birth generation first, never within the
+            # active+grace window.  Frozen per-generation views hardlink the
+            # inode, so already-published snapshots keep the victim intact;
+            # only future views lose it — the sliding part of rolling cache.
+            # Victim safety analysis: frozen snapshot views hardlink every
+            # shard they contain, so ANY already-published shard can be
+            # unlinked from the store without corrupting in-flight cycles —
+            # the inode survives in the view until that view rotates away.
+            # What eviction must NOT touch: shards of generations not yet
+            # published (they would silently never join the corpus) and the
+            # ACTIVE generation (it must still enter future snapshots — this
+            # is what makes a too-small quota fail loud instead of training
+            # on an ever-shrinking sliver).
+            if victim is None:
+                active = self.current_generation
+                rolling = sorted(
+                    (
+                        (rel, _mrel, gen)
+                        for rel, split, gen, _size, _mrel in rows
+                        if (
+                            split != SPLIT_TO_ID["val"]
+                            and gen != exclude_generation
+                            and 0 <= gen < active
+                            and self.db.execute(
+                                "SELECT 1 FROM metadata WHERE generation = ?", (int(gen),)
+                            ).fetchone() is not None
+                        )
+                    ),
+                    key=lambda entry: entry[2],
+                )
+                if rolling:
+                    victim = (rolling[0][0], rolling[0][1])
             if victim is None:
                 raise CachePressureError(
-                    f"cannot free {over} bytes: only validation, registered-corpus, "
-                    f"and active-generation (gen {self.current_generation}) shards "
-                    "remain resident — the working set exceeds quota; "
-                    "increase quota_bytes or shrink generation size"
+                    f"cannot free {over} bytes: only validation, the active "
+                    f"generation (gen {self.current_generation}) and unpublished/"
+                    "in-admission shards remain resident — the irreducible "
+                    "working set exceeds quota; increase quota_bytes or shrink "
+                    "generation size"
                 )
             rel, mrel = victim
             (self.store_dir / rel).unlink(missing_ok=True)
