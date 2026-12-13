@@ -694,13 +694,20 @@ class Producer:
         # checked against measurement after the first generation instead —
         # channel counts per bucket are not known before data is seen.
         if self.generation_max_bytes is not None:
-            need = self.generation_max_bytes * (1 + self.max_prefetch_ahead)
+            # Worst-case resident generations: the in-consumption generation,
+            # the grace generation the consumer may still hold, prefetch-ahead
+            # generations, plus one staging shard (≤ max_shard_bytes, capped
+            # by the generation itself — same model as the measured audit).
+            # Validation sits on top of all of them.
+            staging = min(self.max_shard_bytes, self.generation_max_bytes)
+            need = self.generation_max_bytes * (2 + self.max_prefetch_ahead) + staging
             if need > self.cache.quota_bytes:
                 raise ProducerError(
                     f"capacity misconfiguration: generation_max_bytes "
                     f"{self.generation_max_bytes / 1024**3:.1f} GiB x "
-                    f"(1 + prefetch {self.max_prefetch_ahead}) + validation "
-                    f"exceeds quota_bytes {self.cache.quota_bytes / 1024**3:.1f} GiB — "
+                    f"(active + grace + prefetch {self.max_prefetch_ahead}) + "
+                    f"staging + validation exceeds quota_bytes "
+                    f"{self.cache.quota_bytes / 1024**3:.1f} GiB — "
                     "the circular wait this creates is unrecoverable; shrink the "
                     "generation or increase the quota"
                 )
@@ -756,10 +763,87 @@ class Producer:
             state["val_done"] = True
             self._save_state(state)
 
-        stream_iter = self._round_robin_records()
-        positions: Dict[str, int] = {}
-        try:
-            for spec, record in stream_iter:
+        # Validation-first acquisition (P0-3): while validation is
+        # incomplete, train records are *skipped* — never ingested, never
+        # committed — so the first pass fills the bounded validation corpus
+        # as fast as the sources yield val subjects, and generation 0 no
+        # longer grows unboundedly behind an unfinished validation.  The
+        # second pass re-iterates the sources for training; train keys were
+        # never committed in pass 1, so exactly-once is preserved.  Sources
+        # must be re-iterable (every filesystem/HTTP-backed source is);
+        # set stream.validation_first=false for genuinely one-shot sources.
+        validation_first = bool(_get(self.stream_cfg, "validation_first", True))
+
+        def finish_generation() -> None:
+            nonlocal train_writer, train_windows, gen_keys, generation, produced, capacity_checked
+            self._finalize_and_register(
+                train_writer, generation, "train",
+                record_keys=gen_keys, record_statuses=gen_statuses, record_reasons=gen_reasons,
+            )
+            gen_keys = []
+            log.info(
+                "generation %d complete: %d windows (%.2f h, %s)",
+                generation, train_windows, _window_hours(train_windows, ws),
+                "byte cap" if train_windows < gen_target_windows else "target",
+            )
+            produced += 1
+
+            # Measured capacity audit (once, after generation 0): the
+            # resident footprint worst case is validation + the
+            # in-consumption generation + prefetch-ahead generations + the
+            # grace generation the consumer may still hold + unsealed
+            # staging + the free-space reserve (P0-3).  Registered
+            # generations are never evictable, so a misconfiguration here is
+            # a guaranteed circular wait — fail fast while the operator can
+            # still fix the config.
+            if not capacity_checked and generation == 0:
+                capacity_checked = True
+                measured = self._admitted_bytes.get((generation, 0), 0)
+                val_bytes = self._admitted_bytes.get((0, 1), 0)
+                # Staging worst case: one sealing shard (≤max_shard_bytes),
+                # but never more than the generation itself.  The disk
+                # reserve is NOT part of this logical-quota audit — eviction
+                # already enforces it online as a second ceiling against real
+                # free space, so counting it here would only ever be a false
+                # positive for small corpora.
+                staging = min(self.max_shard_bytes, measured)
+                worst = (
+                    val_bytes
+                    + measured * (2 + self.max_prefetch_ahead)  # active+grace+prefetch
+                    + staging
+                )
+                if measured > 0 and worst > self.cache.quota_bytes:
+                    raise ProducerError(
+                        f"measured capacity overflow: generation 0 admitted "
+                        f"{measured / 1024**3:.2f} GiB, validation "
+                        f"{val_bytes / 1024**3:.2f} GiB; worst-case resident "
+                        f"{worst / 1024**3:.2f} GiB > quota "
+                        f"{self.cache.quota_bytes / 1024**3:.2f} GiB "
+                        "(active + grace + prefetch + staging) — shrink "
+                        "generation_target_hours / generation_max_bytes, lower "
+                        "max_prefetch_ahead, or increase quota_bytes"
+                    )
+
+            generation += 1
+            state["next_generation"] = generation
+            self._save_state(state)
+            train_writer = self._open_writer(
+                generation, f"gen{generation}", state
+            )
+            train_windows = 0
+
+        def run_pass(defer_train: bool) -> int:
+            """Iterate all sources once; returns how many records were seen.
+
+            ``defer_train`` skips train-routed records entirely (validation
+            pass): their keys are never committed, so a later pass re-ingests
+            them exactly once.
+            """
+            nonlocal val_windows, train_windows
+            positions: Dict[str, int] = {}
+            seen = 0
+            for spec, record in self._round_robin_records():
+                seen += 1
                 spec_name = str(_get(spec, "name", _get(spec, "dataset_id", "source")))
                 position = positions.get(spec_name, 0)
                 positions[spec_name] = position + 1
@@ -772,6 +856,15 @@ class Producer:
                 if self.cache.db.execute(
                     "SELECT 1 FROM committed_recordings WHERE recording_key = ?", (key,)
                 ).fetchone() is not None:
+                    continue
+
+                # In-memory exactly-once across passes: a record ingested in
+                # the validation pass is durable-but-uncommitted until its
+                # writer finalizes, so the committed-key check alone cannot
+                # see it.  Without this the second pass re-ingests every
+                # pass-1 val record and overwrites its outcome status —
+                # e.g. a QC_REJECTED vanishing under a later SUCCESS.
+                if key in val_statuses or key in gen_statuses:
                     continue
 
                 if self.policy.is_heldout(record):
@@ -793,6 +886,8 @@ class Producer:
                             val_reasons[key] = outcome["reason"]
                     # Val subjects never enter train — even after val closes.
                 else:
+                    if defer_train:
+                        continue
                     outcome = self._ingest_one(record, spec, train_writer, forced_split="train")
                     train_windows += int(outcome["windows"])
                     if outcome["status"] in COMMITTABLE_STATUSES:
@@ -803,10 +898,20 @@ class Producer:
 
                 if val_writer is not None and val_windows >= val_target_windows:
                     finish_validation()
+                    if defer_train:
+                        # Validation complete: end the first pass now and
+                        # start the training pass — remaining records are
+                        # covered by the re-iteration.
+                        break
 
+                # The byte cap counts sealed shards at admission plus the
+                # unsealed tail the writer is still holding (P0-3) — without
+                # the open bytes the cap overshoots by up to one full shard
+                # per bucket.
                 byte_cap_hit = (
                     self.generation_max_bytes is not None
-                    and self._admitted_bytes.get((generation, 0), 0) >= self.generation_max_bytes
+                    and self._admitted_bytes.get((generation, 0), 0) + train_writer.open_bytes()
+                    >= self.generation_max_bytes
                 )
                 # A generation may not finalize while validation is still
                 # open.  Ordering invariant: validation registers before any
@@ -814,56 +919,26 @@ class Producer:
                 # requires validation — finalizing gen0 early admits gen1
                 # shards whose backpressure gate blocks on consumer progress
                 # that can never happen, a circular wait (verified deadlock
-                # in test_no_train_records_dropped_under_backpressure).  While
-                # validation fills, generation 0 simply keeps growing; its
-                # admission gate is unconditionally open.
-                ready_to_finalize = val_writer is None
-                if ready_to_finalize and (train_windows >= gen_target_windows or (byte_cap_hit and train_windows > 0)):
-                    self._finalize_and_register(
-                        train_writer, generation, "train",
-                        record_keys=gen_keys, record_statuses=gen_statuses, record_reasons=gen_reasons,
-                    )
-                    log.info(
-                        "generation %d complete: %d windows (%.2f h, %s)",
-                        generation, train_windows, _window_hours(train_windows, ws),
-                        "byte cap" if byte_cap_hit and train_windows < gen_target_windows else "target",
-                    )
-                    produced += 1
+                # in test_no_train_records_dropped_under_backpressure).
+                if val_writer is None and (
+                    train_windows >= gen_target_windows
+                    or (byte_cap_hit and train_windows > 0)
+                ):
+                    finish_generation()
+            return seen
 
-                    # Measured capacity audit (once, after generation 0): the
-                    # resident footprint worst case is validation + the
-                    # in-consumption generation + prefetch-ahead generations.
-                    # Registered generations are never evictable, so a
-                    # misconfiguration here is a guaranteed circular wait —
-                    # fail fast while the operator can still fix the config.
-                    if not capacity_checked and generation == 0:
-                        capacity_checked = True
-                        measured = self._admitted_bytes.get((generation, 0), 0)
-                        val_bytes = self._admitted_bytes.get((0, 1), 0)
-                        worst = val_bytes + measured * (1 + self.max_prefetch_ahead)
-                        if measured > 0 and worst > self.cache.quota_bytes:
-                            raise ProducerError(
-                                f"measured capacity overflow: generation 0 admitted "
-                                f"{measured / 1024**3:.2f} GiB, validation "
-                                f"{val_bytes / 1024**3:.2f} GiB; worst-case resident "
-                                f"{worst / 1024**3:.2f} GiB > quota "
-                                f"{self.cache.quota_bytes / 1024**3:.2f} GiB — shrink "
-                                "generation_target_hours / generation_max_bytes, lower "
-                                "max_prefetch_ahead, or increase quota_bytes"
-                            )
-
-                    generation += 1
-                    state["next_generation"] = generation
-                    self._save_state(state)
-                    # No wait loop: the next generation starts immediately,
-                    # ingestion never blocks, and no train record is ever
-                    # dropped.  Backpressure is applied where its cost
-                    # materializes — at shard admission (P0-3).
-                    train_writer = self._open_writer(
-                        generation, f"gen{generation}", state
-                    )
-                    train_windows = 0
-                    gen_keys = []
+        try:
+            pass1_seen = 0
+            if validation_first and not state["val_done"]:
+                pass1_seen = run_pass(defer_train=True)
+            pass2_seen = run_pass(defer_train=False)
+            if validation_first and pass1_seen > 0 and pass2_seen == 0:
+                raise ProducerError(
+                    "validation-first training pass saw zero records although "
+                    "the validation pass saw some: a source is not re-iterable. "
+                    "Set stream.validation_first: false for one-shot sources — "
+                    "silently training on nothing is never acceptable"
+                )
         except Exception:
             _close_unfinalized(train_writer)
             if val_writer is not None:

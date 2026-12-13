@@ -399,6 +399,20 @@ class ShardWriter:
         # invariant would collide when two generations produce B0_00000.bin.
         return f"{ID_TO_SPLIT[split_id]}/g{self.generation:04d}/B{bucket}_{index:05d}"
 
+    def open_bytes(self) -> int:
+        """Bytes already written into shards that are not yet sealed.
+
+        The generation byte cap counts sealed shards only once they are
+        admitted; without this the cap overshoots by up to one full shard
+        per open bucket (P0-3).  For compressed writers the raw buffered
+        bytes are the upper bound — the compressed result is never larger
+        by design intent, and counting raw bytes keeps the cap conservative.
+        """
+        total = sum(int(v) for v in self._shard_offsets.values())
+        if self.compression != "none":
+            total += sum(int(v) for v in self._block_raw_bytes.values())
+        return total
+
     def _seal_shard(self, key: Tuple[int, int]) -> None:
         """Close the open shard for ``key``, hash it, and write its manifest."""
         if self.compression != "none":

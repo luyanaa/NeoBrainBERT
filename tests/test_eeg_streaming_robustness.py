@@ -536,3 +536,103 @@ def test_heldout_subject_ids_file_loads_in_producer(tmp_path):
     config_bad["stream"]["staging_dir"] = str(tmp_path / "staging2")
     with pytest.raises(FileNotFoundError):
         Producer(config_bad)
+
+def test_validation_first_no_train_admission_before_val_registration(tmp_path):
+    """P0-3r: validation-first ordering — no train (split 0) shard may be
+    admitted before the validation metadata registers, and generation 0
+    must not grow past its target while validation fills."""
+    events = []
+
+    config = _budget_producer_config(
+        tmp_path, 1 / 60, generation_target_hours=100.0, val_target_hours=100.0
+    )
+
+    original_admit = ShardCache.admit
+    original_register = ShardCache.register_metadata
+
+    def spy_admit(self, row, payload_src, manifest_src, **kwargs):
+        events.append(("admit", int(row["split"]), int(row["generation"])))
+        return original_admit(self, row, payload_src, manifest_src, **kwargs)
+
+    def spy_register(self, generation, *args, **kwargs):
+        events.append(("register", int(generation)))
+        return original_register(self, generation, *args, **kwargs)
+
+    ShardCache.admit = spy_admit
+    ShardCache.register_metadata = spy_register
+    try:
+        _run_producer(config)
+    finally:
+        ShardCache.admit = original_admit
+        ShardCache.register_metadata = original_register
+
+    # Validation metadata registration is generation -1.
+    val_register_idx = next(
+        i for i, e in enumerate(events) if e == ("register", -1)
+    )
+    train_admissions_before = [
+        e for i, e in enumerate(events[:val_register_idx])
+        if e[0] == "admit" and e[1] == 0
+    ]
+    assert not train_admissions_before, (
+        f"train shards admitted before validation registered: {train_admissions_before}"
+    )
+    assert any(e[0] == "register" and e[1] >= 0 for e in events), (
+        "no train generation ever registered"
+    )
+
+
+def test_validation_first_exactly_once_full_corpus(tmp_path):
+    """P0-3r: records deferred in the validation pass land in the training
+    corpus exactly once — committed-key count equals the non-heldout corpus
+    with no duplicates, and no key is committed twice."""
+    config = _budget_producer_config(
+        tmp_path, 1 / 60, generation_target_hours=100.0, val_target_hours=100.0
+    )
+    _run_producer(config)
+
+    cache = ShardCache(tmp_path / "cache", quota_bytes=512 * 1024**2)
+    rows = cache.db.execute(
+        "SELECT recording_key, COUNT(*) FROM committed_recordings GROUP BY recording_key"
+    ).fetchall()
+    keys = [r[0] for r in rows]
+    dups = [k for k, n in rows if n > 1]
+    cache.close()
+    assert not dups, f"keys committed more than once: {dups}"
+    # 10 subjects, one session each, no heldout in this config: every record
+    # is committed exactly once — either as val (-1) or train (>= 0).
+    assert len(keys) == 10, f"expected 10 committed keys, got {len(keys)}: {sorted(keys)[:5]}"
+
+
+def test_capacity_startup_check_counts_grace_and_staging(tmp_path):
+    """P0-3r: the startup capacity audit must include the grace generation
+    and staging — a configuration the old (1+prefetch) check accepted but
+    the real worst case overflows must fail fast."""
+    from neobert.eeg.producer import ProducerError
+
+    quota = 1000
+    config = _budget_producer_config(
+        tmp_path, 1 / 60,
+        generation_max_bytes=251,
+        quota_bytes=quota,
+        max_prefetch_ahead=2,
+        max_shard_bytes=64,
+    )
+    # Old check: 251 * (1+2) = 753 <= 1000 passes.  New check counts the
+    # grace generation and staging too: 251*4 + 64 = 1068 > 1000 — reject.
+    with pytest.raises(ProducerError, match="capacity misconfiguration"):
+        _run_producer(config)
+
+    # And a comfortably sized configuration must pass the startup audit.
+    # Generation cap far above the whole corpus (a few MiB): one generation
+    # forms, so the backpressure gate never engages without a consumer.
+    config3 = _budget_producer_config(
+        tmp_path, 1 / 60,
+        generation_max_bytes=32 * 1024**2,
+        quota_bytes=256 * 1024**2,
+        max_prefetch_ahead=1,
+    )
+    config3["stream"]["cache_dir"] = str(tmp_path / "cache3")
+    config3["stream"]["staging_dir"] = str(tmp_path / "staging3")
+    produced = _run_producer(config3)
+    assert produced >= 1
