@@ -13,6 +13,7 @@ ZeRO-2, DDP, MPS, or CPU:
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Sequence, Tuple
@@ -33,6 +34,7 @@ from .trainer import EEGTrainer, build_trainer
 __all__ = [
     "EEGDataConfig",
     "build_pretrain_dataloaders",
+    "build_val_loader",
     "run_pretraining",
 ]
 
@@ -201,8 +203,30 @@ def build_pretrain_dataloaders(
         train_kwargs["prefetch_factor"] = cfg.prefetch_factor
     train_loader = DataLoader(train_dataset, **train_kwargs)
 
+    val_loader = build_val_loader(
+        cfg, cfg.corpus_dir, world_size=world_size, rank=rank, seed=seed
+    )
+    return train_loader, val_loader
+
+
+def build_val_loader(
+    cfg: EEGDataConfig,
+    corpus_dir,
+    world_size: int = 1,
+    rank: int = 0,
+    seed: int = 0,
+) -> Optional[DataLoader]:
+    """Build the augmentation-free validation loader over ``corpus_dir``.
+
+    Shared by the static pipeline and the streaming consumer: validation
+    data is generation-independent (val shards are pinned in the cache), so
+    one loader built over the current view serves the whole run.
+    """
+    pin_memory = (
+        torch.cuda.is_available() if cfg.pin_memory is None else bool(cfg.pin_memory)
+    )
     val_dataset = ShardedEEGDataset(
-        root_dir=cfg.corpus_dir,
+        root_dir=corpus_dir,
         split="val",
         patch_samples=cfg.patch_samples,
         patch_stride=cfg.patch_stride,
@@ -213,7 +237,7 @@ def build_pretrain_dataloaders(
         verify=False,
     )
     if len(val_dataset) == 0:
-        return train_loader, None
+        return None
 
     val_sampler = DistributedChannelBucketSampler(
         dataset=val_dataset,
@@ -235,8 +259,7 @@ def build_pretrain_dataloaders(
     }
     if cfg.num_workers > 0:
         val_kwargs["prefetch_factor"] = cfg.prefetch_factor
-    val_loader = DataLoader(val_dataset, **val_kwargs)
-    return train_loader, val_loader
+    return DataLoader(val_dataset, **val_kwargs)
 
 
 def _get_section(cfg: Any, key: str) -> Mapping[str, Any]:
@@ -279,16 +302,59 @@ def run_pretraining(
         )
 
     seed = int(trainer_cfg.get("seed", 0))
-    train_loader, val_loader = build_pretrain_dataloaders(
-        data_cfg,
-        world_size=accelerator.num_processes,
-        rank=accelerator.process_index,
-        seed=seed,
-    )
+    stream_cfg = None
+    try:
+        stream_cfg = _get_section(cfg, "stream")
+    except (KeyError, AttributeError):
+        stream_cfg = None
+
+    stream_consumer = None
+    if stream_cfg is not None:
+        # Streaming mode: the train loader is rebuilt per generation from the
+        # rolling cache view; validation is generation-independent and built
+        # once over the initial view.
+        from .cache import ShardCache
+        from .streaming import StreamConsumer
+
+        output_dir = trainer_cfg.get("output_dir", "logs/eeg")
+        cache = ShardCache(
+            root_dir=stream_cfg["cache_dir"],
+            quota_bytes=int(stream_cfg["quota_bytes"]),
+            verify_hashes=bool(stream_cfg.get("verify_hashes", True)),
+            install_mode=str(stream_cfg.get("install_mode", "copy")),
+        )
+        stream_consumer = StreamConsumer(
+            cache,
+            data_cfg,
+            ledger_path=os.path.join(output_dir, "stream_ledger.jsonl"),
+            world_size=accelerator.num_processes,
+            rank=accelerator.process_index,
+            seed=seed,
+            strict_determinism=bool(stream_cfg.get("strict_determinism", False)),
+            manages_cache=accelerator.is_main_process,
+        )
+        train_loader = stream_consumer.open()
+        val_loader = build_val_loader(
+            data_cfg,
+            cache.root_dir / "view",
+            world_size=accelerator.num_processes,
+            rank=accelerator.process_index,
+            seed=seed,
+        )
+    else:
+        train_loader, val_loader = build_pretrain_dataloaders(
+            data_cfg,
+            world_size=accelerator.num_processes,
+            rank=accelerator.process_index,
+            seed=seed,
+        )
     accelerator.wait_for_everyone()
 
     eeg_trainer = build_trainer(
-        cfg, accelerator=accelerator, initial_state_hook=initial_state_hook
+        cfg,
+        accelerator=accelerator,
+        initial_state_hook=initial_state_hook,
+        stream_consumer=stream_consumer,
     )
     eeg_trainer.fit(train_loader, val_dataloader=val_loader)
     return eeg_trainer

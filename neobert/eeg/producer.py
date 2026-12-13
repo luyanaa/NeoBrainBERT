@@ -32,7 +32,7 @@ The producer deliberately has **no control channel**: its entire output
 contract is the cache database plus sealed immutable shards (sqlite3 in this
 environment is serialized; each process/thread opens its own cache object).
 The trainer
-side consumes with ``ShardedEEGDataset(cache.view_path)`` and calls
+side consumes through :class:`neobert.eeg.streaming.StreamConsumer` and calls
 ``cache.try_advance()`` at cycle boundaries.
 """
 

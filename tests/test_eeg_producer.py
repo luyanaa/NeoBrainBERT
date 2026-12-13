@@ -194,7 +194,7 @@ def test_producer_backpressure_waits_for_consumer(tmp_path):
     advanced = []
     deadline = time.monotonic() + 90.0
     while thread.is_alive() and time.monotonic() < deadline:
-        target_gen = cache.current_generation + 1
+        target_gen = max(cache.current_generation + 1, 0)
         if cache.db.execute("SELECT 1 FROM metadata WHERE generation = ?", (target_gen,)).fetchone():
             view = cache.advance_generation(target_gen)
             assert verify_shard_corpus(view)

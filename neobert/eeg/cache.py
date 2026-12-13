@@ -235,8 +235,12 @@ class ShardCache:
             "INSERT OR IGNORE INTO cache_meta (key, value) VALUES ('schema_version', ?)",
             (_SCHEMA_VERSION,),
         )
+        # -2 = "no view published yet": generation -1 is validation, generation
+        # 0 is the first train generation, and try_advance must be able to land
+        # on it (a `generation > current` scan with seed 0 would skip gen0
+        # entirely — the producer's first generation would be dead data).
         self.db.execute(
-            "INSERT OR IGNORE INTO cache_meta (key, value) VALUES ('current_generation', '0')"
+            "INSERT OR IGNORE INTO cache_meta (key, value) VALUES ('current_generation', '-2')"
         )
         self.db.commit()
 
@@ -572,7 +576,10 @@ class ShardCache:
         """
         rows = self.db.execute(
             "SELECT generation FROM metadata WHERE generation > ? ORDER BY generation ASC",
-            (self.current_generation,),
+            # Clamp at -1: validation rows live at generation -1 and must never
+            # be treated as an advanceable train generation, which matters
+            # while the current-generation sentinel is still -2 (unpublished).
+            (max(self.current_generation, -1),),
         ).fetchall()
         for (gen,) in rows:
             if self.generation_is_complete(gen):

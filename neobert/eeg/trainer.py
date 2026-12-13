@@ -63,6 +63,7 @@ class EEGTrainer:
         eval_interval: int = 0,
         eval_max_batches: int = 50,
         verbose: bool = False,
+        stream_consumer: Optional[Any] = None,
     ):
         if max_steps < 1:
             raise ValueError("max_steps must be >= 1")
@@ -119,6 +120,10 @@ class EEGTrainer:
         # Accelerate 1.1 rejects mixed_precision='fp16' on MPS.  Keep the
         # model/optimizer in fp32 and use PyTorch autocast for the forward.
         self.autocast_dtype = autocast_dtype
+        # Streaming consumer (neobert.eeg.streaming.StreamConsumer) or None for
+        # static corpora.  When present the consumer owns the sampler's
+        # epoch/offset coordinates; the trainer mirrors cycle -> self.epoch.
+        self.stream_consumer = stream_consumer
 
         self.global_step = 0
         self.micro_step = 0
@@ -432,6 +437,23 @@ class EEGTrainer:
         self.accelerator.log(metrics, step=self.global_step)
         return metrics
 
+    def _stream_cycle_end(self) -> bool:
+        """Advance the streaming consumer one cycle; True if the loader changed.
+
+        Cache mutation is single-writer: the main process advances and every
+        rank observes the result after a barrier, so all ranks rebuild over the
+        same view generation.
+        """
+        consumer = self.stream_consumer
+        changed = False
+        if self.accelerator.is_main_process:
+            changed = consumer.cycle_end(self.global_step)
+        if self.accelerator.num_processes > 1:
+            self.accelerator.wait_for_everyone()
+            if not self.accelerator.is_main_process:
+                changed = consumer.cycle_end(self.global_step)
+        return changed
+
     def _rng_path(self) -> str:
         return os.path.join(
             self.output_dir,
@@ -451,6 +473,13 @@ class EEGTrainer:
                 "channel_ratio": self.last_ratios[1],
                 "ema_momentum": self.last_momentum,
             }
+            if self.stream_consumer is not None:
+                # The within-cycle coordinate lives in epoch_step; persist it
+                # into the consumer so state_dict is self-contained.
+                self.stream_consumer.step_offset = self.epoch_step
+                self.stream_consumer.cycle = self.epoch
+                state["stream_state"] = self.stream_consumer.state_dict()
+                self.stream_consumer.checkpoint_row(self.global_step)
             with open(
                 os.path.join(self.output_dir, "trainer_state.json"), "w"
             ) as handle:
@@ -537,10 +566,26 @@ class EEGTrainer:
 
         resumed_loader = None
         resumed_bucket = False
+        streaming = self.stream_consumer is not None
         if self.resume:
             state = self._load_state()
             if state is not None:
-                if is_bucket_sampler:
+                if streaming and state.get("stream_state"):
+                    # The consumer reconciles its checkpointed generation with
+                    # the (monotonic) cache, rebuilds the loader, and owns the
+                    # sampler coordinates; trainer epoch mirrors its cycle.
+                    self.stream_consumer.load_state_dict(
+                        state["stream_state"], global_step=self.global_step
+                    )
+                    self.epoch = self.stream_consumer.cycle
+                    self.epoch_step = self.stream_consumer.step_offset
+                    dataloader = self.stream_consumer.loader
+                    bucket_sampler = getattr(dataloader, "batch_sampler", None)
+                    is_bucket_sampler = bool(
+                        getattr(bucket_sampler, "is_distributed_bucket_sampler", False)
+                    )
+                    resumed_bucket = is_bucket_sampler
+                elif is_bucket_sampler:
                     bucket_sampler.set_epoch(self.epoch)
                     bucket_sampler.set_step_offset(self.epoch_step)
                     resumed_bucket = True
@@ -564,7 +609,7 @@ class EEGTrainer:
         while self.global_step < self.max_steps:
             progressed = False
             step_before_pass = self.global_step
-            if is_bucket_sampler and not (first_pass and resumed_bucket):
+            if is_bucket_sampler and not streaming and not (first_pass and resumed_bucket):
                 bucket_sampler.set_epoch(self.epoch)
                 bucket_sampler.set_step_offset(0)
             active_loader = (
@@ -733,8 +778,23 @@ class EEGTrainer:
                 # taken; stop instead of looping over the same remainder.
                 break
             if self.global_step < self.max_steps:
-                self.epoch += 1
                 self.epoch_step = 0
+                if streaming:
+                    # End of a sampling cycle over the current generation.
+                    # Advance the cache (rank 0 mutates, others observe after
+                    # a barrier) and rebind the loader if the generation moved.
+                    changed = self._stream_cycle_end()
+                    self.epoch = self.stream_consumer.cycle
+                    if changed:
+                        dataloader = self.stream_consumer.loader
+                        bucket_sampler = getattr(dataloader, "batch_sampler", None)
+                        is_bucket_sampler = bool(
+                            getattr(bucket_sampler, "is_distributed_bucket_sampler", False)
+                        )
+                        # num_workers=0 only: prepared loaders do not exist on
+                        # the bucket-sampler path, so rebinding is safe.
+                else:
+                    self.epoch += 1
 
         if (
             self.save_steps
@@ -764,6 +824,7 @@ def build_trainer(
     cfg: Any,
     accelerator: Optional[Accelerator] = None,
     initial_state_hook: Optional[Callable[[nn.Module], None]] = None,
+    stream_consumer: Optional[Any] = None,
 ) -> EEGTrainer:
     """Construct model, objective, masker and optimizer from a config mapping.
 
@@ -905,6 +966,7 @@ def build_trainer(
     kwargs["head_lr_scale"] = head_lr_scale
     kwargs["head_group_indices"] = head_group_indices
     kwargs["autocast_dtype"] = autocast_dtype
+    kwargs["stream_consumer"] = stream_consumer
     return EEGTrainer(
         objective,
         masker,

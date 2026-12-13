@@ -1,0 +1,424 @@
+"""Tests for step 4: streaming consumption — generation advancement in the
+trainer loop, stream_state in checkpoints, ledger lineage, exact mid-cycle
+resume, generation-jump resume semantics, and strict determinism."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+
+import numpy as np
+import pytest
+import torch
+from accelerate import Accelerator
+from accelerate.utils import ProjectConfiguration
+
+from neobert.eeg.cache import ShardCache
+from neobert.eeg.pipeline import EEGDataConfig, run_pretraining
+from neobert.eeg.producer import Producer
+from neobert.eeg.streaming import StreamConsumer, StreamStateError
+
+
+def _producer_config(tmp_path, *, n_subjects=16, duration_sec=40.0, gen_hours=1 / 90, val_hours=1 / 240, ahead=100, quota=512 * 1024**2):
+    return {
+        "sources": [
+            {
+                "name": "syn",
+                "kind": "synthetic",
+                "n_subjects": n_subjects,
+                "duration_sec": duration_sec,
+                "sessions_per_subject": 1,
+                "seed": 7,
+                "dataset_id": "synthetic",
+            }
+        ],
+        "stream": {
+            "cache_dir": str(tmp_path / "cache"),
+            "staging_dir": str(tmp_path / "staging"),
+            "quota_bytes": quota,
+            "generation_target_hours": gen_hours,
+            "val_target_hours": val_hours,
+            "val_fraction": 0.1,
+            "max_prefetch_ahead": ahead,
+            "backpressure_poll_seconds": 0.02,
+            "manifest_format": "parquet",
+        },
+    }
+
+
+def _data_cfg(cache_dir):
+    return EEGDataConfig(
+        corpus_dir=str(cache_dir / "view"),
+        bucket_batch_sizes={0: 2, 1: 2, 2: 2, 3: 1},
+        val_batch_size=2,
+        max_windows_per_subject=None,
+        num_workers=0,
+        pin_memory=False,
+        verify_manifest=False,
+    )
+
+
+def _produce(tmp_path, **kwargs):
+    config = _producer_config(tmp_path, **kwargs)
+    with Producer(config) as producer:
+        produced = producer.run()
+    return config, produced
+
+
+def test_consumer_open_lands_on_generation_zero(tmp_path):
+    """The first view must serve generation 0 — a `>` scan over the
+    unpublished sentinel must not skip the producer's first generation."""
+    config, produced = _produce(tmp_path)
+    assert produced >= 1
+    cache = ShardCache(tmp_path / "cache", quota_bytes=config["stream"]["quota_bytes"])
+    consumer = StreamConsumer(
+        cache, _data_cfg(tmp_path / "cache"), tmp_path / "ledger.jsonl",
+    )
+    consumer.open()
+    assert consumer.generation == 0
+    rows = list(consumer.loader)
+    assert len(rows) > 0
+    batch = rows[0]
+    assert torch.isfinite(batch["patches"]).all()
+    cache.close()
+
+
+def _first_batch_keys(loader, n):
+    keys = []
+    for i, batch in enumerate(loader):
+        if i >= n:
+            break
+        keys.append(batch["patches"].flatten(1).sum(dim=1).numpy().copy())
+    return keys
+
+
+def test_exact_mid_cycle_resume_replays_same_batches(tmp_path):
+    """state_dict -> load_state_dict mid-cycle must continue the identical
+    batch sequence an uninterrupted consumer would produce."""
+    config, produced = _produce(tmp_path)
+    assert produced >= 1
+    cache = ShardCache(tmp_path / "cache", quota_bytes=config["stream"]["quota_bytes"])
+
+    # Reference: uninterrupted consumer over the full cycle.
+    reference = StreamConsumer(
+        cache, _data_cfg(tmp_path / "cache"), tmp_path / "ref_ledger.jsonl",
+    )
+    reference.open()
+    ref_keys = _first_batch_keys(reference.loader, 4)
+    n_total = len(list(reference.loader))
+    assert n_total >= 4, "generation too small for a mid-cycle resume test"
+
+    # Interrupted consumer: consume 2, checkpoint, restore, consume 2 more.
+    fresh_cache = ShardCache(tmp_path / "cache", quota_bytes=config["stream"]["quota_bytes"])
+    interrupted = StreamConsumer(
+        fresh_cache, _data_cfg(tmp_path / "cache"), tmp_path / "int_ledger.jsonl",
+    )
+    interrupted.open()
+    first = _first_batch_keys(interrupted.loader, 2)
+    state = interrupted.state_dict()
+    state["step_offset"] = 2  # what the trainer would persist at epoch_step=2
+
+    resumed_cache = ShardCache(tmp_path / "cache", quota_bytes=config["stream"]["quota_bytes"])
+    resumed = StreamConsumer(
+        resumed_cache, _data_cfg(tmp_path / "cache"), tmp_path / "res_ledger.jsonl",
+    )
+    resumed.load_state_dict(state)
+    assert resumed.generation == 0
+    assert resumed.step_offset == 2
+    rest = _first_batch_keys(resumed.loader, 2)
+
+    assert len(first) == len(rest) == 2
+    for expected, actual in zip(ref_keys[:2], first):
+        np.testing.assert_allclose(actual, expected)
+    for expected, actual in zip(ref_keys[2:4], rest):
+        np.testing.assert_allclose(actual, expected)
+
+    # The resume ledger row must capture the exact coordinates.
+    rows = resumed.ledger_rows()
+    resume_rows = [row for row in rows if row["event"] == "resume"]
+    assert resume_rows and resume_rows[-1]["step_offset"] == 2
+    fresh_cache.close()
+    resumed_cache.close()
+    cache.close()
+
+
+def test_generation_jump_on_resume(tmp_path):
+    """If the cache advanced beyond the checkpointed generation while the
+    trainer was down, default policy restarts the cycle on the newest
+    generation and records the jump; strict determinism raises."""
+    config, produced = _produce(tmp_path)
+    if produced < 2:
+        pytest.skip("need >=2 generations")
+    cache = ShardCache(tmp_path / "cache", quota_bytes=config["stream"]["quota_bytes"])
+    consumer = StreamConsumer(
+        cache, _data_cfg(tmp_path / "cache"), tmp_path / "ledger.jsonl",
+    )
+    consumer.open()
+    assert consumer.generation == 0
+    state = consumer.state_dict()
+    state["step_offset"] = 3
+    state["cycle"] = 2
+
+    # Cache keeps advancing while the trainer is down.
+    view = cache.advance_generation(1)
+    assert view.exists()
+    assert cache.current_generation == 1
+    cache.close()
+
+    resumed_cache = ShardCache(tmp_path / "cache", quota_bytes=config["stream"]["quota_bytes"])
+    resumed = StreamConsumer(
+        resumed_cache, _data_cfg(tmp_path / "cache"), tmp_path / "ledger.jsonl",
+    )
+    resumed.load_state_dict(state)
+    assert resumed.generation == 1
+    assert resumed.cycle == 0
+    assert resumed.step_offset == 0
+    events = [row["event"] for row in resumed.ledger_rows()]
+    assert "generation_jump" in events
+    jump = [row for row in resumed.ledger_rows() if row["event"] == "generation_jump"][-1]
+    assert jump["from_generation"] == 0 and jump["to_generation"] == 1
+    assert jump["lost_step_offset"] == 3
+    assert len(list(resumed.loader)) > 0
+
+    # Strict determinism: the same situation must raise.
+    strict_cache = ShardCache(tmp_path / "cache", quota_bytes=config["stream"]["quota_bytes"])
+    strict = StreamConsumer(
+        strict_cache, _data_cfg(tmp_path / "cache"), tmp_path / "strict_ledger.jsonl",
+        strict_determinism=True,
+    )
+    with pytest.raises(StreamStateError):
+        strict.load_state_dict(state)
+
+    # Cache *behind* the checkpoint is never silently accepted.
+    empty_cache_dir = tmp_path / "empty_cache"
+    wrong_cache = ShardCache(empty_cache_dir, quota_bytes=config["stream"]["quota_bytes"])
+    wrong = StreamConsumer(
+        wrong_cache, _data_cfg(tmp_path / "cache"), tmp_path / "wrong_ledger.jsonl",
+    )
+    with pytest.raises(StreamStateError, match="behind"):
+        wrong.load_state_dict(state)
+    wrong_cache.close()
+    strict_cache.close()
+    resumed_cache.close()
+
+
+def test_cycle_end_replay_padding_and_events(tmp_path):
+    """Exhausting the finite stream: try_advance returns starvation -> the
+    consumer replays the current generation with a fresh permutation and
+    logs replay events; the loader object is unchanged on replay."""
+    config, produced = _produce(tmp_path)
+    assert produced >= 1
+    cache = ShardCache(tmp_path / "cache", quota_bytes=config["stream"]["quota_bytes"])
+    consumer = StreamConsumer(
+        cache, _data_cfg(tmp_path / "cache"), tmp_path / "ledger.jsonl",
+    )
+    consumer.open()
+    gen0 = consumer.generation
+    loader_before = consumer.loader
+    # Drain every available generation, then the next cycle starves.  The
+    # synthetic stream produces ~14 generations at these settings, so the cap
+    # must exceed the generation count rather than guess low.
+    changed_any = False
+    for _ in range(40):
+        if consumer.cycle_end(global_step=0):
+            changed_any = True
+        else:
+            break
+    assert changed_any, "multi-generation stream never advanced"
+
+    # The drain loop's last call already starved once; the next call must
+    # starve again — replay never changes generation or the loader object,
+    # it only rolls the cycle (and with it the sampler's permutation seed).
+    loader_at_last = consumer.loader
+    generation_at_last = consumer.generation
+    cycle_before = consumer.cycle
+    changed = consumer.cycle_end(global_step=10)
+    assert changed is False
+    assert consumer.loader is loader_at_last
+    assert consumer.cycle == cycle_before + 1
+    assert consumer.sampler.epoch == cycle_before + 1
+    # Replaying must still yield data (same pool, new permutation).
+    assert len(list(consumer.loader)) > 0
+
+    events = [row["event"] for row in consumer.ledger_rows()]
+    assert "advance" in events
+    assert "replay" in events
+    replay = [row for row in consumer.ledger_rows() if row["event"] == "replay"][-1]
+    assert replay["generation"] == generation_at_last
+    assert replay["step"] == 10
+    cache.close()
+
+
+def test_strict_determinism_starvation_raises(tmp_path):
+    config, produced = _produce(tmp_path)
+    assert produced >= 1
+    cache = ShardCache(tmp_path / "cache", quota_bytes=config["stream"]["quota_bytes"])
+    consumer = StreamConsumer(
+        cache, _data_cfg(tmp_path / "cache"), tmp_path / "ledger.jsonl",
+        strict_determinism=True,
+    )
+    consumer.open()
+    from neobert.eeg.cache import GenerationStarvationError
+    raised = False
+    for _ in range(40):
+        try:
+            consumer.cycle_end(global_step=0)
+        except GenerationStarvationError:
+            raised = True
+            break
+    assert raised, "strict determinism never raised on starvation"
+    cache.close()
+
+
+def _make_stream_cfg(cache_dir, out_dir, max_steps=6, resume=False):
+    return {
+        "model": {
+            "model_type": "neobert",
+            "hidden_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "intermediate_size": 64,
+            "patch_len": 32,
+            "layer_types": ("s", "t"),
+            "num_queries": 8,
+        },
+        "objective": {
+            "depths": (1, 2),
+            "predictor_size": 32,
+            "jepa_weight": 1.0,
+            "vicreg_weight": 0.05,
+        },
+        "masking": {
+            "span_choices": (2, 4),
+            "span_prob": 0.5,
+            "channel_prob": 0.3,
+            "bilateral_prob": 0.1,
+            "spatial_prob": 0.1,
+        },
+        "schedule": {
+            "start_ratio": 0.5,
+            "end_ratio": 0.5,
+            "start_channel_ratio": 0.4,
+            "end_channel_ratio": 0.4,
+        },
+        "optimizer": {"lr": 1e-3, "weight_decay": 0.01},
+        "scheduler": {
+            "decay": "cosine",
+            "warmup_steps": 1,
+            "decay_steps": max(max_steps, 4),
+            "final_ratio": 0.1,
+        },
+        "trainer": {
+            "max_steps": max_steps,
+            "gradient_accumulation_steps": 1,
+            "grad_clip": 1.0,
+            "mixed_precision": "no",
+            "log_interval": 2,
+            "eval_interval": 2,
+            "eval_max_batches": 2,
+            "save_steps": 2,
+            "resume": resume,
+            "seed": 7,
+            "output_dir": str(out_dir),
+        },
+        "data": {
+            "corpus_dir": str(cache_dir / "view"),  # unused in streaming mode
+            "bucket_batch_sizes": {0: 2, 1: 2, 2: 2, 3: 1},
+            "val_batch_size": 2,
+            "max_windows_per_subject": None,
+            "num_workers": 0,
+            "pin_memory": False,
+            "verify_manifest": False,
+        },
+        "stream": {
+            "cache_dir": str(cache_dir),
+            "quota_bytes": 512 * 1024**2,
+            "strict_determinism": False,
+        },
+    }
+
+
+def _accelerator(out_dir):
+    return Accelerator(
+        cpu=True,
+        mixed_precision="no",
+        project_config=ProjectConfiguration(str(out_dir), automatic_checkpoint_naming=True),
+    )
+
+
+def test_streaming_pretraining_end_to_end_and_resume(tmp_path):
+    """Trainer consumes the rolling cache: stream_state lands in
+    trainer_state.json, the ledger records checkpoint rows, validation metrics
+    exist, and resume restores stream coordinates exactly."""
+    cache_dir = tmp_path / "cache"
+    config, produced = _produce(tmp_path)
+    assert produced >= 1
+    out_dir = tmp_path / "run"
+
+    cfg = _make_stream_cfg(cache_dir, out_dir, max_steps=3)
+    tr1 = run_pretraining(cfg, accelerator=_accelerator(out_dir))
+    assert tr1.global_step == 3
+
+    state_path = out_dir / "trainer_state.json"
+    assert state_path.exists()
+    state = json.loads(state_path.read_text())
+    assert "stream_state" in state
+    assert state["stream_state"]["generation"] >= 0
+    assert "cycle" in state["stream_state"]
+    assert "step_offset" in state["stream_state"]
+
+    ledger_path = out_dir / "stream_ledger.jsonl"
+    assert ledger_path.exists()
+    rows = [json.loads(line) for line in ledger_path.read_text().splitlines() if line.strip()]
+    events = [row["event"] for row in rows]
+    assert "checkpoint" in events
+    assert any(row["generation"] >= 0 for row in rows)
+
+    # Resume to 6 steps: exact same generation, offsets continue.
+    cfg2 = _make_stream_cfg(cache_dir, out_dir, max_steps=6, resume=True)
+    tr2 = run_pretraining(cfg2, accelerator=_accelerator(out_dir))
+    assert tr2.global_step == 6
+    state2 = json.loads(state_path.read_text())
+    # Generations are tiny here (8 windows ≈ 4 batches per cycle), so steps
+    # 3->6 necessarily cross at least one generation boundary: advancement is
+    # the correct behavior, not drift.  Exact within-cycle continuation is
+    # proven at sampler level in the mid-cycle resume test above.
+    assert state2["stream_state"]["generation"] >= state["stream_state"]["generation"]
+    assert state2["step"] == 6
+    assert 0 <= state2["stream_state"]["step_offset"] <= state2["epoch_step"]
+    assert tr2.last_eval_metrics, "validation never ran in streaming mode"
+    assert np.isfinite(tr2.last_eval_metrics["val/loss"])
+
+    # The ledger of the resumed run records a resume row with coordinates.
+    rows2 = [json.loads(line) for line in ledger_path.read_text().splitlines() if line.strip()]
+    resume_rows = [row for row in rows2 if row["event"] == "resume"]
+    assert resume_rows, "no resume ledger row written"
+
+
+def test_streaming_trainer_advances_across_generations(tmp_path):
+    """With tiny generations the trainer's cycle-end advancement moves the
+    stream forward: ledger records advances and the final generation is
+    ahead of the first."""
+    cache_dir = tmp_path / "cache"
+    # Very small generations: 20 windows each -> short cycles.
+    config, produced = _produce(tmp_path, gen_hours=1 / 180, val_hours=1 / 720)
+    if produced < 2:
+        pytest.skip("need >=2 generations")
+    out_dir = tmp_path / "run_advance"
+
+    cfg = _make_stream_cfg(cache_dir, out_dir, max_steps=40)
+    cfg["stream"]["quota_bytes"] = config["stream"]["quota_bytes"]
+    tr = run_pretraining(cfg, accelerator=_accelerator(out_dir))
+    assert tr.global_step == 40
+
+    ledger_path = out_dir / "stream_ledger.jsonl"
+    rows = [json.loads(line) for line in ledger_path.read_text().splitlines() if line.strip()]
+    events = [row["event"] for row in rows]
+    assert "advance" in events, f"never advanced across generations: {events}"
+    advance_rows = [row for row in rows if row["event"] == "advance"]
+    assert advance_rows[0]["to_generation"] >= 1
+    gens = {row["generation"] for row in rows if "generation" in row}
+    assert max(gens) >= 1
