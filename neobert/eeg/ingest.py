@@ -270,6 +270,22 @@ def _iter_source(spec: Any) -> Iterator[SourceRecord]:
     kind = str(_get(spec, "kind", "mne")).strip().lower()
     common = _common_source_args(spec)
 
+    # Acquisition adapters: when the spec carries an `acquire` section, the
+    # remote files are mirrored first (idempotent, integrity-verified) and
+    # the mirror becomes the path list for the ordinary kind pipeline below.
+    # Acquisition failure is infrastructure — it raises, never degrades to
+    # a partial corpus.
+    if isinstance(spec, Mapping) and spec.get("acquire"):
+        from .acquire import acquire_source_files
+
+        mirrored = acquire_source_files(spec)
+        spec = dict(spec)
+        spec["paths"] = mirrored
+        # The mirror is the complete file list already; suffix filtering
+        # must not drop zero-byte sidecars the index selected.
+        spec["suffixes"] = spec.get("acquire", {}).get("suffixes") or spec.get("suffixes")
+        spec["recursive"] = False
+
     if kind == "mne":
         files = _expand_paths(
             _get(spec, "paths"),

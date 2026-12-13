@@ -69,6 +69,32 @@ corpus:
     min_valid_channels: 8
     allow_sparse: false
 
+# ----------------------------------------------------------------------
+# Acquisition adapters: a source whose files live remotely carries an
+# `acquire` section; the adapter mirrors the files ONCE (checksum-verified,
+# resumable, idempotent) and the ordinary `kind` pipeline then reads the
+# mirror.  `paths` is ignored for such sources.  Example:
+#
+#   - name: icare
+#     kind: mne
+#     dataset_id: icare
+#     acquire:
+#       kind: physionet            # physionet | zenodo | openneuro
+#       project_path: i-care/2.0/training
+#       mirror_dir: /data/eeg/mirrors/icare
+#       suffixes: [.edf]
+#     subject_regex: "^(?P<subject>[^/]+)"
+#     split: by_subject
+#     reference_type: unknown
+#
+#   zenodo:    acquire.record_id: "1234567"
+#   openneuro: acquire.dataset_id: ds004504   # unsigned S3, HBN/LEMON too
+#              acquire.prefix: ""             # optional sub-prefix
+#
+# The mirror is durable raw-input cache — delete it only to refetch.
+# BIDS metadata enrichment (participants.tsv etc.) is NOT parsed by the
+# adapters; subject/session identity comes from path regexes as usual.
+
 sources:
   # ---- Tier A: open / clinical B0 (highest volume first) -------------------
   # I-CARE: PhysioNet, 19 channels, mostly 200 Hz, EDF.  Already referenced;
