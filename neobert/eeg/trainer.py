@@ -36,6 +36,48 @@ from .streaming import StreamEOF
 __all__ = ["EEGTrainer", "build_trainer", "trainer"]
 
 
+def config_fingerprint(cfg: Any) -> str:
+    """Stable hash of the training-defining configuration.
+
+    Covers the data/model/stream sections plus the seed — anything whose
+    silent change invalidates a checkpoint resume.  Scheduler/optimizer
+    hyperparameters are deliberately excluded: retuning LR mid-run is a
+    legitimate resume-time intervention, changing the corpus or window
+    geometry is not.  Non-JSON values degrade to repr, which is stable
+    enough for change detection (the goal is mismatch detection, not a
+    canonical form).
+    """
+    import hashlib
+
+    def _plain(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return {str(k): _plain(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+        if isinstance(value, (list, tuple)):
+            return [_plain(v) for v in value]
+        try:
+            json.dumps(value)
+            return value
+        except (TypeError, ValueError):
+            return repr(value)
+
+    sections: Dict[str, Any] = {"seed": None}
+    for key in ("data", "model", "stream"):
+        try:
+            sections[key] = _plain(dict(_get(cfg, key)))
+        except (KeyError, AttributeError, TypeError):
+            sections[key] = None
+    try:
+        sections["seed"] = int(dict(_get(cfg, "trainer")).get("seed", 0))
+    except (KeyError, AttributeError, TypeError):
+        pass
+    blob = json.dumps(sections, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+class StreamFingerprintError(RuntimeError):
+    """Checkpoint fingerprint contradicts the current configuration."""
+
+
 class EEGTrainer:
     """Training loop around :class:`EEGPretrainObjective`.
 
@@ -68,6 +110,8 @@ class EEGTrainer:
         verbose: bool = False,
         stream_consumer: Optional[Any] = None,
         exposure_limits: Optional[Mapping[str, Any]] = None,
+        config_fingerprint: Optional[str] = None,
+        resume_ignore_fingerprint: bool = False,
     ):
         if max_steps < 1:
             raise ValueError("max_steps must be >= 1")
@@ -79,6 +123,7 @@ class EEGTrainer:
             raise ValueError("eval_interval must be >= 0")
         if eval_max_batches < 1:
             raise ValueError("eval_max_batches must be >= 1")
+        self.resume_ignore_fingerprint = bool(resume_ignore_fingerprint)
 
         self.accelerator = accelerator
         # Accelerate + DeepSpeed requires the dataloader to be passed in the
@@ -105,6 +150,11 @@ class EEGTrainer:
         )
 
         self.output_dir = output_dir
+        # Checkpoint fingerprint: hash of the training-defining config.  A
+        # mismatch on resume means the corpus, window geometry, model or
+        # seed silently changed since the checkpoint — training would
+        # continue on what is effectively a different experiment.
+        self.config_fingerprint = config_fingerprint
         self.max_steps = int(max_steps)
         self.grad_clip = float(grad_clip)
         self.log_interval = int(log_interval)
@@ -645,6 +695,8 @@ class EEGTrainer:
                 "channel_ratio": self.last_ratios[1],
                 "ema_momentum": self.last_momentum,
             }
+            if self.config_fingerprint is not None:
+                state["config_fingerprint"] = self.config_fingerprint
             if self.stream_consumer is not None:
                 # The within-cycle coordinate lives in epoch_step; persist it
                 # into the consumer so state_dict is self-contained.
@@ -687,6 +739,21 @@ class EEGTrainer:
             self.generator.set_state(rng_state)
         with open(path) as handle:
             state = json.load(handle)
+        saved_fp = state.get("config_fingerprint")
+        if (
+            self.config_fingerprint is not None
+            and saved_fp is not None
+            and saved_fp != self.config_fingerprint
+            and not self.resume_ignore_fingerprint
+        ):
+            raise StreamFingerprintError(
+                "checkpoint config fingerprint mismatch: the data/model/stream "
+                "configuration or seed changed since this checkpoint was written "
+                f"(checkpoint {saved_fp[:12]}, current {self.config_fingerprint[:12]}). "
+                "Resuming would silently continue a different experiment; start a "
+                "fresh output_dir or deliberately override with "
+                "trainer.resume_ignore_fingerprint."
+            )
         sidecar = self._exposure_sidecar_path()
         if os.path.exists(sidecar):
             self._exposure = load_sidecar(sidecar)
@@ -1180,6 +1247,14 @@ def build_trainer(
     # round).  Absent/empty = accounting on, stops off.
     kwargs["exposure_limits"] = _as_dict(trainer_cfg.get("exposure"))
     kwargs["stream_consumer"] = stream_consumer
+    # The fingerprint certifies which configuration a checkpoint belongs to:
+    # computed here so every build_trainer caller gets it, overridable for
+    # exotic flows via trainer.config_fingerprint.
+    kwargs["config_fingerprint"] = trainer_cfg.get(
+        "config_fingerprint", config_fingerprint(cfg)
+    )
+    if trainer_cfg.get("resume_ignore_fingerprint"):
+        kwargs["resume_ignore_fingerprint"] = True
     return EEGTrainer(
         objective,
         masker,

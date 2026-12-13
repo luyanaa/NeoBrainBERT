@@ -1049,6 +1049,7 @@ class ShardedEEGDataset(Dataset):
         clamp: Optional[float] = 10.0,
         asinh: bool = False,
         augment: Optional[EEGAugment] = None,
+        augment_seed: Optional[int] = None,
         verify: bool = True,
         generation: Optional[int] = None,
         memmap_capacity: int = 1024,
@@ -1074,6 +1075,13 @@ class ShardedEEGDataset(Dataset):
         self.clamp = None if clamp is None else float(clamp)
         self.asinh = bool(asinh)
         self.augment = augment
+        # Deterministic augmentation seeding: when configured, every random
+        # draw inside the augmenter is a pure function of
+        # (augment_seed, augment_epoch, window_uid) — invariant across worker
+        # counts, resume points and ordering, while still re-randomising per
+        # epoch.  The sampler's set_epoch propagates into augment_epoch.
+        self.augment_seed = augment_seed
+        self.augment_epoch = 0
         self.generation = generation
 
         if verify:
@@ -1395,7 +1403,20 @@ class ShardedEEGDataset(Dataset):
             "window_uid": int(self._window_uid[i]),
         }
         if self.augment is not None:
-            sample = self.augment(sample)
+            generator = None
+            if self.augment_seed is not None:
+                # SplitMix-style mix of (seed, epoch, window_uid); cheap and
+                # independent per sample — no shared generator state to
+                # serialise or drift across worker boundaries.
+                mixed = (
+                    int(self.augment_seed) * 0x9E3779B1
+                    + int(self.augment_epoch) * 0x85EBCA77
+                    + sample["window_uid"] * 0xC2B2AE3D
+                ) & 0xFFFFFFFFFFFFFFFF
+                mixed ^= mixed >> 33
+                mixed = (mixed * 0xFF51AFD7ED558CCD) & 0xFFFFFFFFFFFFFFFF
+                generator = torch.Generator().manual_seed(mixed % (2**63))
+            sample = self.augment(sample, generator=generator)
         return sample
 
 
@@ -1528,6 +1549,12 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
+        # Deterministic-augmentation coupling: the dataset re-seeds its
+        # per-sample draws with the epoch so augmentation re-randomises
+        # across epochs while staying exactly resumable within one.
+        dataset = getattr(self, "dataset", None)
+        if dataset is not None and getattr(dataset, "augment_seed", None) is not None:
+            dataset.augment_epoch = int(epoch)
 
     def set_step_offset(self, step_offset: int) -> None:
         if step_offset < 0:

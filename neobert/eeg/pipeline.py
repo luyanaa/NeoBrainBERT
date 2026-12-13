@@ -13,6 +13,7 @@ ZeRO-2, DDP, MPS, or CPU:
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -29,7 +30,7 @@ from .shards import (
     ShardedEEGDataset,
     verify_shard_corpus,
 )
-from .trainer import EEGTrainer, build_trainer
+from .trainer import EEGTrainer, build_trainer, config_fingerprint
 
 __all__ = [
     "EEGDataConfig",
@@ -76,6 +77,12 @@ class EEGDataConfig:
     channel_dropout: float = 0.0
     scale_jitter: float = 0.0
     sign_flip_prob: float = 0.0
+    # Deterministic augmentation seeding.  None keeps legacy global-RNG
+    # behaviour (fine for throwaway experiments); an int makes every
+    # augmentation draw a pure function of (seed, epoch, window_uid) —
+    # invariant across worker count and resume.  Streaming pretraining
+    # should always set it; run_pretraining defaults it to trainer.seed.
+    augment_seed: Optional[int] = None
 
     def __post_init__(self) -> None:
         if not self.corpus_dir:
@@ -178,6 +185,7 @@ def build_pretrain_dataloaders(
         clamp=cfg.clamp,
         asinh=cfg.asinh,
         augment=cfg.build_augment(),
+        augment_seed=cfg.augment_seed,
         verify=False,
     )
     train_sampler = DistributedChannelBucketSampler(
@@ -268,6 +276,7 @@ def _get_section(cfg: Any, key: str) -> Mapping[str, Any]:
     return getattr(cfg, key)
 
 
+
 def run_pretraining(
     cfg: Any,
     accelerator: Optional[Accelerator] = None,
@@ -302,6 +311,8 @@ def run_pretraining(
         )
 
     seed = int(trainer_cfg.get("seed", 0))
+    if data_cfg.augment_seed is None:
+        data_cfg.augment_seed = seed
     stream_cfg = None
     try:
         stream_cfg = _get_section(cfg, "stream")

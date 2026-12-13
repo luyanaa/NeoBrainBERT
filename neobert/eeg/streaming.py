@@ -173,6 +173,7 @@ class StreamConsumer:
             clamp=cfg.clamp,
             asinh=cfg.asinh,
             augment=cfg.build_augment(),
+            augment_seed=cfg.augment_seed,
             verify=False,
         )
 

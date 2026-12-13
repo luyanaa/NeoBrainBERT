@@ -580,3 +580,169 @@ def test_exposure_token_budget_stops_training(tmp_path):
     assert state["exposure"]["valid_tokens"] >= 4096
     # The final checkpoint carries exact exposure — resume restores it.
     assert (out_dir / "exposure_state.npz").exists()
+
+
+def _tiny_corpus(tmp_path, seed=3, nsubj=4):
+    """Static corpus for fingerprint/determinism tests (no streaming)."""
+    from neobert.eeg.preprocess import PreprocessConfig
+    from neobert.eeg.shards import ShardWriter
+
+    ch19 = [
+        "Fp1", "Fp2", "F7", "F3", "Fz", "F4", "F8", "T3", "C3", "Cz",
+        "C4", "T4", "T5", "P3", "Pz", "P4", "T6", "O1", "O2",
+    ]
+    corpus = tmp_path / "corpus"
+    writer = ShardWriter(
+        corpus, config=PreprocessConfig(target_sfreq=100.0, window_seconds=5.0),
+        max_shard_bytes=600_000, manifest_format="jsonl",
+    )
+    for s in range(nsubj):
+        rng = np.random.default_rng(seed + s)
+        t = np.arange(int(100 * 30.0)) / 100.0
+        sig = np.stack(
+            [
+                30 * np.sin(2 * np.pi * 10 * t + seed + s) + 8 * rng.standard_normal(len(t))
+                for _ in range(19)
+            ]
+        ).astype(np.float64)
+        writer.add_record(
+            sig,
+            ch19, 100.0, dataset_id="synth", subject_id=f"sub{s:02d}", split="train",
+        )
+    writer.finalize()
+    return corpus
+
+
+def test_deterministic_augmentation_seed_invariance(tmp_path):
+    """augment_seed makes augmentation a pure function of (seed, epoch, uid):
+    worker count and read order cannot change the draws; changing the epoch
+    re-randomises; disabling the seed preserves legacy stochasticity."""
+    from neobert.eeg.data import EEGAugment
+    from neobert.eeg.shards import ShardedEEGDataset, DistributedChannelBucketSampler
+
+    corpus = _tiny_corpus(tmp_path)
+    aug = EEGAugment(coord_jitter_std=0.01, channel_dropout=0.2, scale_jitter=0.1, sign_flip_prob=0.3)
+    kw = dict(split="train", verify=True, augment=aug, augment_seed=11)
+
+    def read_all(ds):
+        return torch.stack([ds[i]["patches"] for i in range(len(ds))])
+
+    ds_a = ShardedEEGDataset(corpus, **kw)
+    ds_b = ShardedEEGDataset(corpus, **kw)
+    a = read_all(ds_a)
+    b = read_all(ds_b)
+    assert torch.equal(a, b), "same seed must reproduce identical augmentation"
+
+    # Shuffled access order reads the same per-window values.
+    order = np.random.default_rng(0).permutation(len(ds_a))
+    for i in order[:8]:
+        assert torch.equal(ds_b[int(i)]["patches"], a[int(i)])
+
+    # A different epoch re-randomises (sampler coupling).
+    ds_c = ShardedEEGDataset(corpus, **kw)
+    sampler = DistributedChannelBucketSampler(ds_c, bucket_batch_sizes=2, world_size=1, rank=0, seed=0)
+    sampler.set_epoch(1)
+    c = torch.stack([ds_c[i]["patches"] for i in range(len(ds_c))])
+    assert not torch.equal(a, c), "epoch change must re-randomise augmentation"
+
+    # Back on epoch 0 the draws return exactly.
+    sampler.set_epoch(0)
+    c0 = torch.stack([ds_c[i]["patches"] for i in range(len(ds_c))])
+    assert torch.equal(a, c0)
+
+    # augment_seed=None keeps nondeterministic legacy behaviour: two draws
+    # of the same window differ (with overwhelming probability at these rates).
+    ds_n = ShardedEEGDataset(corpus, split="train", verify=True, augment=aug, augment_seed=None)
+    x1 = ds_n[0]["patches"]
+    x2 = ds_n[0]["patches"]
+    assert not torch.equal(x1, x2)
+
+
+def test_checkpoint_fingerprint_roundtrip_and_mismatch(tmp_path):
+    """_save_state stores the fingerprint; _load_state raises on a changed
+    config and respects the deliberate override."""
+    from neobert.eeg.trainer import StreamFingerprintError, build_trainer
+
+    corpus = _tiny_corpus(tmp_path)
+    cfg = {
+        "model": {
+            "model_type": "neobert",
+            "hidden_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "intermediate_size": 64,
+            "patch_len": 32,
+            "layer_types": ("s", "t"),
+            "num_queries": 8,
+        },
+        "objective": {"depths": (1, 2), "predictor_size": 32},
+        "masking": {},
+        "schedule": {},
+        "data": {"corpus_dir": str(corpus), "num_workers": 0, "verify_manifest": False},
+        "optimizer": {"lr": 1e-3},
+        "scheduler": {"decay": "cosine", "warmup_steps": 1, "decay_steps": 8, "final_ratio": 0.1},
+        "trainer": {
+            "output_dir": str(tmp_path / "out"),
+            "max_steps": 4, "save_steps": 2, "log_interval": 1,
+            "seed": 5, "resume": True,
+        },
+    }
+    from neobert.eeg.pipeline import config_fingerprint
+
+    # No fingerprint key in the config: build_trainer must compute it, which
+    # is the path run_pretraining actually exercises.
+    trainer = build_trainer(cfg)
+    assert trainer.config_fingerprint == config_fingerprint(cfg)
+    # Force a state save without a full fit: trainer internals are the unit.
+    trainer.global_step = 2
+    trainer.epoch = 0
+    trainer.epoch_step = 1
+    trainer._exposure_window_sum = 0
+    trainer._save_state()
+
+    state = json.loads((tmp_path / "out" / "trainer_state.json").read_text())
+    assert state["config_fingerprint"] == config_fingerprint(cfg)
+
+    # Same config: resume loads fine.
+    ok = build_trainer(cfg)
+    ok._load_state()
+
+    # Changed window geometry -> fingerprint mismatch -> fail loud.
+    cfg_bad = json.loads(json.dumps(cfg))
+    cfg_bad["data"]["patch_samples"] = 64
+    bad = build_trainer(cfg_bad)
+    assert bad.config_fingerprint != trainer.config_fingerprint
+    with pytest.raises(StreamFingerprintError, match="fingerprint mismatch"):
+        bad._load_state()
+
+    # Deliberate override: the mismatch is acknowledged, resume proceeds.
+    cfg_bad["trainer"]["resume_ignore_fingerprint"] = True
+    over = build_trainer(cfg_bad)
+    over._load_state()
+
+
+def test_config_fingerprint_stability_and_sensitivity(tmp_path):
+    from neobert.eeg.pipeline import config_fingerprint
+
+    base = {
+        "data": {"corpus_dir": "/x", "patch_samples": 32, "bucket_batch_sizes": {0: 4}},
+        "model": {"hidden_size": 64},
+        "trainer": {"seed": 3, "output_dir": "/out", "lr_logging": True},
+    }
+    fp1 = config_fingerprint(base)
+    # Irrelevant trainer fields must NOT change the fingerprint (resume-legit knobs).
+    tweaked = json.loads(json.dumps(base))
+    tweaked["trainer"]["output_dir"] = "/other"
+    assert config_fingerprint(tweaked) == fp1
+    # Data/seed/model changes must.
+    for mutate in (
+        lambda c: c["data"].update(patch_samples=64),
+        lambda c: c["trainer"].update(seed=4),
+        lambda c: c["model"].update(hidden_size=128),
+    ):
+        c = json.loads(json.dumps(base))
+        mutate(c)
+        assert config_fingerprint(c) != fp1
+    # Determinism across key orderings.
+    reordered = {"trainer": base["trainer"], "model": base["model"], "data": base["data"]}
+    assert config_fingerprint(reordered) == fp1
