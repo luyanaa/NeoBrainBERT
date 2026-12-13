@@ -21,6 +21,8 @@ from neobert.eeg.shardcodec import (
     decompress_block,
     delta_decode,
     delta_encode,
+    shuffle_bytes,
+    unshuffle_bytes,
 )
 from neobert.eeg.shards import ShardWriter, ShardedEEGDataset, verify_shard_corpus
 
@@ -76,6 +78,87 @@ def test_block_codec_roundtrip_exact():
     for codec in (CODEC_ZSTD, CODEC_ZLIB):
         blob = compress_block(raw, codec)
         assert decompress_block(blob, codec, len(raw)) == raw
+
+
+def test_shuffle_codec_roundtrip_exact():
+    rng = np.random.default_rng(1)
+    raw = rng.integers(-3000, 3000, size=10_000, dtype=np.int16).tobytes()
+    assert unshuffle_bytes(shuffle_bytes(raw)) == raw
+    # Odd sizes must fail closed, never silently truncate.
+    with pytest.raises(ValueError, match="whole number"):
+        shuffle_bytes(raw + b"\x00")
+    for codec in (CODEC_ZSTD, CODEC_ZLIB):
+        blob = compress_block(raw, codec, shuffle=True)
+        assert decompress_block(blob, codec, len(raw), shuffle=True) == raw
+        # Shuffle order matters: unshuffled decode of a shuffled block is garbage.
+        assert decompress_block(blob, codec, len(raw), shuffle=False) != raw
+
+
+def test_shuffle_improves_ratio_on_slow_drift():
+    """The shuffle transform must EARN its flag: on drift-dominated EEG-like
+    int16 (small deltas, big sign-byte redundancy) shuffle+delta compresses
+    strictly smaller than delta alone.  Synthetic white noise is allowed to
+    be indifferent — the transform exists for real signal structure."""
+    fs, seconds, channels = 256, 60, 19
+    t = np.arange(fs * seconds) / fs
+    rng = np.random.default_rng(2)
+    signal = np.zeros((channels, fs * seconds), dtype=np.float64)
+    for ch in range(channels):
+        drift = np.cumsum(rng.standard_normal(fs * seconds)) * 0.02
+        signal[ch] = (
+            40 * np.sin(2 * np.pi * 10 * t + ch)   # alpha-ish
+            + 12 * np.sin(2 * np.pi * 3 * t)       # slow
+            + drift * 30
+            + rng.standard_normal(fs * seconds) * 0.5  # drift-dominated: shuffle's target
+        )
+    x = np.clip(np.rint(signal), -32767, 32767).astype(np.int16)
+    delta = delta_encode(np.ascontiguousarray(x))
+    raw = delta.tobytes()
+
+    plain = len(compress_block(raw, CODEC_ZSTD))
+    shuffled = len(compress_block(raw, CODEC_ZSTD, shuffle=True))
+    # Measured on this structure: ratio ~0.944.  The gain is modest (a few
+    # percent) — shuffle is off by default; this test pins that it is real
+    # and in the right direction, not that it is dramatic.
+    assert shuffled < plain * 0.96, (
+        f"shuffle must beat plain compression on drift EEG: {shuffled} vs {plain}"
+    )
+    # And the composed pipeline inverts exactly.
+    blob = compress_block(raw, CODEC_ZSTD, shuffle=True)
+    back = decompress_block(blob, CODEC_ZSTD, len(raw), shuffle=True)
+    assert back == raw
+    arr = delta_decode(np.frombuffer(back, dtype=np.int16).reshape(channels, -1))
+    assert np.array_equal(arr, x)
+
+
+def test_shuffle_compressed_corpus_bitwise(tmp_path):
+    """shuffle_encode=True corpora read back bit-identical to raw corpora."""
+    comp = tmp_path / "comp"
+    raw = tmp_path / "raw"
+    writer_c = ShardWriter(
+        comp, config=CFG, compression="zstd", delta_encode=True,
+        shuffle_encode=True, manifest_format="jsonl",
+    )
+    writer_r = ShardWriter(raw, config=CFG, compression="none", manifest_format="jsonl")
+    for s in range(3):
+        sig = _signal(7 + s, 30.0)
+        writer_c.add_record(sig, CH19, 100.0, dataset_id="synth",
+                            subject_id=f"sub{s:02d}", split="train")
+        writer_r.add_record(sig, CH19, 100.0, dataset_id="synth",
+                            subject_id=f"sub{s:02d}", split="train")
+    writer_c.finalize()
+    writer_r.finalize()
+    meta = verify_shard_corpus(comp)
+    assert meta["counts"]["windows"] > 0
+    # The footer records the shuffle flag.
+    shard_bin = next((comp / "shards" / "train").rglob("B0_*.bin"))
+    import neobert.eeg.shardcodec as sc
+    assert sc.read_compressed_header(shard_bin)["shuffle"] is True
+    ds_c = ShardedEEGDataset(comp, split="train", verify=True)
+    ds_r = ShardedEEGDataset(raw, split="train", verify=True)
+    assert len(ds_c) == len(ds_r) and len(ds_c) > 0
+    for i in range(len(ds_c)):
+        assert torch.equal(ds_c[i]["patches"], ds_r[i]["patches"]), f"window {i} differs"
 
 
 def test_compressed_roundtrip_bitwise(tmp_path):

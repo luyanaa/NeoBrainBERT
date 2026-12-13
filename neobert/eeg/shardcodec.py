@@ -45,7 +45,11 @@ except ImportError:  # pragma: no cover - optional dependency
     _HAS_ZSTD = False
 
 MAGIC = b"NBSHDC1\x00"
-VERSION = 1
+VERSION = 2
+# Footer flags (v2): the former boolean delta byte becomes a bitfield so new
+# lossless transforms compose without another layout change.
+FLAG_DELTA = 1
+FLAG_SHUFFLE = 2
 FOOTER_STRUCT = struct.Struct("<8sHBBQQQQ")
 INDEX_STRUCT = struct.Struct("<QQQQ")
 FOOTER_SIZE = FOOTER_STRUCT.size
@@ -90,7 +94,40 @@ def delta_decode(encoded: np.ndarray) -> np.ndarray:
     return np.cumsum(encoded.astype(np.int16), axis=1, dtype=np.int16)
 
 
-def compress_block(raw: bytes, codec_id: int, level: int = DEFAULT_ZSTD_LEVEL) -> bytes:
+def shuffle_bytes(raw: bytes, element_size: int = 2) -> bytes:
+    """Blosc-style byte shuffle: transpose byte positions across elements.
+
+    For int16 payloads every low byte lands in the first half of the block
+    and every high byte in the second — compressors see long runs of the
+    sign byte (EEG amplitudes rarely exercise the full int16 range) instead
+    of interleaved noise.  Exactly invertible; O(n) with two copies, applied
+    per block, so the copies stay block-sized.
+    """
+    if len(raw) % element_size:
+        raise ValueError(
+            f"block of {len(raw)} bytes is not a whole number of {element_size}-byte elements"
+        )
+    arr = np.frombuffer(raw, dtype=np.uint8).reshape(-1, element_size)
+    return arr.T.copy().tobytes()
+
+
+def unshuffle_bytes(blob: bytes, element_size: int = 2) -> bytes:
+    """Exact inverse of :func:`shuffle_bytes`."""
+    if len(blob) % element_size:
+        raise ValueError(
+            f"block of {len(blob)} bytes is not a whole number of {element_size}-byte elements"
+        )
+    arr = np.frombuffer(blob, dtype=np.uint8).reshape(element_size, -1)
+    return arr.T.copy().tobytes()
+
+
+def compress_block(raw: bytes, codec_id: int, level: int = DEFAULT_ZSTD_LEVEL,
+                   shuffle: bool = False) -> bytes:
+    # Transform order matters: delta is applied per window upstream; the
+    # shuffle then groups the (mostly small-magnitude) delta bytes.  Inverse
+    # order on decode.
+    if shuffle:
+        raw = shuffle_bytes(raw)
     if codec_id == CODEC_ZSTD:
         # write_checksum embeds a frame-level xxhash64 so silent bit rot in
         # the block payload is caught at decompress time, not downstream as
@@ -101,33 +138,40 @@ def compress_block(raw: bytes, codec_id: int, level: int = DEFAULT_ZSTD_LEVEL) -
     raise ValueError(f"unknown codec id {codec_id}")
 
 
-def decompress_block(blob: bytes, codec_id: int, raw_len: int) -> bytes:
+def decompress_block(blob: bytes, codec_id: int, raw_len: int, shuffle: bool = False) -> bytes:
     if codec_id == CODEC_ZSTD:
-        return _zstd.ZstdDecompressor().decompress(blob, max_output_size=raw_len)
-    if codec_id == CODEC_ZLIB:
-        return zlib.decompress(blob)
-    raise ValueError(f"unknown codec id {codec_id}")
+        raw = _zstd.ZstdDecompressor().decompress(blob, max_output_size=raw_len)
+    elif codec_id == CODEC_ZLIB:
+        raw = zlib.decompress(blob)
+    else:
+        raise ValueError(f"unknown codec id {codec_id}")
+    return unshuffle_bytes(raw) if shuffle else raw
 
 
 def pack_footer(codec_id: int, delta: bool, n_blocks: int, n_windows: int,
-                index_offset: int, index_length: int) -> bytes:
+                index_offset: int, index_length: int, shuffle: bool = False) -> bytes:
+    flags = (FLAG_DELTA if delta else 0) | (FLAG_SHUFFLE if shuffle else 0)
     return FOOTER_STRUCT.pack(
-        MAGIC, VERSION, codec_id, 1 if delta else 0,
+        MAGIC, VERSION, codec_id, flags,
         n_blocks, n_windows, index_offset, index_length,
     )
 
 
 def unpack_footer(buf: bytes) -> dict:
-    magic, version, codec_id, delta, n_blocks, n_windows, index_offset, index_length = (
+    magic, version, codec_id, flags, n_blocks, n_windows, index_offset, index_length = (
         FOOTER_STRUCT.unpack(buf)
     )
     if magic != MAGIC:
         raise ValueError("not a compressed shard footer")
+    # v1 files predate the bitfield: their byte was a plain delta boolean,
+    # which coincides exactly with FLAG_DELTA — so both versions decode the
+    # same way and v1 stays readable without a migration.
     return {
         "version": version,
         "codec_id": codec_id,
         "codec": CODEC_NAMES.get(codec_id, f"unknown:{codec_id}"),
-        "delta": bool(delta),
+        "delta": bool(flags & FLAG_DELTA),
+        "shuffle": bool(flags & FLAG_SHUFFLE) if version >= 2 else False,
         "n_blocks": n_blocks,
         "n_windows": n_windows,
         "index_offset": index_offset,

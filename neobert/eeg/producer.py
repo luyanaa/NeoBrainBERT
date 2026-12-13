@@ -304,6 +304,7 @@ class Producer:
         self.compression = str(_get(stream, "compression", "none") or "none")
         self.compression_level = int(_get(stream, "compression_level", 3))
         self.compression_delta = bool(_get(stream, "compression_delta", True))
+        self.compression_shuffle = bool(_get(stream, "compression_shuffle", False))
         self.sleep_fn = sleep_fn
         self.clock = clock
 
@@ -573,6 +574,7 @@ class Producer:
             compression=self.compression,
             compression_level=self.compression_level,
             delta_encode=self.compression_delta,
+            shuffle_encode=self.compression_shuffle,
             # P0-4: the writer enforces the *same expanded* heldout sets the
             # producer routes with — a heldout record reaching the train
             # split raises instead of leaking, regardless of which path it

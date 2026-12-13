@@ -258,6 +258,7 @@ class ShardWriter:
         compression: str = "none",
         compression_level: int = 3,
         delta_encode: bool = False,
+        shuffle_encode: bool = False,
         block_target_bytes: int = 256 * 1024,
         governance_fingerprint: Optional[str] = None,
     ) -> None:
@@ -270,6 +271,7 @@ class ShardWriter:
         self._codec_id = shardcodec.resolve_codec(compression) if compression != "none" else 0
         self._compression_level = int(compression_level)
         self._delta_encode = bool(delta_encode)
+        self._shuffle_encode = bool(shuffle_encode)
         if block_target_bytes < 4096:
             raise ValueError("block_target_bytes must be >= 4096")
         self.block_target_bytes = int(block_target_bytes)
@@ -436,6 +438,7 @@ class ShardWriter:
                     self._n_windows_in_shard[key],
                     index_offset,
                     len(index_bytes),
+                    shuffle=self._shuffle_encode,
                 )
             )
         handle.close()
@@ -530,7 +533,9 @@ class ShardWriter:
         if n_windows == 0:
             return
         raw = b"".join(self._block_buffers[key])
-        blob = shardcodec.compress_block(raw, self._codec_id, self._compression_level)
+        blob = shardcodec.compress_block(
+            raw, self._codec_id, self._compression_level, shuffle=self._shuffle_encode
+        )
         self._ensure_shard_open(key)
         handle = self._shard_handles[key]
         offset = self._shard_offsets[key]
@@ -1283,7 +1288,9 @@ class ShardedEEGDataset(Dataset):
             with open(self.root_dir / self._shard_relpaths[slot], "rb") as fh:
                 fh.seek(off)
                 blob = fh.read(clen)
-            block = shardcodec.decompress_block(blob, header["codec_id"], raw_len)
+            block = shardcodec.decompress_block(
+                blob, header["codec_id"], raw_len, shuffle=header.get("shuffle", False)
+            )
             if len(block) != raw_len:
                 raise ValueError(
                     f"corrupt block {block_id} in {self._shard_relpaths[slot]}: "
