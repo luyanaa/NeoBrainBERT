@@ -742,6 +742,10 @@ class EEGCollator:
             out["dataset_ids"] = torch.tensor(
                 [sample["dataset_id"] for sample in samples], dtype=torch.long
             )
+        if all("window_uid" in sample for sample in samples):
+            out["window_uids"] = torch.tensor(
+                [sample["window_uid"] for sample in samples], dtype=torch.long
+            )
         # Bucket sampling mixes studies, so a batch routinely holds a few
         # windows with a time-locked stimulus and many without.  Emit a zero row
         # plus a validity mask rather than refusing the batch; the objective

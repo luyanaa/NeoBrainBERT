@@ -1364,6 +1364,10 @@ class ShardedEEGDataset(Dataset):
             "valid": valid,
             "subject_id": int(self._subject_index[i]),
             "dataset_id": int(self._dataset_index[i]),
+            # window_uid rides the sample so exposure accounting (P0
+            # exposure round) can count exact per-window re-exposures
+            # without re-deriving sampler plans.
+            "window_uid": int(self._window_uid[i]),
         }
         if self.augment is not None:
             sample = self.augment(sample)
@@ -1690,3 +1694,39 @@ def build_sharded_dataloader(
     if num_workers > 0 and prefetch_factor is not None:
         loader_kwargs["prefetch_factor"] = int(prefetch_factor)
     return DataLoader(dataset, **loader_kwargs)
+
+
+def corpus_codec_stats(root_dir: Union[str, Path]) -> Dict[str, Any]:
+    """Compression statistics over every compressed shard in a corpus view.
+
+    ``decompression_amplification`` is the uncompressed/compressed byte ratio
+    of the window payload — how many bytes the read path must inflate per
+    byte stored.  Uncompressed shards contribute neither side.
+    """
+    import json as _json
+    root = Path(root_dir)
+    meta_path = root / "build_meta.json"
+    if not meta_path.exists():
+        return {"compressed_bytes": 0, "uncompressed_bytes": 0, "decompression_amplification": 1.0}
+    meta = _json.loads(meta_path.read_text(encoding="utf-8"))
+    index_rows = _read_table(root / meta["shard_index_file"], meta["manifest_format"])
+    compressed = 0
+    uncompressed = 0
+    for shard in index_rows:
+        rel = str(shard["shard_relpath"])
+        shard_path = root / rel
+        if not shard_path.exists():
+            continue
+        if not shardcodec.probe_compressed(shard_path):
+            continue
+        header = shardcodec.read_compressed_header(shard_path)
+        for off, clen, raw_len, _ in header["entries"]:
+            compressed += int(clen)
+            uncompressed += int(raw_len)
+    return {
+        "compressed_bytes": compressed,
+        "uncompressed_bytes": uncompressed,
+        "decompression_amplification": (
+            uncompressed / compressed if compressed else 1.0
+        ),
+    }

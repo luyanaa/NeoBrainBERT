@@ -526,3 +526,57 @@ def test_stream_replay_count_survives_checkpoint(tmp_path):
     assert resumed._replay_count == snapshot["replay_count"]
     assert resumed.state == "starved"
     cache.close()
+
+
+def test_exposure_accounting_exact_counts(tmp_path):
+    """P0 exposure round: trainer merges exact per-window/subject exposure
+    into trainer_state.json and the npz sidecar; counts cover every consumed
+    window with no estimation."""
+    cache_dir = tmp_path / "cache"
+    config, produced = _produce(tmp_path)
+    assert produced >= 1
+    out_dir = tmp_path / "run_exposure"
+
+    cfg = _make_stream_cfg(cache_dir, out_dir, max_steps=4)
+    cfg["stream"]["quota_bytes"] = config["stream"]["quota_bytes"]
+    tr = run_pretraining(cfg, accelerator=_accelerator(out_dir))
+    assert tr.global_step == 4
+
+    state = json.loads((out_dir / "trainer_state.json").read_text())
+    exposure = state.get("exposure")
+    assert exposure is not None, "exposure summary missing from trainer_state.json"
+    assert exposure["valid_tokens"] > 0
+    assert exposure["unique_windows_seen"] > 0
+    # batch size ~2 windows/step x4 steps — orders of magnitude, not exact
+    # (masking doesn't change window consumption, only token validity).
+    assert 1 <= exposure["unique_windows_seen"] <= 8 * 4
+
+    import numpy as np
+    sidecar = np.load(str(out_dir / "exposure_state.npz"))
+    wc = sidecar["window_counts"]
+    seen = wc[wc > 0]
+    assert int(seen.size) == exposure["unique_windows_seen"]
+    # Total exposures (sum over windows) equals consumed samples.
+    assert int(seen.sum()) == exposure["samples"]
+    assert float(sidecar["data_wait_seconds"]) >= 0.0
+
+
+def test_exposure_token_budget_stops_training(tmp_path):
+    """P0 exposure round: max_valid_tokens is a terminal stop — training
+    ends before max_steps, after a checkpoint, with the reason recorded."""
+    cache_dir = tmp_path / "cache"
+    config, produced = _produce(tmp_path)
+    assert produced >= 1
+    out_dir = tmp_path / "run_budget"
+
+    cfg = _make_stream_cfg(cache_dir, out_dir, max_steps=200)
+    cfg["stream"]["quota_bytes"] = config["stream"]["quota_bytes"]
+    # Tiny budget: a handful of windows is enough to blow it.
+    cfg["trainer"]["exposure"] = {"max_valid_tokens": 4096, "check_interval_steps": 1}
+    tr = run_pretraining(cfg, accelerator=_accelerator(out_dir))
+    assert tr.global_step < 200, "token budget never stopped training"
+
+    state = json.loads((out_dir / "trainer_state.json").read_text())
+    assert state["exposure"]["valid_tokens"] >= 4096
+    # The final checkpoint carries exact exposure — resume restores it.
+    assert (out_dir / "exposure_state.npz").exists()

@@ -30,6 +30,7 @@ from .masking import EEGMasker, MaskSchedule
 from .model import EEGModelConfig, EEGNeoBERT, LUNAEGNeoBERT
 from .objectives import EEGBatch, EEGPretrainObjective
 from .cache import GenerationStarvationError
+from .exposure import ExposureTracker, load_sidecar, merge_fragments, save_sidecar, summarize
 from .streaming import StreamEOF
 
 __all__ = ["EEGTrainer", "build_trainer", "trainer"]
@@ -66,6 +67,7 @@ class EEGTrainer:
         eval_max_batches: int = 50,
         verbose: bool = False,
         stream_consumer: Optional[Any] = None,
+        exposure_limits: Optional[Mapping[str, Any]] = None,
     ):
         if max_steps < 1:
             raise ValueError("max_steps must be >= 1")
@@ -141,6 +143,30 @@ class EEGTrainer:
         self._interval_samples = 0
         self._interval_tokens = 0
         self._interval_start = time.perf_counter()
+        # Exposure accounting (P0 exposure round).  Each rank accumulates a
+        # per-window/subject usage fragment; at merge points the fragments
+        # are summed into the authoritative cumulative record on the main
+        # process, persisted next to every checkpoint.  Limits:
+        #   max_valid_tokens      — global compute/data budget
+        #   max_subject_exposure  — per-subject exposure cap
+        #   max_window_exposure   — per-sample exposure cap
+        #   check_interval_steps  — steps between cross-rank scalar checks
+        lim = dict(exposure_limits or {})
+        self.exposure_max_valid_tokens = int(lim.get("max_valid_tokens", 0))
+        self.exposure_max_subject_exposure = int(lim.get("max_subject_exposure", 0))
+        self.exposure_max_window_exposure = int(lim.get("max_window_exposure", 0))
+        self.exposure_check_interval = max(1, int(lim.get("check_interval_steps", 256)))
+        self._exposure_tracker = ExposureTracker()
+        # Authoritative cumulative record; meaningful on every rank after a
+        # merge, but only the main process writes the sidecar.
+        self._exposure: Dict[str, Any] = {}
+        self._exposure_since_check = 0
+        self._exposure_window_sum = 0
+        # Data-wait accounting: time spent inside next() on the loader —
+        # the honest measure of whether input pipeline or compute is the
+        # bottleneck.  Accumulated per rank, merged with exposure.
+        self._data_wait_seconds = 0.0
+        self._exposure_stop_reason_text: Optional[str] = None  # unmerged per-step valid tokens, all ranks unknown — used only for the cheap scalar check
         os.makedirs(self.output_dir, exist_ok=True)
 
     def _prepare_batch(self, batch: Any) -> EEGBatch:
@@ -439,6 +465,116 @@ class EEGTrainer:
         self.accelerator.log(metrics, step=self.global_step)
         return metrics
 
+    def _timed_iter(self, loader):
+        """Yield batches while accumulating loader-fetch stall time."""
+        iterator = iter(loader)
+        start = time.perf_counter()
+        for batch in iterator:
+            self._data_wait_seconds += time.perf_counter() - start
+            yield batch
+            start = time.perf_counter()
+
+    def _exposure_sidecar_path(self) -> str:
+        return os.path.join(self.output_dir, "exposure_state.npz")
+
+    def _merge_exposure(self) -> Dict[str, Any]:
+        """Gather per-rank fragments and merge into the cumulative record.
+
+        Runs on every rank (gather_object is collective); the result is
+        identical everywhere, so stop decisions from it cannot diverge.
+        """
+        from accelerate.utils import gather_object
+        import numpy as np
+
+        frag = self._exposure_tracker.fragment()
+        frag["data_wait_seconds"] = self._data_wait_seconds
+        self._data_wait_seconds = 0.0
+        # Shrink arrays before the gather: uint32 tails of untouched ids
+        # serialise as pure zeros, but for tens of millions of windows even
+        # zeros cost gather bandwidth.  Trimming to the highest touched id
+        # keeps the merge exact — untouched ids read as zero either way.
+        wc = frag["window_counts"]
+        sc = frag["subject_counts"]
+        nonzero_w = np.nonzero(wc)[0]
+        nonzero_s = np.nonzero(sc)[0]
+        frag["window_counts"] = wc[: nonzero_w[-1] + 1] if nonzero_w.size else wc[:0]
+        frag["subject_counts"] = sc[: nonzero_s[-1] + 1] if nonzero_s.size else sc[:0]
+        if self.accelerator.num_processes > 1:
+            fragments = gather_object(frag)
+        else:
+            fragments = [frag]
+        self._exposure = merge_fragments(self._exposure, fragments)
+        return summarize(self._exposure)
+
+    def _exposure_stop_reason(self, summary: Dict[str, Any]) -> Optional[str]:
+        if self.exposure_max_valid_tokens and summary["valid_tokens"] >= self.exposure_max_valid_tokens:
+            return (
+                f"valid token budget reached: {summary['valid_tokens']} "
+                f">= {self.exposure_max_valid_tokens}"
+            )
+        if self.exposure_max_subject_exposure and summary["max_subject_exposure"] > self.exposure_max_subject_exposure:
+            return (
+                f"subject exposure cap exceeded: {summary['max_subject_exposure']} "
+                f"> {self.exposure_max_subject_exposure}"
+            )
+        if self.exposure_max_window_exposure and summary["max_window_exposure"] > self.exposure_max_window_exposure:
+            return (
+                f"window exposure cap exceeded: {summary['max_window_exposure']} "
+                f"> {self.exposure_max_window_exposure}"
+            )
+        return None
+
+    def _check_exposure_stops(self) -> None:
+        """Cheap scalar token-budget check + periodic full merge.
+
+        Called after every optimizer step.  The full histogram merge only
+        happens every ``exposure_check_interval`` steps or at merge points
+        (cycle end, checkpoint save), so per-step cost is an int compare.
+        """
+        if not (
+            self.exposure_max_valid_tokens
+            or self.exposure_max_subject_exposure
+            or self.exposure_max_window_exposure
+        ):
+            return
+        base_tokens = int(self._exposure.get("valid_tokens", 0))
+        if self.accelerator.num_processes > 1:
+            import torch as _torch
+            local = _torch.tensor(
+                [self._exposure_window_sum], device=self.accelerator.device, dtype=_torch.long
+            )
+            import accelerate.utils as _au
+            pending = int(_au.gather(local).sum().item())
+        else:
+            pending = self._exposure_window_sum
+        total_tokens = base_tokens + pending
+        scalar_due = (
+            self.exposure_max_valid_tokens
+            and total_tokens >= self.exposure_max_valid_tokens
+        )
+        histogram_due = (
+            self.exposure_max_subject_exposure or self.exposure_max_window_exposure
+        ) and self._exposure_since_check >= self.exposure_check_interval
+        self._exposure_since_check += 1
+        if not (scalar_due or histogram_due):
+            return
+        summary = self._merge_exposure()
+        self._exposure_window_sum = 0
+        self._exposure_since_check = 0
+        reason = self._exposure_stop_reason(summary)
+        if reason is None:
+            return
+        # Exposure budget is a terminal stop, not a crash: checkpoint on
+        # every rank first, then leave the loop cleanly like EOF does.
+        self._save_state()
+        if self.accelerator.num_processes > 1:
+            self.accelerator.wait_for_everyone()
+        # The batch loop has no natural terminal hook at this point, so the
+        # stop rides a flag: the loop unwinds at the next iteration head and
+        # fit() exits after its epilogue.  Checkpoint is already saved, on
+        # every rank — the exposure record survives the halt.
+        self._exposure_stop_reason_text = reason
+
     def _stream_cycle_end(self) -> bool:
         """Advance the streaming consumer one cycle; True if the loader changed.
 
@@ -492,6 +628,11 @@ class EEGTrainer:
         )
 
     def _save_state(self) -> None:
+        # Fold outstanding per-rank exposure fragments into the cumulative
+        # record BEFORE anything reads it — the checkpoint must carry exact
+        # exposure, and the merge is collective so every rank participates.
+        exposure_summary = self._merge_exposure()
+        self._exposure_window_sum = 0
         self.accelerator.save_state()
         torch.save(self.generator.get_state().cpu(), self._rng_path())
         if self.accelerator.is_main_process:
@@ -511,10 +652,14 @@ class EEGTrainer:
                 self.stream_consumer.cycle = self.epoch
                 state["stream_state"] = self.stream_consumer.state_dict()
                 self.stream_consumer.checkpoint_row(self.global_step)
+            state["exposure"] = exposure_summary
             with open(
                 os.path.join(self.output_dir, "trainer_state.json"), "w"
             ) as handle:
                 json.dump(state, handle)
+            # Exact histograms are too large for json; the sidecar is the
+            # audit-grade artifact and the resume source.
+            save_sidecar(self._exposure, self._exposure_sidecar_path())
 
     def _load_state(self) -> Optional[dict]:
         path = os.path.join(self.output_dir, "trainer_state.json")
@@ -542,6 +687,9 @@ class EEGTrainer:
             self.generator.set_state(rng_state)
         with open(path) as handle:
             state = json.load(handle)
+        sidecar = self._exposure_sidecar_path()
+        if os.path.exists(sidecar):
+            self._exposure = load_sidecar(sidecar)
         self.global_step = int(state.get("step", 0))
         self.micro_step = int(state.get("micro_step", 0))
         self.epoch = int(state.get("epoch", 0))
@@ -637,7 +785,7 @@ class EEGTrainer:
         self.accelerator.wait_for_everyone()
 
         first_pass = True
-        while self.global_step < self.max_steps:
+        while self.global_step < self.max_steps and self._exposure_stop_reason_text is None:
             progressed = False
             step_before_pass = self.global_step
             if is_bucket_sampler and not streaming and not (first_pass and resumed_bucket):
@@ -649,13 +797,34 @@ class EEGTrainer:
                 else dataloader
             )
             first_pass = False
-            for batch in active_loader:
+            for batch in self._timed_iter(active_loader):
+                if self._exposure_stop_reason_text is not None:
+                    # Exposure stop requested mid-pass: the checkpoint is
+                    # already saved; unwind both loops without further work.
+                    break
                 if self.global_step >= self.max_steps:
                     break
                 progressed = True
+                if isinstance(batch, Mapping) and "window_uids" in batch:
+                    raw_uids = batch["window_uids"]
+                    raw_sids = batch.get("subject_ids")
+                else:
+                    raw_uids = None
+                    raw_sids = None
                 batch = self._prepare_batch(batch)
                 self._interval_samples += int(batch.patches.shape[0])
                 self._interval_tokens += int(batch.valid.sum().item())
+                if raw_uids is not None:
+                    import numpy as _np
+                    valid_now = int(batch.valid.sum().item())
+                    total_now = int(batch.valid.numel())
+                    self._exposure_tracker.observe(
+                        raw_uids.detach().cpu().numpy(),
+                        None if raw_sids is None else raw_sids.detach().cpu().numpy(),
+                        valid_now,
+                        total_now - valid_now,
+                    )
+                    self._exposure_window_sum += valid_now
                 mask_ratio, channel_ratio = self.schedule.at(
                     self.global_step, self.max_steps
                 )
@@ -800,6 +969,7 @@ class EEGTrainer:
                         self.evaluate(val_dataloader)
                     if self.save_steps and self.global_step % self.save_steps == 0:
                         self._save_state()
+                    self._check_exposure_stops()
                 if self.global_step >= self.max_steps:
                     break
             if not progressed:
@@ -808,7 +978,10 @@ class EEGTrainer:
                 # The loader ended mid-accumulation and no optimizer step was
                 # taken; stop instead of looping over the same remainder.
                 break
-            if self.global_step < self.max_steps:
+            if (
+                self.global_step < self.max_steps
+                and self._exposure_stop_reason_text is None
+            ):
                 self.epoch_step = 0
                 if streaming:
                     # End of a sampling cycle over the current generation.
@@ -837,6 +1010,8 @@ class EEGTrainer:
             and self.global_step % self.save_steps != 0
         ):
             self._save_state()
+        if self._exposure_stop_reason_text is not None and self.accelerator.is_main_process:
+            print(f"[exposure] training stopped: {self._exposure_stop_reason_text}")
         self.accelerator.end_training()
         return self.global_step
 
@@ -1001,6 +1176,9 @@ def build_trainer(
     kwargs["head_lr_scale"] = head_lr_scale
     kwargs["head_group_indices"] = head_group_indices
     kwargs["autocast_dtype"] = autocast_dtype
+    # trainer.exposure: stop-condition limits + check cadence (P0 exposure
+    # round).  Absent/empty = accounting on, stops off.
+    kwargs["exposure_limits"] = _as_dict(trainer_cfg.get("exposure"))
     kwargs["stream_consumer"] = stream_consumer
     return EEGTrainer(
         objective,

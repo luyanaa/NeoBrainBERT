@@ -751,6 +751,14 @@ class Producer:
             # rewritten per record anyway, so a running producer always has a
             # fresh stamp; a dead one goes stale.
             state["heartbeat_at"] = time.time()
+            # Exposure-side production accounting: QC-accepted windows and
+            # bytes admitted into the cache.  Consumed downstream as
+            # corpus-level provenance for the exposure ledger.
+            # Cumulative across generations: the uid allocator is shared by
+            # every writer, so the next uid IS the count of QC-passing
+            # windows written so far in this campaign.
+            state["qc_accepted_windows"] = int(state["next_window_uid"])
+            state["admitted_bytes_total"] = int(sum(self._admitted_bytes.values()))
             self._save_state(state)
 
         def finish_validation() -> None:
