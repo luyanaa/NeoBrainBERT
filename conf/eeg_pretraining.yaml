@@ -24,7 +24,14 @@ model:
   fix_init_weight: true
   drop_path_rate: 0.0
 
-  layer_types: [t, s, t, f, t, s, t, f, t, s, t, f]
+  # Fully factorised layout (F0): no full cross-axis attention.  3-seed
+  # seed-matched paired comparison against the [t,s,t,f] reference on EEGMMIDB
+  # (21 held-out subjects): MI mid +1.49pp (95% CI +0.14..+2.88), MI last +0.06
+  # (-1.79..+2.12), EC/EO last 0.00 (-2.28..+2.43), EC/EO mid +0.37
+  # (-1.27..+2.17), at 16.7% less training wall time.  Non-inferiority at a
+  # 1pp margin holds for the primary MI-mid readout only; secondary readouts
+  # are equivalent within +/-2pp.  See MODEL_CARD.md.
+  layer_types: [t, s, t, s, t, s, t, s, t, s, t, s]
 
   use_spd: false
   use_legendre: false

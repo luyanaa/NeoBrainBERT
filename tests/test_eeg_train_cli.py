@@ -56,6 +56,7 @@ def test_dry_run_builds_the_configured_recipe(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "trunk_params=" in out
     assert "stem=hybrid" in out
+    assert "layout=ts" in out
     assert "p(span/channel/bilateral/spatial)=1.00/0.00/0.00/0.00" in out
     assert "sigreg=0.05" in out
 
@@ -78,6 +79,8 @@ def test_locked_config_parses_and_is_complete():
     cfg = yaml.safe_load((ROOT / "conf" / "eeg_pretraining.yaml").read_text())
     eeg_train._validate(cfg)
     assert cfg["model"]["stem_type"] == "hybrid"
+    # Locked layout: fully factorised, no full cross-axis attention.
+    assert cfg["model"]["layer_types"] == ["t", "s"] * 6
     assert cfg["masking"]["span_prob"] == 1.0
     assert cfg["masking"]["channel_consistent"] is True
     assert cfg["objective"]["sigreg_weight"] == 0.05

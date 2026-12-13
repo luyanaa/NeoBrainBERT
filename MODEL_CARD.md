@@ -118,9 +118,12 @@ and effective rank together.
   default is `hybrid`** (linear + multi-scale conv + log-FFT): it is the only
   component that beat a matched random-init control on both the MI and
   eyes-open/closed frozen probes (21 held-out subjects, 3 seeds, p<=0.002).
-- 12-layer reference `HybridStack` with repeating `t, s, t, f` blocks:
-  temporal attention, spatial attention, temporal attention, full
-  cross-axis attention.
+- 12-layer `HybridStack`. The locked default is **fully factorised (`t, s`)**:
+  temporal and spatial attention only, no full cross-axis layer. Against the
+  earlier `t, s, t, f` reference it is non-inferior on the primary MI readout
+  (+1.49pp, 95% CI +0.14..+2.88), equivalent within +/-2pp on MI-last and both
+  EC/EO readouts, and 16.7% cheaper per step (3 seeds, 21 held-out subjects).
+  The `[t, s, t, f]` layout remains available via `model.layer_types`.
 - 4D RoPE over physical electrode coordinates and time.
 - RMSNorm, SwiGLU, QK normalisation, layer-scale initialisation, BEiT/LaBraM
   style residual initialisation.

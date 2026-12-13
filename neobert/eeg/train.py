@@ -78,6 +78,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         from .trainer import build_trainer
 
+        # Snapshot first: build_trainer pops optimizer/objective keys from the
+        # mapping it is handed, so reading them afterwards prints Nones.
+        objective_snapshot = dict(cfg.get("objective", {}))
+        layout = "".join(cfg["model"].get("layer_types") or [])
         accelerator = Accelerator(mixed_precision="no")
         trainer = build_trainer(cfg, accelerator=accelerator)
         objective = trainer.objective
@@ -86,7 +90,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         masker = trainer.masker
         print(
             f"[dry-run] model={cfg['model'].get('model_type', 'neobert')} "
-            f"stem={cfg['model'].get('stem_type')} trunk_params={params:,}",
+            f"stem={cfg['model'].get('stem_type')} trunk_params={params:,} "
+            f"layout={layout}",
             flush=True,
         )
         print(
@@ -98,9 +103,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             flush=True,
         )
         print(
-            f"[dry-run] objective jepa={cfg['objective'].get('jepa_weight')} "
-            f"sigreg={cfg['objective'].get('sigreg_weight')} "
-            f"vicreg={cfg['objective'].get('vicreg_weight')} "
+            f"[dry-run] objective jepa={objective_snapshot.get('jepa_weight')} "
+            f"sigreg={objective_snapshot.get('sigreg_weight')} "
+            f"vicreg={objective_snapshot.get('vicreg_weight')} "
             f"max_steps={cfg['trainer'].get('max_steps')}",
             flush=True,
         )
