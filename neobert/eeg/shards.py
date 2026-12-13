@@ -626,6 +626,24 @@ class ShardWriter:
         if qc_result.signal_uv.shape[0] != n_channels:
             raise ValueError("channel_names length must match signal channels")
 
+        # Resolve coordinates BEFORE the budget hook: strict coords failure is
+        # a deterministic record rejection, and must happen before any usage
+        # budget is charged (P0-1).  Post-selector failures below are all
+        # infrastructure-class (disk/sqlite), which kills the producer and
+        # rolls the generation's pending usage back wholesale — so charging
+        # at selection time is exactly-once consistent.
+        n_passing_raw = int(np.nonzero(qc_result.window_pass)[0].size)
+        coords_t: Optional[torch.Tensor] = None
+        if n_passing_raw > 0:
+            if coords is None:
+                coords_t = coords_from_names(channel_names, strict=True, normalize=False)
+            else:
+                coords_t = canonicalize_coords(
+                    torch.as_tensor(coords, dtype=torch.float32), normalize=False
+                )
+                if coords_t.shape[0] != n_channels:
+                    raise ValueError("coords channels must match channel_names")
+
         passing = np.nonzero(qc_result.window_pass)[0]
         if self._window_selector is not None:
             # Budget hook (streaming producer): a callable receiving the time-
@@ -636,15 +654,7 @@ class ShardWriter:
                 passing = np.asarray(sorted(int(p) for p in selected), dtype=passing.dtype)
         if passing.size == 0:
             return 0
-
-        if coords is None:
-            coords_t = coords_from_names(channel_names, strict=True, normalize=False)
-        else:
-            coords_t = canonicalize_coords(
-                torch.as_tensor(coords, dtype=torch.float32), normalize=False
-            )
-            if coords_t.shape[0] != n_channels:
-                raise ValueError("coords channels must match channel_names")
+        assert coords_t is not None
 
         bucket = channel_bucket_id(n_channels)
         split_id = SPLIT_TO_ID[split]

@@ -54,6 +54,7 @@ from .shards import (
 
 __all__ = [
     "ShardCache",
+    "InfraError",
     "CachePressureError",
     "AdmissionResult",
     "GenerationStarvationError",
@@ -64,7 +65,13 @@ VAL_METADATA_GENERATION = -1
 _SCHEMA_VERSION = "1"
 
 
-class CachePressureError(RuntimeError):
+class InfraError(RuntimeError):
+    """Infrastructure failure: disk pressure, quota overflow, publication
+    failure.  Never a data-quality problem — ingest must treat these as
+    fatal regardless of ``continue_on_error`` (P0-2)."""
+
+
+class CachePressureError(InfraError):
     """Raised when quota cannot be met without evicting protected shards."""
 
 
@@ -239,7 +246,44 @@ class ShardCache:
                  committed_at REAL NOT NULL
                )"""
         )
-        # Caches written before the completeness column existed.
+        # Recording statuses and reasons ride along for exactly-once audits
+        # (P0-2): QC_REJECTED keys are legitimately committed, which without a
+        # status column is indistinguishable from SUCCESS.
+        rec_cols = {row[1] for row in self.db.execute("PRAGMA table_info(committed_recordings)")}
+        for column, ddl in (
+            ("status", "ALTER TABLE committed_recordings ADD COLUMN status TEXT NOT NULL DEFAULT 'SUCCESS'"),
+            ("reason", "ALTER TABLE committed_recordings ADD COLUMN reason TEXT"),
+        ):
+            if column in rec_cols:
+                continue
+            try:
+                self.db.execute(ddl)
+            except sqlite3.OperationalError as error:
+                # Concurrent cache openings (producer + consumer on the same
+                # cache dir) both run this migration; the loser's ALTER hits
+                # "duplicate column" because the winner already added it.
+                # That is the desired end state — anything else is a real error.
+                if "duplicate column" not in str(error):
+                    raise
+        # Subject-budget accounting (P0-1): pending usage is charged
+        # per-record against the writer currently consuming it and merged into
+        # committed usage atomically with that writer's generation metadata.
+        # Abandoned generations roll their pending rows back, so usage can
+        # never leak into a generation that was never committed.
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS pending_subject_usage (
+                 writer_tag TEXT NOT NULL,
+                 subject TEXT NOT NULL,
+                 windows INTEGER NOT NULL,
+                 PRIMARY KEY (writer_tag, subject)
+               )"""
+        )
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS committed_subject_usage (
+                 subject TEXT PRIMARY KEY,
+                 windows INTEGER NOT NULL
+               )"""
+        )
         meta_cols = {row[1] for row in self.db.execute("PRAGMA table_info(metadata)")}
         if "shards_json" not in meta_cols:
             self.db.execute("ALTER TABLE metadata ADD COLUMN shards_json TEXT")
@@ -515,6 +559,9 @@ class ShardCache:
         config: Mapping[str, Any],
         shard_relpaths: Optional[Sequence[str]] = None,
         record_keys: Optional[Sequence[str]] = None,
+        record_statuses: Optional[Mapping[str, str]] = None,
+        record_reasons: Optional[Mapping[str, Optional[str]]] = None,
+        usage_writer_tag: Optional[str] = None,
     ) -> None:
         """Register one generation's recordings rows, subjects and preprocessing config.
 
@@ -530,6 +577,11 @@ class ShardCache:
         producer always passes it; omitting it degrades completeness to
         metadata-registered-only (fine for validation corpora admitted in one
         shot).
+
+        ``usage_writer_tag`` merges the writer's pending subject usage into the
+        committed ledger inside this same transaction: a crash before commit
+        rolls keys, metadata AND usage back together, so re-ingesting the
+        generation re-charges its usage exactly once (P0-1).
         """
         self.db.execute(
             "INSERT OR REPLACE INTO metadata (generation, recordings_json, subjects_json, config_json, shards_json)"
@@ -549,17 +601,98 @@ class ShardCache:
             # metadata: a producer crash *before* this commit leaves neither
             # the metadata nor the keys behind, so restarting re-ingests the
             # unfinished generation's recordings instead of losing them.
+            record_statuses = record_statuses or {}
+            record_reasons = record_reasons or {}
+            committed_at = time.time()
             self.db.executemany(
                 "INSERT OR IGNORE INTO committed_recordings"
-                " (recording_key, generation, committed_at) VALUES (?, ?, ?)",
-                [(str(key), int(generation), time.time()) for key in record_keys],
+                " (recording_key, generation, committed_at, status, reason) VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        str(key),
+                        int(generation),
+                        committed_at,
+                        str(record_statuses.get(key, "SUCCESS")),
+                        record_reasons.get(key),
+                    )
+                    for key in record_keys
+                ],
             )
+        if usage_writer_tag is not None:
+            self._commit_pending_usage(usage_writer_tag)
         self.db.commit()
 
     def committed_recording_keys(self) -> frozenset:
         """All recording keys ever committed through registered generations."""
         return frozenset(
             row[0] for row in self.db.execute("SELECT recording_key FROM committed_recordings")
+        )
+
+    # ------------------------------------------------------------------
+    # subject-budget usage accounting (P0-1)
+
+    def charge_subject_usage(self, writer_tag: str, subject: str, delta: int) -> None:
+        """Charge ``delta`` windows of budget usage to ``subject`` as pending
+        usage owned by ``writer_tag``.  Own transaction per charge: a crash
+        leaves pending usage behind, which restart cleanup either rolls back
+        (uncommitted generation) or carries forward."""
+        self.db.execute(
+            """INSERT INTO pending_subject_usage (writer_tag, subject, windows)
+                 VALUES (?, ?, ?)
+                 ON CONFLICT (writer_tag, subject) DO UPDATE
+                   SET windows = windows + excluded.windows""",
+            (str(writer_tag), str(subject), int(delta)),
+        )
+        self.db.commit()
+
+    def usage_totals(self) -> Dict[str, int]:
+        """committed + pending usage per subject — the enforcement total."""
+        totals: Dict[str, int] = {}
+        for subject, windows in self.db.execute(
+            "SELECT subject, windows FROM committed_subject_usage"
+        ):
+            totals[subject] = int(windows)
+        for _tag, subject, windows in self.db.execute(
+            "SELECT writer_tag, subject, windows FROM pending_subject_usage"
+        ):
+            totals[subject] = totals.get(subject, 0) + int(windows)
+        return totals
+
+    def rollback_pending_usage(self, writer_tag: str, commit: bool = True) -> int:
+        """Drop pending usage of ``writer_tag`` — the generation that charged
+        it was abandoned, so re-ingestion must not see it already spent.
+        Returns windows rolled back (for logging)."""
+        rows = self.db.execute(
+            "SELECT COALESCE(SUM(windows), 0) FROM pending_subject_usage WHERE writer_tag = ?",
+            (str(writer_tag),),
+        ).fetchone()
+        self.db.execute(
+            "DELETE FROM pending_subject_usage WHERE writer_tag = ?", (str(writer_tag),)
+        )
+        if commit:
+            self.db.commit()
+        return int(rows[0])
+
+    def _commit_pending_usage(self, writer_tag: str) -> None:
+        """Merge ``writer_tag``'s pending usage into committed usage.
+
+        NO commit here — must run inside register_metadata's transaction so
+        recording keys, generation metadata and subject usage land or roll
+        back together (exactly-once, P0-1)."""
+        rows = self.db.execute(
+            "SELECT subject, windows FROM pending_subject_usage WHERE writer_tag = ?",
+            (str(writer_tag),),
+        ).fetchall()
+        for subject, windows in rows:
+            self.db.execute(
+                """INSERT INTO committed_subject_usage (subject, windows)
+                     VALUES (?, ?)
+                     ON CONFLICT (subject) DO UPDATE
+                       SET windows = windows + excluded.windows""",
+                (subject, int(windows)),
+            )
+        self.db.execute(
+            "DELETE FROM pending_subject_usage WHERE writer_tag = ?", (str(writer_tag),)
         )
 
     # ------------------------------------------------------------------
@@ -600,9 +733,11 @@ class ShardCache:
 
         The producer uses this for *abandoned* generations: a generation whose
         metadata was never registered because the producer crashed
-        mid-production.  Abandoned shards must not linger — they occupy quota
-        and their names can never be reused (immutable-name invariant), so the
-        restarted producer skips the generation number entirely and cleans up.
+        mid-production.  Abandoned shards must not linger — they occupy quota.
+        The generation number is reused by the restarted producer, so the
+        pending subject usage charged to ``train:{generation}`` is rolled back
+        in the same transaction: without this the re-ingested records would be
+        charged twice or wrongly rejected as over-budget (P0-1).
         Returns the relpaths dropped.
         """
         rows = self.db.execute(
@@ -618,6 +753,7 @@ class ShardCache:
                 "UPDATE shards SET state = 'retired' WHERE shard_relpath = ?", (rel,)
             )
             dropped.append(rel)
+        self.rollback_pending_usage(f"train:{int(generation)}", commit=False)
         self.db.commit()
         return dropped
 

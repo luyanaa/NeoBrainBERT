@@ -42,7 +42,45 @@ from .sources import (
     load_factory,
 )
 
-__all__ = ["build_corpus", "ingest_records"]
+__all__ = [
+    "build_corpus",
+    "ingest_records",
+    "STATUS_SUCCESS",
+    "STATUS_QC_REJECTED",
+    "STATUS_POLICY_EXCLUDED",
+    "STATUS_RETRYABLE_ERROR",
+    "STATUS_FATAL_ERROR",
+    "COMMITTABLE_STATUSES",
+]
+
+# Per-record ingest outcomes (P0-2).  Only COMMITTABLE_STATUSES may land in
+# ``committed_recordings``: they mean the record will never yield more data,
+# so re-ingesting it is pointless.  RETRYABLE/FATAL/PARTIAL must never be
+# committed — they may have written nothing or partial windows, and dropping
+# them from the restart re-ingestion path silently loses data.
+STATUS_SUCCESS = "SUCCESS"
+STATUS_QC_REJECTED = "QC_REJECTED"
+STATUS_POLICY_EXCLUDED = "POLICY_EXCLUDED"
+STATUS_RETRYABLE_ERROR = "RETRYABLE_ERROR"
+STATUS_FATAL_ERROR = "FATAL_ERROR"
+STATUS_PARTIAL_WRITE = "PARTIAL_WRITE"
+COMMITTABLE_STATUSES = frozenset({STATUS_SUCCESS, STATUS_QC_REJECTED, STATUS_POLICY_EXCLUDED})
+
+
+def _is_infra_error(error: BaseException) -> bool:
+    """Infrastructure failures must fail-closed regardless of
+    ``continue_on_error``: cache pressure escalations, ENOSPC and other OS
+    errors, truncated files.  ``ValueError`` and friends remain record-level
+    quality problems (bad headers, channel mismatches, split violations)."""
+    import sqlite3
+
+    from .cache import InfraError
+
+    # sqlite3.Error is NOT an OSError subclass: admission's bookkeeping INSERT
+    # failing on disk-full must kill the producer, not be misclassified as a
+    # deterministic data-quality rejection (which would commit the record as
+    # consumed while its shard never landed).
+    return isinstance(error, (InfraError, OSError, EOFError, sqlite3.Error))
 
 
 def _get(mapping: Any, key: str, default: Any = None) -> Any:
@@ -473,6 +511,7 @@ def ingest_records(
         "written_windows": 0,
         "skipped": {},
         "errors": 0,
+        "outcomes": {},
     }
     if use_override:
         source_report["preprocess_override"] = sorted(
@@ -491,6 +530,11 @@ def ingest_records(
         if skip is not None:
             skipped = source_report["skipped"]
             skipped[skip] = skipped.get(skip, 0) + 1
+            source_report["outcomes"][f"{record.dataset_id}|{record.subject_id}|{record.session_id}"] = {
+                "status": STATUS_POLICY_EXCLUDED,
+                "reason": skip,
+                "windows": 0,
+            }
             continue
         split = _resolve_split(record, spec, corpus)
         heldout = (
@@ -502,6 +546,11 @@ def ingest_records(
             if writer.skip_heldout:
                 skipped = source_report["skipped"]
                 skipped["heldout"] = skipped.get("heldout", 0) + 1
+                source_report["outcomes"][f"{record.dataset_id}|{record.subject_id}|{record.session_id}"] = {
+                    "status": STATUS_POLICY_EXCLUDED,
+                    "reason": "heldout",
+                    "windows": 0,
+                }
                 continue
             raise ValueError(
                 "held-out dataset/subject cannot enter train or val: "
@@ -532,6 +581,14 @@ def ingest_records(
                 canonical_subject_id=record.canonical_subject_id,
             )
         except Exception as error:
+            if _is_infra_error(error):
+                # P0-2: infrastructure failures (cache-pressure escalation,
+                # ENOSPC, truncated files) are fatal regardless of
+                # continue_on_error.  The record may be partially written and
+                # windows inside shared shards cannot be rolled back per
+                # record — only full generation abandonment is consistent,
+                # so the producer must die here and restart.
+                raise
             source_report["errors"] += 1
             if report is not None:
                 report.setdefault("errors", []).append(
@@ -545,11 +602,25 @@ def ingest_records(
                 )
             if not bool(_get(corpus, "continue_on_error", False)):
                 raise
+            # Deterministic record-level rejection (bad header, channel
+            # mismatch, split violation): re-ingesting would fail the same
+            # way, so the key is committable as QC_REJECTED — re-ingestion
+            # is pure waste.
+            source_report["outcomes"][f"{record.dataset_id}|{record.subject_id}|{record.session_id}"] = {
+                "status": STATUS_QC_REJECTED,
+                "reason": f"{type(error).__name__}: {error}"[:500],
+                "windows": 0,
+            }
             continue
         source_report["written_windows"] += written
         if written:
             source_report["written_records"] += 1
-        else:
+        source_report["outcomes"][f"{record.dataset_id}|{record.subject_id}|{record.session_id}"] = {
+            "status": STATUS_SUCCESS if written else STATUS_QC_REJECTED,
+            "reason": None if written else "no_qc_windows",
+            "windows": int(written),
+        }
+        if not written:
             skipped = source_report["skipped"]
             skipped["no_qc_windows"] = skipped.get("no_qc_windows", 0) + 1
     return source_report

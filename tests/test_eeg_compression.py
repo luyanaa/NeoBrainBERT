@@ -292,8 +292,11 @@ def test_producer_per_dataset_budget_override(tmp_path):
         assert producer.subject_budget_windows is None
         assert producer.subject_budget_windows_by_dataset.get("synthetic") == 12
         producer.run()
-    state = json.loads((tmp_path / "cache" / "producer_state.json").read_text())
-    used = state.get("subject_windows_used")
+    from neobert.eeg.cache import ShardCache
+
+    cache = ShardCache(tmp_path / "cache", quota_bytes=512 * 1024**2)
+    used = cache.usage_totals()
+    cache.close()
     assert used, "per-dataset budget never engaged"
     assert all(0 < v <= 12 for v in used.values())
 
@@ -302,9 +305,15 @@ def test_producer_budget_usage_persisted(tmp_path):
     config = _budget_producer_config(tmp_path, 1 / 60)
     with Producer(config) as producer:
         producer.run()
-    state = json.loads((tmp_path / "cache" / "producer_state.json").read_text())
-    used = state.get("subject_windows_used")
-    assert used, "subject_windows_used not persisted"
+    # P0-1: usage now persists in the cache database (committed + pending),
+    # not the JSON counters — the SQLite ledger is what survives crashes
+    # atomically with generation metadata.
+    from neobert.eeg.cache import ShardCache
+
+    cache = ShardCache(tmp_path / "cache", quota_bytes=512 * 1024**2)
+    used = cache.usage_totals()
+    cache.close()
+    assert used, "subject budget usage not persisted"
     assert all(0 < v <= 12 for v in used.values())
 
 

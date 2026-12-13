@@ -48,8 +48,10 @@ Step-5 stream keys:
   picks spread across the whole recording timeline with a per-subject seeded
   jitter instead of truncating to the first hours (which would drop late
   clinical events).  Usage accumulates across all of a subject's recordings,
-  persists in ``producer_state.json`` under ``subject_windows_used``, and is
-  orthogonal to the sampler's per-epoch ``max_windows_per_subject`` cap.
+  persists in the cache database (pending per writer, merged atomically with
+  the generation's registration transaction — crash-consistent by design),
+  and is orthogonal to the sampler's per-epoch ``max_windows_per_subject``
+  cap.
   ``subject_budget_hours_by_dataset`` maps dataset ids to their own caps
   (e.g. clinical scalp 1-2 h, ICU 0.5-2 h, high-density 0.5-1 h); an absent
   dataset falls back to the default.
@@ -71,12 +73,14 @@ import zlib
 
 
 import numpy as np
-from .cache import CachePressureError, ShardCache, VAL_METADATA_GENERATION
+from .cache import CachePressureError, InfraError, ShardCache, VAL_METADATA_GENERATION
 from .ingest import (
     _as_list,
     _get,
     _iter_source,
     ingest_records,
+    COMMITTABLE_STATUSES,
+    STATUS_POLICY_EXCLUDED,
 )
 from .preprocess import PreprocessConfig
 from .shards import IdAllocator, ShardWriter
@@ -85,7 +89,7 @@ __all__ = ["Producer", "ProducerError", "main"]
 
 log = logging.getLogger("neobert.eeg.producer")
 
-STATE_VERSION = 1
+STATE_VERSION = 2
 
 
 def _close_unfinalized(writer: ShardWriter) -> None:
@@ -102,8 +106,11 @@ def _close_unfinalized(writer: ShardWriter) -> None:
 
 
 
-class ProducerError(RuntimeError):
-    """Fatal producer error — the process exits nonzero."""
+class ProducerError(InfraError):
+    """Fatal producer error — the process exits nonzero.  Subclasses
+    ``InfraError`` so ingest paths raise through ``continue_on_error``
+    instead of swallowing backpressure-timeout failures as data quality
+    (P0-2)."""
 
 
 def _window_hours(n_windows: int, window_seconds: float) -> float:
@@ -309,12 +316,19 @@ class Producer:
                         raise
                     log.warning("source %r failed: %s", _get(spec, "name", "?"), error)
 
-    def _ingest_one(self, record: Any, spec: Any, writer: ShardWriter, forced_split: Optional[str]) -> int:
+    def _ingest_one(self, record: Any, spec: Any, writer: ShardWriter, forced_split: Optional[str]) -> Dict[str, Any]:
         """Run one record through the standard gates into ``writer``.
 
-        Returns windows written.  Reuses :func:`ingest_records` so the shard
-        path is byte-identical to the offline ingest.
+        Returns the structured outcome ``{status, reason, windows}`` (P0-2):
+        only COMMITTABLE_STATUSES ever land in committed_recordings.
+        Infrastructure failures raise straight through — ingest never
+        swallows them as data quality, so a mid-record ENOSPC or a
+        cache-pressure escalation kills the producer and the unfinished
+        generation rolls back on restart instead of committing half a record.
+        Reuses :func:`ingest_records` so the shard path is byte-identical to
+        the offline ingest.
         """
+
         eff_spec: Any = spec
         if forced_split is not None:
             eff_spec = dict(spec) if isinstance(spec, Mapping) else {"name": str(spec)}
@@ -329,7 +343,13 @@ class Producer:
             constraints=self.constraints,
             report=None,
         )
-        return int(report["written_windows"])
+        outcomes = report.get("outcomes", {})
+        if outcomes:
+            return next(iter(outcomes.values()))
+        # Heldout records routed away before the shard gate produce no
+        # outcome entry; treat them as policy-excluded (committable — the
+        # routing is deterministic).
+        return {"status": STATUS_POLICY_EXCLUDED, "reason": "policy", "windows": 0}
 
     # ------------------------------------------------------------------
     # cache admission
@@ -422,6 +442,16 @@ class Producer:
                 state["val_done"] = True
                 self._save_state(state)
                 log.info("validation already registered; marking val_done")
+            else:
+                # Validation crashed uncommitted: its pending budget usage
+                # belongs to shards that were never registered, so it must
+                # roll back — the val writer reopens and re-ingests, and
+                # without the rollback those subjects' budgets are charged
+                # twice (P0-1).  Abandoned train generations roll back inside
+                # retire_generation below.
+                rolled = self.cache.rollback_pending_usage("val")
+                if rolled:
+                    log.info("rolled back %d uncommitted validation usage windows", rolled)
 
         rows = self.cache.db.execute(
             """SELECT DISTINCT generation FROM shards
@@ -449,6 +479,24 @@ class Producer:
                     "nothing was committed, generation number reusable",
                     gen, len(dropped),
                 )
+
+        # Pending usage of generations that died before their first shard
+        # admission never reaches retire_generation's rollback — but at
+        # startup EVERY live writer is dead by definition, so all `train:N`
+        # pending rows are either (a) rolled back above with their shards, or
+        # (b) orphans of a pre-admission crash.  Committed generations merged
+        # their usage in the metadata transaction and deleted the pending
+        # rows there, so nothing legitimate can remain: sweep whatever is
+        # left (P0-1).
+        orphan_tags = [
+            row[0] for row in self.cache.db.execute(
+                "SELECT DISTINCT writer_tag FROM pending_subject_usage WHERE writer_tag LIKE 'train:%'"
+            ).fetchall()
+        ]
+        for tag in orphan_tags:
+            rolled = self.cache.rollback_pending_usage(tag)
+            if rolled:
+                log.info("rolled back %d orphan budget windows of dead writer %r", rolled, tag)
 
     # ------------------------------------------------------------------
     # streaming loop
@@ -488,18 +536,26 @@ class Producer:
             self.subject_budget_windows is not None
             or self.subject_budget_windows_by_dataset
         ):
-            writer._window_selector = self._make_window_selector(state)
+            writer._window_selector = self._make_window_selector(
+                state,
+                "val" if staging_name == "val" else f"train:{generation}",
+            )
         return writer
 
-    def _make_window_selector(self, state: Dict[str, Any]):
+    def _make_window_selector(self, state: Dict[str, Any], writer_tag: str):
         """Build the stratified-budget hook shared by this campaign's writers.
 
-        Selection charges the subject's persisted usage inside the callback
-        (write success is all-or-nothing per record, so in-memory counting is
-        consistent); the mutated dict lands in ``producer_state.json`` on the
-        next counter persist.
+        P0-1: usage charges land in the cache's ``pending_subject_usage``
+        table *per record* and merge into committed usage atomically with the
+        generation's metadata transaction.  A crashed generation rolls its
+        pending usage back, so re-ingested records are charged exactly once —
+        the JSON-persisted counters this replaces could charge budget for
+        work the restart then rediscovered as uncommitted, silently starving
+        subjects.  ``self._subject_usage`` is the in-memory enforcement view
+        (committed + pending), seeded once at run start.
         """
-        used: Dict[str, int] = state.setdefault("subject_windows_used", {})
+        used: Dict[str, int] = self._subject_usage
+        charge = self.cache.charge_subject_usage
         default_budget = self.subject_budget_windows
         per_dataset = self.subject_budget_windows_by_dataset
 
@@ -515,11 +571,13 @@ class Producer:
                 return np.empty(0, dtype=np.int64)
             if n <= remaining:
                 used[canon_subj] = int(used.get(canon_subj, 0)) + n
+                charge(writer_tag, canon_subj, n)
                 return None  # write everything
             seed = zlib.crc32(canon_subj.encode("utf-8")) ^ (n << 8)
             local = stratified_window_indices(n, remaining, seed)
             chosen = passing[local]
             used[canon_subj] = int(used.get(canon_subj, 0)) + int(chosen.size)
+            charge(writer_tag, canon_subj, int(chosen.size))
             return chosen
 
         return select
@@ -530,6 +588,8 @@ class Producer:
         generation: int,
         split: str,
         record_keys: Optional[Sequence[str]] = None,
+        record_statuses: Optional[Dict[str, str]] = None,
+        record_reasons: Optional[Dict[str, Optional[str]]] = None,
     ) -> None:
         meta = writer.finalize()
         # The recording keys commit atomically with the generation metadata
@@ -548,6 +608,9 @@ class Producer:
             },
             shard_relpaths=[r["shard_relpath"] for r in writer.shard_index_rows],
             record_keys=list(record_keys) if record_keys else None,
+            record_statuses=record_statuses,
+            record_reasons=record_reasons,
+            usage_writer_tag="val" if split == "val" else f"train:{generation}",
         )
         # Every payload of this writer is either admitted (cache-owned, the
         # staging copy already unlinked at admission) or dropped.  Remove the
@@ -607,9 +670,16 @@ class Producer:
             recording_id=state["next_recording_id"],
             window_uid=state["next_window_uid"],
         )
+        # Subject budget enforcement view (P0-1): committed usage of finished
+        # generations plus pending usage of writers still open.  Cleanup above
+        # already rolled back every uncommitted generation's pending rows, so
+        # whatever remains is exactly the durable spend.
+        self._subject_usage = self.cache.usage_totals()
         val_writer: Optional[ShardWriter] = None
         val_windows = 0
         val_keys: List[str] = []
+        val_statuses: Dict[str, str] = {}
+        val_reasons: Dict[str, Optional[str]] = {}
         if not state["val_done"]:
             val_writer = self._open_writer(0, "val", state)
             log.info("validation writer open (target %.3f h)", self.val_target_hours)
@@ -618,6 +688,8 @@ class Producer:
         train_writer = self._open_writer(generation, f"gen{generation}", state)
         train_windows = 0
         gen_keys: List[str] = []
+        gen_statuses: Dict[str, str] = {}
+        gen_reasons: Dict[str, Optional[str]] = {}
         produced = 0
         capacity_checked = False
 
@@ -630,7 +702,8 @@ class Producer:
             if val_writer is None:
                 return
             self._finalize_and_register(
-                val_writer, VAL_METADATA_GENERATION, "val", record_keys=val_keys
+                val_writer, VAL_METADATA_GENERATION, "val",
+                record_keys=val_keys, record_statuses=val_statuses, record_reasons=val_reasons,
             )
             log.info("validation corpus complete: %d windows", val_windows)
             val_writer = None
@@ -663,14 +736,24 @@ class Producer:
 
                 if self.policy.is_val(record):
                     if val_writer is not None:
-                        written = self._ingest_one(record, spec, val_writer, forced_split="val")
-                        val_windows += written
-                        val_keys.append(key)
+                        outcome = self._ingest_one(record, spec, val_writer, forced_split="val")
+                        val_windows += int(outcome["windows"])
+                        # P0-2: only committable outcomes land in the exactly-
+                        # once ledger.  RETRYABLE/PARTIAL never reach here —
+                        # they raise — so a committed key always means "this
+                        # record can never yield more data".
+                        if outcome["status"] in COMMITTABLE_STATUSES:
+                            val_keys.append(key)
+                            val_statuses[key] = outcome["status"]
+                            val_reasons[key] = outcome["reason"]
                     # Val subjects never enter train — even after val closes.
                 else:
-                    written = self._ingest_one(record, spec, train_writer, forced_split="train")
-                    train_windows += written
-                    gen_keys.append(key)
+                    outcome = self._ingest_one(record, spec, train_writer, forced_split="train")
+                    train_windows += int(outcome["windows"])
+                    if outcome["status"] in COMMITTABLE_STATUSES:
+                        gen_keys.append(key)
+                        gen_statuses[key] = outcome["status"]
+                        gen_reasons[key] = outcome["reason"]
                 persist_counters()
 
                 if val_writer is not None and val_windows >= val_target_windows:
@@ -692,7 +775,8 @@ class Producer:
                 ready_to_finalize = val_writer is None
                 if ready_to_finalize and (train_windows >= gen_target_windows or (byte_cap_hit and train_windows > 0)):
                     self._finalize_and_register(
-                        train_writer, generation, "train", record_keys=gen_keys
+                        train_writer, generation, "train",
+                        record_keys=gen_keys, record_statuses=gen_statuses, record_reasons=gen_reasons,
                     )
                     log.info(
                         "generation %d complete: %d windows (%.2f h, %s)",
@@ -756,7 +840,7 @@ class Producer:
                 )
             finish_validation()
         if train_windows > 0:
-            self._finalize_and_register(train_writer, generation, "train", record_keys=gen_keys)
+            self._finalize_and_register(train_writer, generation, "train", record_keys=gen_keys, record_statuses=gen_statuses, record_reasons=gen_reasons)
             produced += 1
             state["next_generation"] = generation + 1
             self._save_state(state)

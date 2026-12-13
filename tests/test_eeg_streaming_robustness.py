@@ -14,7 +14,7 @@ import time
 
 import pytest
 
-from neobert.eeg.cache import GenerationStarvationError, ShardCache
+from neobert.eeg.cache import CachePressureError, GenerationStarvationError, ShardCache
 from neobert.eeg.producer import Producer
 
 from tests.test_eeg_compression import _budget_producer_config
@@ -239,3 +239,164 @@ def test_bounded_replay_starvation(tmp_path):
     with pytest.raises(GenerationStarvationError):
         consumer.cycle_end(global_step=2)
     cache.close()
+
+
+def test_subject_budget_survives_mid_generation_crash(tmp_path):
+    """P0-1r: subject usage charged mid-generation is pending-only; a crash
+    rolls it back, so after restart re-ingested records are charged exactly
+    once.  Regression: JSON-persisted counters charged budget for work the
+    restart rediscovered as uncommitted, silently starving subjects."""
+    config = _budget_producer_config(
+        tmp_path, 1 / 60, generation_target_hours=100.0, val_target_hours=100.0,
+        shard_target_hours=1 / 720,
+    )
+
+    # Crash after the first train shard admission of generation 0.
+    producer = Producer(config)
+    original_admit = producer.cache.admit
+    fired = {"n": 0}
+
+    def killing_admit(row, payload_src, manifest_src):
+        result = original_admit(row, payload_src, manifest_src)
+        if row["split"] == 0 and row["generation"] == 0:
+            fired["n"] += 1
+            # Simulate the machine dying mid-generation.  Must NOT be a
+            # CachePressureError: admission retries those indefinitely by
+            # design (pressure is transient once the consumer retires
+            # generations), so faking one here deadlocks the producer in its
+            # own retry loop.  OSError is the real unrecoverable crash class
+            # (disk failure / ENOSPC surfacing through bookkeeping) and is
+            # infra-classified, so it propagates past continue_on_error.
+            raise OSError(5, "simulated producer crash after admission")
+        return result
+
+    producer.cache.admit = killing_admit
+    try:
+        with pytest.raises(OSError, match="simulated producer crash"):
+            producer.run()
+    finally:
+        producer.close()
+    assert fired["n"] >= 1
+
+    cache = ShardCache(tmp_path / "cache", quota_bytes=512 * 1024**2)
+    pending_before = cache.db.execute(
+        "SELECT COALESCE(SUM(windows), 0) FROM pending_subject_usage"
+    ).fetchone()[0]
+    committed_before = cache.db.execute(
+        "SELECT COALESCE(SUM(windows), 0) FROM committed_subject_usage"
+    ).fetchone()[0]
+    cache.close()
+    assert committed_before == 0, "committed usage appeared before any generation finalized"
+    # Either pending usage exists (budget charges landed) or no budgeted
+    # subject had been ingested yet; the restart behavior is what matters.
+
+    produced = _run_producer(config)
+    assert produced >= 1
+
+    cache = ShardCache(tmp_path / "cache", quota_bytes=512 * 1024**2)
+    pending_after = cache.db.execute(
+        "SELECT COUNT(*) FROM pending_subject_usage"
+    ).fetchone()[0]
+    budget_windows = int((1 / 60) * 3600.0 / 5.0)  # 12 windows per subject
+    over = cache.db.execute(
+        "SELECT subject, windows FROM committed_subject_usage WHERE windows > ?",
+        (budget_windows,),
+    ).fetchall()
+    committed_after = cache.db.execute(
+        "SELECT COALESCE(SUM(windows), 0) FROM committed_subject_usage"
+    ).fetchone()[0]
+    cache.close()
+    assert pending_after == 0, f"{pending_after} pending rows leaked past finalization"
+    assert not over, f"subjects charged beyond budget (double-charging): {over[:5]}"
+    assert committed_after > 0, "no subject usage committed — budget never enforced"
+
+
+def test_qc_rejected_records_committed_with_status(tmp_path):
+    """P0-2r: a record failing preprocessing is committed as QC_REJECTED —
+    re-ingesting it is deterministic waste — while infra errors propagate
+    past continue_on_error."""
+    import neobert.eeg.shards as shards_mod
+
+    config = _budget_producer_config(
+        tmp_path, 1 / 60, generation_target_hours=100.0, val_target_hours=100.0
+    )
+    # The streaming producer passes signal=None and lets writer.add_record
+    # call its own module-level preprocess_and_qc — that is the reference to
+    # patch, not the one ingest_records uses for its override path.
+    original_qc = shards_mod.preprocess_and_qc
+
+    def rejecting_qc(signal, sfreq, reference_type, config):
+        # Reject exactly one recording by rejecting its first session.
+        # Synthetic channel layout is deterministic per subject, so a shape
+        # probe cannot identify subjects; use a call counter instead — the
+        # stream iterates recordings in a fixed order within one process.
+        if rejecting_qc.calls == 0:
+            rejecting_qc.calls += 1
+            raise ValueError("simulated data-quality failure")
+        rejecting_qc.calls += 1
+        return original_qc(signal=signal, sfreq=sfreq, reference_type=reference_type, config=config)
+
+    rejecting_qc.calls = 0
+    shards_mod.preprocess_and_qc = rejecting_qc
+    try:
+        produced = _run_producer(config)
+    finally:
+        shards_mod.preprocess_and_qc = original_qc
+    assert produced >= 1
+
+    cache = ShardCache(tmp_path / "cache", quota_bytes=512 * 1024**2)
+    rejected = cache.db.execute(
+        "SELECT recording_key, status, reason FROM committed_recordings WHERE status = 'QC_REJECTED'"
+    ).fetchall()
+    non_success_count = cache.db.execute(
+        "SELECT COUNT(*) FROM committed_recordings WHERE status NOT IN ('SUCCESS', 'QC_REJECTED', 'POLICY_EXCLUDED')"
+    ).fetchone()[0]
+    cache.close()
+    assert rejected, "no QC_REJECTED keys committed — statuses not threaded"
+    assert all(row[2] and "simulated data-quality failure" in row[2] for row in rejected), (
+        f"rejection reasons missing: {rejected[:3]}"
+    )
+    assert non_success_count == 0
+
+    # Restart: the rejected key must NOT be re-ingested.
+    produced2 = _run_producer(config)
+    assert produced2 == 0
+
+
+def test_infra_error_is_fatal_despite_continue_on_error(tmp_path):
+    """P0-2r: an OSError escaping writer.add_record (ENOSPC class) must kill
+    the producer even with continue_on_error — nothing of the unfinished
+    generation may be committed."""
+    import neobert.eeg.shards as shards_mod
+
+    config = _budget_producer_config(
+        tmp_path, 1 / 60, generation_target_hours=100.0, val_target_hours=100.0
+    )
+    original_add = shards_mod.ShardWriter.add_record
+    state = {"calls": 0}
+
+    def failing_add(self, **kwargs):
+        state["calls"] += 1
+        if state["calls"] == 3:
+            raise OSError(28, "No space left on device")
+        return original_add(self, **kwargs)
+
+    shards_mod.ShardWriter.add_record = failing_add
+    producer = Producer(config)
+    try:
+        with pytest.raises(OSError):
+            producer.run()
+    finally:
+        shards_mod.ShardWriter.add_record = original_add
+        producer.close()
+    assert state["calls"] >= 3, "infra error never raised — swallowed by ingest?"
+
+    cache = ShardCache(tmp_path / "cache", quota_bytes=512 * 1024**2)
+    committed = cache.db.execute(
+        "SELECT COUNT(*) FROM committed_recordings"
+    ).fetchone()[0]
+    cache.close()
+    assert committed == 0, (
+        f"{committed} keys committed although the generation never completed — "
+        "exactly-once violated"
+    )
