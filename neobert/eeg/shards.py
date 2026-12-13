@@ -1053,6 +1053,7 @@ class ShardedEEGDataset(Dataset):
         generation: Optional[int] = None,
         memmap_capacity: int = 1024,
         block_cache_capacity: int = 256,
+        block_cache_bytes: int = 512 * 1024 * 1024,
     ) -> None:
         if split not in ("train", "val"):
             raise ValueError("split must be 'train' or 'val'")
@@ -1217,6 +1218,14 @@ class ShardedEEGDataset(Dataset):
         if self.block_cache_capacity < 1:
             raise ValueError("block_cache_capacity must be >= 1")
         self._blocks: "OrderedDict[Tuple[int, int], bytes]" = OrderedDict()
+        # Byte-level bound alongside the count bound: blocks are sized by
+        # channel bucket x window length, so a pure count limit under-
+        # predicts RSS by orders of magnitude when 128/256-channel corpora
+        # mix with 19-channel ones.  Whichever bound trips first evicts.
+        self.block_cache_bytes = int(block_cache_bytes)
+        if self.block_cache_bytes < 1:
+            raise ValueError("block_cache_bytes must be >= 1")
+        self._blocks_bytes = 0
 
     def __len__(self) -> int:
         return self._length
@@ -1258,6 +1267,7 @@ class ShardedEEGDataset(Dataset):
         state = self.__dict__.copy()
         state["_memmaps"] = _MemmapLRU(self.memmap_capacity)
         state["_blocks"] = OrderedDict()
+        state["_blocks_bytes"] = 0
         return state
 
     def _read_compressed_window(
@@ -1296,9 +1306,17 @@ class ShardedEEGDataset(Dataset):
                     f"corrupt block {block_id} in {self._shard_relpaths[slot]}: "
                     f"inflated {len(block)} != index {raw_len}"
                 )
-        self._blocks[key] = block  # refresh recency (hit or miss)
-        while len(self._blocks) > self.block_cache_capacity:
-            self._blocks.popitem(last=False)
+            self._blocks_bytes += len(block)
+        # Refresh recency (hit or miss), then enforce both bounds.  Only a
+        # miss charges the byte budget: a hit pops and reinserts the same
+        # bytes, so its accounting is unchanged.
+        self._blocks[key] = block
+        while (
+            len(self._blocks) > self.block_cache_capacity
+            or self._blocks_bytes > self.block_cache_bytes
+        ) and len(self._blocks) > 1:
+            _old_key, old_block = self._blocks.popitem(last=False)
+            self._blocks_bytes -= len(old_block)
         arr = np.frombuffer(
             block, dtype=np.int16, count=n_ch * win_len, offset=byte_offset
         ).reshape(n_ch, win_len)

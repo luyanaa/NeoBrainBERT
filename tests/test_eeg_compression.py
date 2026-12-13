@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 import json
+import pickle
 import pytest
 import torch
 
@@ -196,6 +197,44 @@ def test_rotation_at_block_boundaries_bitwise(tmp_path):
     assert uids_c == uids_r
     for i in range(len(ds_c)):
         assert torch.equal(ds_c[i]["patches"], ds_r[i]["patches"])
+
+
+def test_block_cache_byte_bound(tmp_path):
+    """block_cache_bytes caps RSS regardless of block size; hits don't
+    double-count; eviction never corrupts."""
+    comp = tmp_path / "comp"
+    raw = tmp_path / "raw"
+    kw = dict(max_shard_bytes=600_000, block_target_bytes=64 * 1024)
+    _build(comp, "zstd", True, seed=1, nsubj=8, duration_sec=60.0, **kw)
+    _build(raw, "none", False, seed=1, nsubj=8, duration_sec=60.0, max_shard_bytes=600_000)
+    cap = 200_000  # ~3 blocks of 64 KiB target — forces byte-driven eviction
+    ds_c = ShardedEEGDataset(
+        comp, split="train", verify=True,
+        block_cache_capacity=10_000,  # count bound must NOT be the limiter here
+        block_cache_bytes=cap,
+    )
+    ds_r = ShardedEEGDataset(raw, split="train", verify=True)
+
+    order = np.random.default_rng(3).permutation(len(ds_c))
+    max_seen = 0
+    for i in order:
+        assert torch.equal(ds_c[int(i)]["patches"], ds_r[int(i)]["patches"])
+        max_seen = max(max_seen, ds_c._blocks_bytes)
+        assert ds_c._blocks_bytes <= cap, f"byte bound violated: {ds_c._blocks_bytes}"
+    assert max_seen > cap // 2, "cache never filled — test is vacuous"
+
+    # Re-reading the same window (hits) must not grow the accounting.
+    i0 = int(order[0])
+    ds_c[i0]
+    before = ds_c._blocks_bytes
+    for _ in range(5):
+        ds_c[i0]
+    assert ds_c._blocks_bytes == before, "hit double-counted bytes"
+
+    # Pickle roundtrip resets byte accounting with the cache.
+    ds2 = pickle.loads(pickle.dumps(ds_c))
+    assert ds2._blocks_bytes == 0 and len(ds2._blocks) == 0
+    assert ds2.block_cache_bytes == cap
 
 
 def test_block_lru_eviction_still_correct(tmp_path):
