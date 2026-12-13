@@ -36,6 +36,8 @@ generations (the producer owns this).
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -159,19 +161,11 @@ class ShardCache:
 
         self.store_dir = self.root_dir / "store"
         self.store_dir.mkdir(parents=True, exist_ok=True)
-        # Clean up interrupted admissions / view publications from a crash.
-        for leftover in self.root_dir.glob("*.tmp"):
-            if leftover.is_dir():
-                shutil.rmtree(leftover, ignore_errors=True)
-            else:
-                leftover.unlink(missing_ok=True)
-        live_target = None
-        link = self.root_dir / "view"
-        if link.is_symlink():
-            live_target = (self.root_dir / os.readlink(link)).resolve()
-        for stale in self.root_dir.glob("view_gen*"):
-            if stale.is_dir() and not stale.is_symlink() and stale.resolve() != live_target:
-                shutil.rmtree(stale, ignore_errors=True)
+        # Interrupted-admission/view-build debris is cleaned up in
+        # _reconcile_publication() — under the mutation lock, because a
+        # concurrent process may be mid-build right now and its .tmp view
+        # directory is legitimate work in progress, not crash debris.
+
 
         # Concurrent cache opens (producer + consumer processes, or threads in
         # tests) race on the journal_mode switch and DDL: journal_mode=WAL can
@@ -206,6 +200,15 @@ class ShardCache:
         # Reconcile state after a crash: rows marked resident whose files are
         # gone (or vice versa) are re-verified structurally, never trusted.
         self._reconcile()
+        # Publication reconciliation (P0-6) runs under the mutation lock:
+        # replay unfinished journal rows (complete or roll back interrupted
+        # advances) and reconcile the symlink/db divergence of a crash in the
+        # narrow unjournaled window, then reap stale view directories with
+        # the one-generation grace a lagging reader needs.  This must run
+        # locked because another process may be mid-advance right now.
+        self._mutation_lock = open(self.root_dir / "mutation.lock", "a+b")
+        with self._mutation_locked():
+            self._reconcile_publication()
 
     # ------------------------------------------------------------------
     # internal helpers
@@ -290,6 +293,21 @@ class ShardCache:
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS cache_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
         )
+        # Publication journal (P0-6): advancing the consumer generation is a
+        # multi-step filesystem+SQLite mutation — build the view, swap the
+        # symlink, flip the pointer, retire older shards — that no single
+        # transaction can cover.  The journal makes it recoverable: the row
+        # is written before any mutation (PREPARED), flipped when the new
+        # view is visible (PUBLISHED), and deleted once retirement commits
+        # (COMMITTED = absence of a row).  Startup reconciliation replays
+        # unfinished rows idempotently.
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS publication_journal (
+                 generation INTEGER PRIMARY KEY,
+                 state TEXT NOT NULL,
+                 updated_at REAL NOT NULL
+               )"""
+        )
         self.db.execute(
             "INSERT OR IGNORE INTO cache_meta (key, value) VALUES ('schema_version', ?)",
             (_SCHEMA_VERSION,),
@@ -319,8 +337,199 @@ class ShardCache:
         if missing:
             self.db.commit()
 
+    @contextlib.contextmanager
+    def _mutation_locked(self):
+        """Serialize cache mutations across processes (P0-6).
+
+        ``advance_generation`` mutates both the filesystem (view build,
+        symlink swap, retired-shard unlinking) and SQLite; two consumers
+        advancing concurrently, or a fresh consumer's startup reconciliation
+        racing an in-progress advance, would otherwise interleave those
+        steps.  flock on a stable lockfile is the whole mechanism — WAL
+        already serializes the SQLite half, this covers the filesystem half.
+        """
+        fcntl.flock(self._mutation_lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(self._mutation_lock.fileno(), fcntl.LOCK_UN)
+
+    def _symlink_generation(self) -> Optional[int]:
+        """Generation the ``view`` symlink currently points at, or None."""
+        link = self.root_dir / "view"
+        if not link.is_symlink():
+            return None
+        name = os.readlink(link)
+        if not name.startswith("view_gen"):
+            return None
+        try:
+            return int(name[len("view_gen"):])
+        except ValueError:
+            return None
+
+    def _reconcile_publication(self) -> None:
+        """Replay unfinished publications and reap stale views (P0-6).
+
+        Runs once per process at startup, under the mutation lock.  Three
+        cases:
+
+        - journal row PREPARED/PUBLISHED: re-run the publication machinery
+          (idempotent — an already-visible view skips straight to the
+          commit phase, a never-built one rebuilds or fails cleanly);
+        - no journal row but the symlink is newer than the db pointer: the
+          crash landed in the narrow window between the (atomic) symlink
+          swap and the journal write — or in a pre-journal build — so the
+          view *is* what consumers saw; complete its publication rather
+          than rolling visible state back;
+        - otherwise the view_gen<N> directories are garbage-collected with
+          the same one-generation grace the steady-state path uses.
+        """
+        for (gen,) in self.db.execute(
+            "SELECT generation FROM publication_journal ORDER BY generation"
+        ).fetchall():
+            self._publish_generation(int(gen))
+
+        # Crash debris first: a .tmp view directory can only exist here if its
+        # builder died — a live builder holds this very lock while building.
+        for leftover in self.root_dir.glob("*.tmp"):
+            if leftover.is_dir():
+                shutil.rmtree(leftover, ignore_errors=True)
+            else:
+                leftover.unlink(missing_ok=True)
+
+        link_gen = self._symlink_generation()
+        if link_gen is not None and link_gen > self.current_generation:
+            self._publish_generation(link_gen)
+
+        current = self.current_generation
+        for stale in sorted(self.root_dir.glob("view_gen*")):
+            try:
+                stale_gen = int(stale.name[len("view_gen"):])
+            except ValueError:
+                continue
+            if (
+                stale.is_dir()
+                and not stale.is_symlink()
+                and stale_gen != current
+                and stale_gen != current - 1
+                and stale_gen != link_gen
+            ):
+                shutil.rmtree(stale, ignore_errors=True)
+
+    def _publish_generation(self, generation: int) -> Path:
+        """The publication state machine; caller must hold the mutation lock.
+
+        Idempotent in every state: a fully published generation is a no-op
+        returning the live view; a prepared-but-invisible one rebuilds;
+        a visible-but-uncommitted one finishes the commit+retire phase.
+        """
+        generation = int(generation)
+        journal_row = self.db.execute(
+            "SELECT state FROM publication_journal WHERE generation = ?",
+            (generation,),
+        ).fetchone()
+        state = journal_row[0] if journal_row else None
+        link_gen = self._symlink_generation()
+        visible = link_gen == generation
+
+        if visible and state is None and self.current_generation >= generation:
+            # COMMITTED: nothing left to do.
+            return self.root_dir / "view"
+
+        meta = self._load_metadata(generation)
+        if meta is None:
+            raise ValueError(
+                f"no metadata registered for generation {generation}; "
+                "call register_metadata first"
+            )
+        if not self.generation_is_complete(generation):
+            raise ValueError(
+                f"generation {generation} is incomplete: not all of its sealed "
+                "shards are resident.  Publishing a partial view would silently "
+                "shrink the sampling distribution — refuse instead."
+            )
+        val_meta = self._load_metadata(VAL_METADATA_GENERATION)
+        if val_meta is None:
+            raise ValueError(
+                "no validation metadata registered (generation -1); "
+                "the view requires a validation split"
+            )
+
+        if not visible:
+            # PREPARED: journal first — anything after this line replays.
+            self.db.execute(
+                "INSERT INTO publication_journal (generation, state, updated_at) "
+                "VALUES (?, 'prepared', ?) "
+                "ON CONFLICT(generation) DO UPDATE SET state = 'prepared', updated_at = ?",
+                (generation, time.time(), time.time()),
+            )
+            self.db.commit()
+
+            view_rows = [
+                row
+                for row in self.resident_rows()
+                if row["split"] == SPLIT_TO_ID["val"]
+                or (row["split"] == SPLIT_TO_ID["train"] and row["generation"] == generation)
+            ]
+            self._build_view(generation, view_rows)
+
+            # PUBLISHED: the atomic symlink swap happened inside
+            # _build_view; record it before touching anything else.
+            self.db.execute(
+                "UPDATE publication_journal SET state = 'published', updated_at = ? "
+                "WHERE generation = ?",
+                (time.time(), generation),
+            )
+            self.db.commit()
+
+        # COMMITTED phase: pointer flip and retirement metadata in one
+        # transaction, then best-effort file reclamation.  A crash anywhere
+        # in here replays from 'published' and redoes exactly these steps.
+        retired = self.db.execute(
+            """SELECT shard_relpath, manifest_relpath FROM shards
+                 WHERE state = 'resident' AND split = ? AND generation < ?""",
+            (SPLIT_TO_ID["train"], generation),
+        ).fetchall()
+        self._set_current_generation(generation)
+        for rel, _mrel in retired:
+            self.db.execute(
+                "UPDATE shards SET state = 'retired' WHERE shard_relpath = ?", (rel,)
+            )
+        self.db.execute(
+            "DELETE FROM publication_journal WHERE generation = ?", (generation,)
+        )
+        self.db.commit()
+
+        for rel, mrel in retired:
+            (self.store_dir / rel).unlink(missing_ok=True)
+            (self.store_dir / mrel).unlink(missing_ok=True)
+
+        # Reclaim stale view directories.  view_gen<N> hardlinks the store
+        # inodes, so a leftover view defeats every retirement above: the
+        # unlinked store payload stays allocated on disk.  We keep the
+        # current view and its immediate predecessor — a lagging
+        # non-managing rank observed through the symlink may still be
+        # mid-cycle on the previous generation — and drop anything older.
+        # Safety property: dropped views are >= 2 generations behind, which
+        # no in-flight cycle may reference (cycles never span two advances),
+        # and memmaps/open files pin inodes anyway, so only lazy per-read
+        # opens (compressed shards) could notice — exactly the case the
+        # one-generation grace covers.
+        for stale in sorted(self.root_dir.glob("view_gen*")):
+            try:
+                stale_gen = int(stale.name[len("view_gen"):])
+            except ValueError:
+                continue
+            if stale_gen < generation - 1 and stale.is_dir() and not stale.is_symlink():
+                shutil.rmtree(stale, ignore_errors=True)
+
+        self._evict_to_quota()
+        return self.root_dir / "view"
+
     def close(self) -> None:
         self.db.close()
+        if getattr(self, "_mutation_lock", None) is not None:
+            self._mutation_lock.close()
 
     def __enter__(self) -> "ShardCache":
         return self
@@ -841,7 +1050,10 @@ class ShardCache:
 
         Ordering is the safety invariant: the new view is fully built and
         atomically swapped in *before* any retired payload is unlinked, so a
-        sampling cycle in flight never observes a missing shard.
+        sampling cycle in flight never observes a missing shard.  The whole
+        mutation runs under the cross-process mutation lock and inside the
+        publication journal (P0-6): a crash at any point is replayed or
+        completed by startup reconciliation, never half-visible.
         Returns the view path.
         """
         generation = int(generation)
@@ -849,76 +1061,27 @@ class ShardCache:
             raise ValueError(
                 f"cannot advance backwards: current generation is {self.current_generation}"
             )
-        meta = self._load_metadata(generation)
-        if meta is None:
-            raise ValueError(
-                f"no metadata registered for generation {generation}; "
-                "call register_metadata first"
-            )
-        if not self.generation_is_complete(generation):
-            raise ValueError(
-                f"generation {generation} is incomplete: not all of its sealed "
-                "shards are resident.  Publishing a partial view would silently "
-                "shrink the sampling distribution — refuse instead."
-            )
-        val_meta = self._load_metadata(VAL_METADATA_GENERATION)
-        if val_meta is None:
-            raise ValueError(
-                "no validation metadata registered (generation -1); "
-                "the view requires a validation split"
-            )
-
-        view_rows = [
-            row
-            for row in self.resident_rows()
-            if row["split"] == SPLIT_TO_ID["val"]
-            or (row["split"] == SPLIT_TO_ID["train"] and row["generation"] == generation)
-        ]
-        view_dir = self._build_view(generation, view_rows)
-        # The pointer flips only after the view is live: admission-time
-        # eviction keeps treating the new generation as protected prefetch
-        # until consumers can actually see it.
-        self._set_current_generation(generation)
-        self.db.commit()
-
-        # Only now that the view is live: retire and unlink older train shards.
-        retired = self.db.execute(
-            """SELECT shard_relpath, manifest_relpath FROM shards
-                 WHERE state = 'resident' AND split = ? AND generation < ?""",
-            (SPLIT_TO_ID["train"], generation),
-        ).fetchall()
-        for rel, mrel in retired:
-            (self.store_dir / rel).unlink(missing_ok=True)
-            (self.store_dir / mrel).unlink(missing_ok=True)
-            self.db.execute(
-                "UPDATE shards SET state = 'retired' WHERE shard_relpath = ?", (rel,)
-            )
-        self.db.commit()
-
-        # Reclaim stale view directories.  view_gen<N> hardlinks the store
-        # inodes, so a leftover view defeats every retirement above: the
-        # unlinked store payload stays allocated on disk.  We keep the current
-        # view and its immediate predecessor — a lagging non-managing rank
-        # observed through the symlink may still be mid-cycle on the previous
-        # generation — and drop anything older.  Safety property: dropped
-        # views are >= 2 generations behind, which no in-flight cycle may
-        # reference (cycles never span two advances), and memmaps/open files
-        # pin inodes anyway, so only lazy per-read opens (compressed shards)
-        # could notice — exactly the case the one-generation grace covers.
-        for stale in sorted(self.root_dir.glob("view_gen*")):
-            try:
-                stale_gen = int(stale.name[len("view_gen"):])
-            except ValueError:
-                continue
-            if stale_gen < generation - 1 and stale.is_dir() and not stale.is_symlink():
-                shutil.rmtree(stale, ignore_errors=True)
-
-        self._evict_to_quota()
-        return view_dir
+        with self._mutation_locked():
+            # Re-check under the lock: another process may have completed
+            # this very advance while we waited.
+            if generation == self.current_generation and self._symlink_generation() == generation:
+                journal_row = self.db.execute(
+                    "SELECT 1 FROM publication_journal WHERE generation = ?",
+                    (generation,),
+                ).fetchone()
+                if journal_row is None:
+                    return self.root_dir / "view"
+            return self._publish_generation(generation)
 
     def _build_view(self, generation: int, rows: List[Dict[str, Any]]) -> Path:
         """Materialize a complete layer2_v2 corpus layout and swap it in atomically."""
-        target = self.root_dir / f"view_gen{generation}"
+        final = self.root_dir / f"view_gen{generation}"
+        # Build in a temporary directory and rename into place: a view_gen<N>
+        # directory then only ever exists complete — a crash mid-build leaves
+        # the .tmp directory the startup cleanup reaps, and a leftover
+        # complete-but-unpublished final dir is rebuilt-from-scratch safe
+        # because rename replaces it atomically.
+        target = self.root_dir / f"view_gen{generation}.tmp"
         if target.exists():
             shutil.rmtree(target)
         target.mkdir(parents=True)
@@ -1042,11 +1205,16 @@ class ShardCache:
             json.dumps(meta_out, indent=2, sort_keys=True), encoding="utf-8"
         )
 
+        # Install the completed build atomically: rename over any stale
+        # unpublished view_gen<N> from an earlier crashed attempt.
+        shutil.rmtree(final, ignore_errors=True)
+        os.rename(target, final)
+
         # Atomic swap: `view` is a symlink; os.replace on a symlink is atomic.
         link = self.root_dir / "view"
         tmp_link = self.root_dir / "view.tmplink"
         tmp_link.unlink(missing_ok=True)
-        os.symlink(target.name, tmp_link)
+        os.symlink(final.name, tmp_link)
         os.replace(tmp_link, link)
         return link
 

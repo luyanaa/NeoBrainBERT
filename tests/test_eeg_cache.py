@@ -599,3 +599,131 @@ def test_restart_persistence_and_reconcile(tmp_path, gen0):
     assert not result.already_present
     assert victim in {r["shard_relpath"] for r in cache3.resident_rows()}
     cache3.close()
+
+
+def _publish_gen0(cache, gen0, valgen):
+    """Admit + register validation and generation 0, then advance once."""
+    _admit_generation(cache, valgen)
+    cache.register_metadata(
+        -1, valgen["recordings"], valgen["subjects"], valgen["config"],
+        shard_relpaths=[r["shard_relpath"] for r in valgen["index_rows"]],
+    )
+    _admit_generation(cache, gen0)
+    _register(cache, 0, gen0)
+    return cache.advance_generation(0)
+
+
+def test_publication_journal_prepared_crash_replays(tmp_path, gen0, valgen):
+    """P0-6: a crash after the journal write but before the symlink swap
+    leaves a PREPARED row; startup reconciliation must finish the build and
+    publish generation 0 exactly as an uninterrupted advance would."""
+    cache_dir = tmp_path / "cache"
+    cache = ShardCache(cache_dir, quota_bytes=50 * 1024**2)
+    _admit_generation(cache, valgen)
+    cache.register_metadata(
+        -1, valgen["recordings"], valgen["subjects"], valgen["config"],
+        shard_relpaths=[r["shard_relpath"] for r in valgen["index_rows"]],
+    )
+    _admit_generation(cache, gen0)
+    _register(cache, 0, gen0)
+
+    # Simulate: journal written, process died before building anything.
+    import time as _time
+    cache.db.execute(
+        "INSERT INTO publication_journal (generation, state, updated_at) VALUES (0, 'prepared', ?)",
+        (_time.time(),),
+    )
+    cache.db.commit()
+    cache.close()
+
+    cache2 = ShardCache(cache_dir, quota_bytes=50 * 1024**2)
+    assert cache2.current_generation == 0, "reconcile must complete a prepared publication"
+    assert cache2.db.execute("SELECT COUNT(*) FROM publication_journal").fetchone()[0] == 0
+    link = cache_dir / "view"
+    assert link.is_symlink() and os.readlink(link) == "view_gen0"
+    assert (link / "build_meta.json").exists()
+    cache2.close()
+
+
+def test_publication_journal_published_crash_completes_commit(tmp_path, gen0, valgen):
+    """P0-6: a crash after the symlink swap but before the pointer flip must
+    not republish or rebuild — reconciliation finishes the commit phase
+    (pointer + retirement) and drops the journal row."""
+    cache_dir = tmp_path / "cache"
+    cache = ShardCache(cache_dir, quota_bytes=50 * 1024**2)
+    _publish_gen0(cache, gen0, valgen)
+
+    # Admit + register generation 1, then simulate: symlink swap done,
+    # journal at 'published', commit never happened.
+    gen1 = _build_generation(tmp_path / "gen1", 1, n_records=2, seed=5)
+    _admit_generation(cache, gen1)
+    _register(cache, 1, gen1)
+    cache.db.execute(
+        "INSERT INTO publication_journal (generation, state, updated_at) VALUES (1, 'published', 0.0)"
+    )
+    # The view dir as the swap would have left it: hardlink-copy of the
+    # generation-0 layout is fine — the reconciler doesn't rebuild or
+    # re-verify a published generation's view contents.
+    import shutil as _sh
+    _sh.copytree(cache_dir / "view_gen0", cache_dir / "view_gen1", copy_function=os.link)
+    (cache_dir / "view").unlink()
+    os.symlink("view_gen1", cache_dir / "view")
+    cache.db.commit()
+    cache.close()
+
+    cache2 = ShardCache(cache_dir, quota_bytes=50 * 1024**2)
+    assert cache2.current_generation == 1, (
+        "a published-but-uncommitted view was visible to consumers; "
+        "reconciliation must complete the commit, not roll it back"
+    )
+    assert cache2.db.execute("SELECT COUNT(*) FROM publication_journal").fetchone()[0] == 0
+    # Generation 0's train shards are retired in metadata.
+    retired = cache2.db.execute(
+        "SELECT COUNT(*) FROM shards WHERE state = 'retired' AND generation = 0 AND split = 0"
+    ).fetchone()[0]
+    assert retired > 0
+    # And their payloads were unlinked from the store.
+    for (rel,) in cache2.db.execute(
+        "SELECT shard_relpath FROM shards WHERE state = 'retired' AND generation = 0"
+    ).fetchall():
+        assert not (cache2.store_dir / rel).exists()
+    cache2.close()
+
+
+def test_publication_legacy_unjournaled_visible_view(tmp_path, gen0, valgen):
+    """P0-6 legacy window: symlink ahead of the db pointer with no journal row
+    at all — the pre-journal crash window.  The view was visible; completion,
+    not rollback."""
+    cache_dir = tmp_path / "cache"
+    cache = ShardCache(cache_dir, quota_bytes=50 * 1024**2)
+    _publish_gen0(cache, gen0, valgen)
+    # Rewind the db pointer as if the commit never landed, and drop any journal.
+    cache._set_current_generation(-2)
+    cache.db.execute("DELETE FROM publication_journal")
+    cache.db.commit()
+    cache.close()
+
+    cache2 = ShardCache(cache_dir, quota_bytes=50 * 1024**2)
+    assert cache2.current_generation == 0
+    assert os.readlink(cache_dir / "view") == "view_gen0"
+    cache2.close()
+
+
+def test_advance_is_idempotent_noop_for_completed_generation(tmp_path, gen0, valgen):
+    """Concurrent consumers serialize on the mutation lock: the loser of the
+    race sees the advance already done and returns the live view without
+    rebuilding or double-retiring."""
+    cache_dir = tmp_path / "cache"
+    cache = ShardCache(cache_dir, quota_bytes=50 * 1024**2)
+    view = _publish_gen0(cache, gen0, valgen)
+    # A second cache object (second process in production) advancing the same
+    # generation must be a no-op, not an error or a rebuild.
+    cache2 = ShardCache(cache_dir, quota_bytes=50 * 1024**2)
+    result = cache2.advance_generation(0)
+    assert result == cache_dir / "view"
+    assert cache2.current_generation == 0
+    cache2.close()
+    # And advancing backwards is still refused.
+    with pytest.raises(ValueError, match="backwards"):
+        cache.advance_generation(-1)
+    cache.close()
