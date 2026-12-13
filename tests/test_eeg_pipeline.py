@@ -253,20 +253,37 @@ def test_data_config_allowed_buckets_filter(tmp_path):
 
 
 def _fake_bucket_dataset(spec):
-    """Build a sampler-only dataset stub: ``{dataset: {subject: n_windows}}``."""
+    """Build a sampler-only dataset stub: ``{dataset: {subject: n_windows}}``.
+
+    v2 samplers read the columnar attributes of ``ShardedEEGDataset``
+    (``_channel_bucket`` / ``_subject_index`` / ``_dataset_index``), so the
+    stub exposes those numpy columns plus ``__len__`` / ``_n_subjects``.
+    """
+
+    class _StubDataset:
+        def __len__(self):
+            return len(self._channel_bucket)
+
     rows, index_subject = [], {}
+    buckets, subj_idx, ds_idx = [], [], []
+    subject_map: dict = {}
+    dataset_map: dict = {}
     for dataset_id, subjects in spec.items():
+        d_id = dataset_map.setdefault(dataset_id, len(dataset_map))
         for subject_id, n_windows in subjects.items():
+            s_id = subject_map.setdefault(subject_id, len(subject_map))
             for _ in range(n_windows):
-                rows.append(
-                    {
-                        "channel_bucket": 0,
-                        "dataset_id": dataset_id,
-                        "canonical_subject_id": subject_id,
-                    }
-                )
-                index_subject[len(rows) - 1] = subject_id
-    return SimpleNamespace(rows=rows), index_subject
+                index_subject[len(rows)] = subject_id
+                rows.append(None)
+                buckets.append(0)
+                subj_idx.append(s_id)
+                ds_idx.append(d_id)
+    dataset = _StubDataset()
+    dataset._channel_bucket = np.asarray(buckets, dtype=np.int8)
+    dataset._subject_index = np.asarray(subj_idx, dtype=np.int32)
+    dataset._dataset_index = np.asarray(ds_idx, dtype=np.int32)
+    dataset._n_subjects = len(subject_map)
+    return dataset, index_subject
 
 
 def _subject_share(dataset, index_subject, subject, subject_alpha):

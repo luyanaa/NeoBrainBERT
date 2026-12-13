@@ -263,6 +263,21 @@ def _iter_source(spec: Any) -> Iterator[SourceRecord]:
         )
         return
 
+    if kind == "synthetic":
+        # Deterministic network-free stream for streaming-mechanics tests.
+        from .sources import iter_synthetic_records
+
+        yield from iter_synthetic_records(
+            int(_get(spec, "n_subjects", 32)),
+            dataset_id=common["dataset_id"],
+            duration_sec=float(_get(spec, "duration_sec", 300.0)),
+            sfreq=float(_get(spec, "sfreq", 256.0)),
+            n_channels=int(_get(spec, "n_channels", 19)),
+            sessions_per_subject=int(_get(spec, "sessions_per_subject", 1)),
+            seed=int(_get(spec, "seed", 0)),
+        )
+        return
+
     if kind == "fieldtrip":
         files = _expand_paths(
             _get(spec, "paths"),
@@ -354,6 +369,20 @@ def _canonical_subject(record: SourceRecord) -> str:
     return f"{record.dataset_id.lower()}:{record.subject_id}"
 
 
+def subject_is_val(canonical_subject: str, val_fraction: float) -> bool:
+    """Stable subject-level val assignment: sha256 of the canonical id.
+
+    No run-to-run randomness and no dependence on source iteration order.
+    Public because the streaming producer must apply the *same* assignment
+    when deciding whether an incoming record belongs to the bounded
+    validation corpus — val subjects must never enter the training stream.
+    """
+    if not 0.0 < val_fraction < 1.0:
+        raise ValueError("val_fraction must be in (0, 1)")
+    digest = hashlib.sha256(canonical_subject.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big") / 2**64 < val_fraction
+
+
 def _resolve_split(
     record: SourceRecord,
     spec: Any,
@@ -380,13 +409,7 @@ def _resolve_split(
             _get(spec, "val_fraction", _get(corpus, "val_fraction", 0.0)) or 0.0
         )
         if fraction > 0.0:
-            if not 0.0 < fraction < 1.0:
-                raise ValueError("val_fraction must be in (0, 1)")
-            # Stable subject-level split: no run-to-run randomness and no
-            # dependence on source iteration order.
-            digest = hashlib.sha256(canonical.encode("utf-8")).digest()
-            bucket = int.from_bytes(digest[:8], "big") / 2**64
-            if bucket < fraction:
+            if subject_is_val(canonical, fraction):
                 return "val"
         return "train"
     if split not in ("train", "val", "heldout_excluded"):
@@ -598,6 +621,7 @@ def build_corpus(
         root_dir=root,
         config=preprocess,
         max_shard_bytes=int(_get(corpus, "max_shard_bytes", 2 * 1024**3)),
+        shard_target_hours=_get(corpus, "shard_target_hours"),
         manifest_format=_get(corpus, "manifest_format"),
         heldout_datasets=heldout_set,
         heldout_subject_ids=heldout_subjects,

@@ -36,6 +36,7 @@ import numpy as np
 
 __all__ = [
     "SourceRecord",
+    "iter_synthetic_records",
     "iter_mne_records",
     "iter_fieldtrip_records",
     "iter_torcheeg_records",
@@ -995,3 +996,60 @@ def iter_braindecode_records(
             reference_type=reference_type,
             coords=chosen_coords,
         )
+
+def iter_synthetic_records(
+    n_subjects: int,
+    *,
+    dataset_id: str = "synthetic",
+    duration_sec: float = 300.0,
+    sfreq: float = 256.0,
+    n_channels: int = 19,
+    channel_names: Sequence[str] | None = None,
+    sessions_per_subject: int = 1,
+    seed: int = 0,
+) -> Iterator[SourceRecord]:
+    """Endless-capable deterministic EEG-like records for offline streaming tests.
+
+    The acquisition problem (download scheduling, formats, throttling) is
+    separable from the streaming mechanics; this source produces realistic
+    mixtures (alpha + beta + pink-ish noise, channel-specific phases) fast
+    enough to keep a producer permanently fed without any network.  Content is
+    a pure function of ``(seed, subject, session)`` so producer restarts and
+    re-runs are byte-identical.
+    """
+    names: tuple[str, ...]
+    if channel_names is not None:
+        names = tuple(channel_names)
+    else:
+        # Default to standard 10-20 names so downstream coordinate lookup and
+        # channel-bucket behavior match real ingest; fall back to synthetic
+        # names only when more channels than the montage has are requested.
+        from .data import CHANNEL_3D_POSITIONS
+
+        montage = tuple(CHANNEL_3D_POSITIONS.keys())
+        if n_channels <= len(montage):
+            names = montage[:n_channels]
+        else:
+            names = tuple(f"C{i}" for i in range(n_channels))
+    n_channels = len(names)
+    for subj in range(int(n_subjects)):
+        for sess in range(int(sessions_per_subject)):
+            rng = np.random.default_rng(seed * 100_003 + subj * 1_009 + sess)
+            n_samples = int(round(duration_sec * sfreq))
+            t = np.arange(n_samples, dtype=np.float64) / sfreq
+            phases = rng.uniform(0.0, 2.0 * np.pi, size=(n_channels, 1))
+            alpha_freq = rng.uniform(8.0, 12.0)
+            alpha = 25.0 * np.sin(2.0 * np.pi * alpha_freq * t[None, :] + phases)
+            beta = 10.0 * np.sin(2.0 * np.pi * 20.0 * t[None, :] + 2.0 * phases)
+            noise = rng.normal(0.0, 5.0, size=(n_channels, n_samples))
+            signal = (alpha + beta + noise).astype(np.float32)
+            yield SourceRecord(
+                signal=signal,
+                channel_names=names,
+                sfreq=float(sfreq),
+                dataset_id=dataset_id,
+                subject_id=f"sub{subj:04d}",
+                session_id=f"ses-{sess + 1:02d}",
+                reference_type="unknown",
+            )
+

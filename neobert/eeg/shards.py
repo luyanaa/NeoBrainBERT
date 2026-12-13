@@ -1,33 +1,57 @@
 """Offline sharded EEG corpus writer, verifier, memmap dataset & bucket sampler.
 
-Implements the Layer 2 storage contract defined in ``EEG-Datasets.md`` Section F:
+Implements the Layer 2 storage contract defined in ``EEG-Datasets.md`` Section F,
+format version ``layer2_v2`` — the two-level, generation-aware layout that the
+rolling shard cache (streaming pretraining) builds on:
 
-- **Channel-bucketed flat binary shards** (``shards/B{0..3}_00000.bin``):
-  64-byte aligned ``int16`` arrays of shape ``(C, window_samples)`` with
-  recording-level microvolt scale (``max_abs_uv / 32767.0``).
-- **Manifest & recording metadata** (``manifest.parquet`` +
-  ``recordings.parquet``, with automatic ``.jsonl`` fallback if ``pyarrow`` is
-  unavailable), ``splits.json``, and ``build_meta.json`` with SHA-256 digests.
+- **Channel-bucketed flat binary shards, physically separated by split**
+  (``shards/{train,val}/B{0..3}_NNNNN.bin``): 64-byte aligned ``int16`` arrays
+  of shape ``(C, window_samples)`` with recording-level microvolt scale
+  (``max_abs_uv / 32767.0``).  Shards are **immutable once sealed**: a shard is
+  sealed (payload hashed, per-shard manifest written, memory released) the
+  moment it rotates, so a cache layer can move or evict it without waiting for
+  the writer to finish the corpus.
+- **Two-level manifest**: per-shard window manifests
+  (``manifests/{train,val}/B{0..3}_NNNNN.parquet``) plus a global
+  ``shard_index.parquet`` carrying ``n_rows``, ``size_bytes``,
+  ``payload_sha256``, ``manifest_sha256`` and a ``generation`` column.  Readers
+  can enumerate the corpus — and a cache can reason about residency — without
+  loading millions of window rows.  ``recordings.parquet``, ``splits.json``
+  and ``build_meta.json`` remain corpus-global.
+- **Generations**: every shard belongs to a generation (0 for offline corpora).
+  ``ShardedEEGDataset`` can filter by generation, which is the hook the
+  streaming sampler uses to scope a sampling cycle; generation-boundary
+  retirement means a shard never disappears mid-cycle, so training needs no
+  pin/refcount machinery.
+- **Cheap structural verification** (:func:`verify_shard_corpus` with
+  ``deep=False``): index/manifest sizes and hashes of the small global files
+  only — no re-hashing of the payload at every training restart.  ``deep=True``
+  re-hashes every shard payload and per-shard manifest for forensic audits.
 - **Anti-leakage governance**: rejects frozen held-out datasets and held-out
   patient IDs from the ``train`` split and asserts zero subject overlap between
   ``train`` and ``val`` at finalization and load time.
-- **Zero-copy worker-safe dataset** (:class:`ShardedEEGDataset`) outputting the
-  exact ``{"patches", "coords", "valid", "subject_id", "dataset_id"}`` dict
-  expected by :class:`neobert.eeg.data.EEGCollator` and
-  :class:`neobert.eeg.trainer.EEGTrainer`.
-- **DeepSpeed-synchronized bucket sampler**
+- **Columnar worker-safe dataset** (:class:`ShardedEEGDataset`): window metadata
+  is stored in contiguous NumPy columns (copy-on-write friendly for forked
+  DataLoader workers) rather than Python row dicts; outputs the exact
+  ``{"patches", "coords", "valid", "subject_id", "dataset_id"}`` dict expected
+  by :class:`neobert.eeg.data.EEGCollator` and :class:`neobert.eeg.trainer.EEGTrainer`.
+- **DeepSpeed-synchronized bucket sampler with lazy batch emission**
   (:class:`DistributedChannelBucketSampler`): keeps every rank on the same
   channel bucket ``B0..B3`` at each global step, enforces per-subject window
-  caps and temperature-scaled dataset balancing (``N_d^alpha``), and supports
-  exact deterministic mid-epoch resume via ``set_epoch`` / ``set_step_offset``.
+  caps and temperature-scaled dataset balancing (``N_d^alpha``), supports exact
+  deterministic mid-epoch resume via ``set_epoch`` / ``set_step_offset``, and
+  stores only int32 index pools + ``(bucket, start, end)`` batch metas instead
+  of materializing every batch as Python lists (which cost tens of GB of RAM
+  per rank at 100M-window scale).
 """
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 from typing import (
     AbstractSet,
@@ -48,6 +72,7 @@ from torch.utils.data import DataLoader, Dataset, Sampler
 
 from .data import EEGAugment, EEGCollator, canonicalize_coords, coords_from_names
 from .preprocess import (
+    CHANNEL_BUCKET_PAD_TARGETS,
     DEFAULT_HELD_OUT_DATASETS,
     DEVICE_TO_ID,
     DEVICES,
@@ -75,6 +100,7 @@ except ImportError:  # pragma: no cover - optional fallback
 __all__ = [
     "SPLIT_TO_ID",
     "ID_TO_SPLIT",
+    "LAYER2_VERSION",
     "ShardWriter",
     "verify_shard_corpus",
     "ShardedEEGDataset",
@@ -85,6 +111,8 @@ __all__ = [
 SPLIT_TO_ID: Dict[str, int] = {"train": 0, "val": 1, "heldout_excluded": 2}
 ID_TO_SPLIT: Dict[int, str] = {v: k for k, v in SPLIT_TO_ID.items()}
 _ALIGN_BYTES = 64
+LAYER2_VERSION = "layer2_v2"
+_MASK_BYTES = 64  # packed valid-mask capacity per window (512 channels)
 
 
 def _sha256_file(path: Path) -> str:
@@ -103,11 +131,15 @@ def _write_table(rows: List[Dict[str, Any]], path: Path, fmt: str) -> None:
             table = pa.Table.from_pylist(rows)
         else:
             table = pa.table({})
-        pq.write_table(table, path)
+        tmp = path.with_name(path.name + ".tmp")
+        pq.write_table(table, tmp)
+        os.replace(tmp, path)
     elif fmt == "jsonl":
-        with path.open("w", encoding="utf-8") as f:
+        tmp = path.with_name(path.name + ".tmp")
+        with tmp.open("w", encoding="utf-8") as f:
             for row in rows:
                 f.write(json.dumps(row, sort_keys=True) + "\n")
+        os.replace(tmp, path)
     else:
         raise ValueError(f"unsupported manifest format: {fmt!r}")
 
@@ -131,26 +163,115 @@ def _read_table(path: Path, fmt: str) -> List[Dict[str, Any]]:
     raise ValueError(f"unsupported manifest format: {fmt!r}")
 
 
+class _MemmapLRU:
+    """Bounded process-local registry of open shard memmaps.
+
+    One open memmap holds one file descriptor; with thousands of rolling
+    shards and several DataLoader workers an unbounded registry exhausts the
+    process fd limit.  Evicted entries are dropped, not closed explicitly:
+    CPython refcounting closes the underlying mmap as soon as the last view
+    is released, and the dataset only ever holds transient views inside
+    ``__getitem__`` (the int16 -> float32 conversion copies immediately).
+    """
+
+    def __init__(self, capacity: int) -> None:
+        self.capacity = max(1, int(capacity))
+        self._entries: "OrderedDict[str, np.memmap]" = OrderedDict()
+
+    def get(self, key: str, opener) -> np.memmap:
+        mm = self._entries.pop(key, None)
+        if mm is not None:
+            self._entries[key] = mm  # refresh recency
+            return mm
+        mm = opener()
+        self._entries[key] = mm
+        while len(self._entries) > self.capacity:
+            self._entries.popitem(last=False)
+        return mm
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+class IdAllocator:
+    """Thread-safe monotone counter pair shared by concurrent writers.
+
+    The streaming producer runs validation and training writers concurrently;
+    both must allocate recording ids and window uids from one globally unique
+    space.  Counters are integers that only increase; persistence is the
+    producer's job (snapshot after each allocation round).
+    """
+
+    def __init__(self, recording_id: int = 0, window_uid: int = 0) -> None:
+        import threading
+
+        self._lock = threading.Lock()
+        self._recording_id = int(recording_id)
+        self._window_uid = int(window_uid)
+
+    def alloc_recording_id(self) -> int:
+        with self._lock:
+            value = self._recording_id
+            self._recording_id += 1
+            return value
+
+    def alloc_window_uid(self) -> int:
+        with self._lock:
+            value = self._window_uid
+            self._window_uid += 1
+            return value
+
+    def snapshot(self) -> Tuple[int, int]:
+        """Next unallocated (recording_id, window_uid)."""
+        with self._lock:
+            return self._recording_id, self._window_uid
+
+
 class ShardWriter:
-    """Write preprocessed EEG windows into bucketed int16 shards + manifest."""
+    """Write preprocessed EEG windows into immutable split/bucket shards.
+
+    Shard lifecycle: windows are appended to the open shard of their
+    ``(split, channel_bucket)`` until ``max_shard_bytes`` would be exceeded,
+    at which point the shard is **sealed** — the file is closed, its SHA-256
+    is computed, its per-shard manifest is written atomically, and the rows
+    are dropped from memory.  Sealing is irreversible: nothing ever appends
+    to a sealed shard, which is what makes generation-boundary eviction safe
+    for the streaming cache.
+    """
 
     def __init__(
         self,
         root_dir: Union[str, Path],
         config: Optional[PreprocessConfig] = None,
         max_shard_bytes: int = 2 * 1024**3,
+        shard_target_hours: Optional[float] = None,
         manifest_format: Optional[str] = None,
         heldout_datasets: Optional[AbstractSet[str]] = None,
         heldout_subject_ids: Optional[AbstractSet[str]] = None,
         skip_heldout: bool = False,
+        generation: int = 0,
+        recording_id_start: int = 0,
+        window_uid_start: int = 0,
+        on_shard_sealed: Optional[Any] = None,
+        id_allocator: Optional[IdAllocator] = None,
     ) -> None:
         if max_shard_bytes < _ALIGN_BYTES:
             raise ValueError("max_shard_bytes must be >= 64")
+        if generation < 0:
+            raise ValueError("generation must be >= 0")
         self.root_dir = Path(root_dir)
         self.shards_dir = self.root_dir / "shards"
+        self.manifests_dir = self.root_dir / "manifests"
         self.shards_dir.mkdir(parents=True, exist_ok=True)
+        self.manifests_dir.mkdir(parents=True, exist_ok=True)
         self.config = config or PreprocessConfig()
         self.max_shard_bytes = int(max_shard_bytes)
+        self.shard_target_hours = (
+            None if shard_target_hours is None else float(shard_target_hours)
+        )
+        if self.shard_target_hours is not None and self.shard_target_hours <= 0:
+            raise ValueError("shard_target_hours must be positive")
+        self.generation = int(generation)
 
         if manifest_format is None:
             manifest_format = "parquet" if _HAS_PYARROW else "jsonl"
@@ -159,6 +280,7 @@ class ShardWriter:
         if manifest_format == "parquet" and not _HAS_PYARROW:
             raise ImportError("pyarrow is required when manifest_format='parquet'")
         self.manifest_format = manifest_format
+        self._ext = "parquet" if manifest_format == "parquet" else "jsonl"
 
         ds_set = (
             DEFAULT_HELD_OUT_DATASETS
@@ -171,19 +293,34 @@ class ShardWriter:
         )
         self.skip_heldout = bool(skip_heldout)
 
-        self._shard_handles: Dict[int, Any] = {}
-        self._shard_indices: Dict[int, int] = defaultdict(int)
-        self._shard_offsets: Dict[int, int] = defaultdict(int)
-        self._shard_relpaths: Dict[int, str] = {}
+        # Keyed by (split_id, bucket): open shard state.
+        self._shard_handles: Dict[Tuple[int, int], Any] = {}
+        self._shard_indices: Dict[Tuple[int, int], int] = defaultdict(int)
+        self._shard_offsets: Dict[Tuple[int, int], int] = defaultdict(int)
+        self._shard_relpaths: Dict[Tuple[int, int], str] = {}
+        self._pending_rows: Dict[Tuple[int, int], List[Dict[str, Any]]] = defaultdict(list)
 
+        self._shard_index_rows: List[Dict[str, Any]] = []
         self._recordings: List[Dict[str, Any]] = []
-        self._manifest: List[Dict[str, Any]] = []
         self._dataset_to_idx: Dict[str, int] = {}
         self._subject_to_idx: Dict[str, int] = {}
         self._train_subjects: set[str] = set()
         self._val_subjects: set[str] = set()
-        self._next_recording_id = 0
-        self._next_window_uid = 0
+        # Ids must be globally unique across generations for the rolling cache
+        # to merge recording tables; the producer allocates disjoint ranges by
+        # passing nonzero starts.  Offline corpora use the zero defaults.
+        self._next_recording_id = int(recording_id_start)
+        self._next_window_uid = int(window_uid_start)
+        # When shared, allocation goes through the allocator and the local
+        # counters become irrelevant (next_* properties reflect it instead).
+        self._id_allocator = id_allocator
+        # Streaming hook: invoked with the shard_index row dict the moment a
+        # shard is sealed (rotation or finalize).  Exceptions propagate — a
+        # consumer that must not die mid-generation (the rolling producer)
+        # catches inside its own callback.
+        self._on_shard_sealed = on_shard_sealed
+        self._window_counts: Dict[str, int] = {"train": 0, "val": 0}
+        self._bucket_counts: Dict[str, int] = {str(b): 0 for b in range(4)}
         self._finalized = False
 
     def __enter__(self) -> "ShardWriter":
@@ -203,25 +340,93 @@ class ShardWriter:
                 pass
         self._shard_handles.clear()
 
-    def _open_or_rotate_shard(self, bucket: int, needed_bytes: int) -> Tuple[Any, str, int]:
-        handle = self._shard_handles.get(bucket)
-        offset = self._shard_offsets[bucket]
-        if handle is not None and offset > 0 and offset + needed_bytes > self.max_shard_bytes:
-            handle.close()
-            self._shard_handles.pop(bucket, None)
-            self._shard_indices[bucket] += 1
-            self._shard_offsets[bucket] = 0
+    def _shard_cap_bytes(self, key: Tuple[int, int]) -> int:
+        """Per-(split, bucket) rotation cap.
+
+        With ``shard_target_hours`` the cap is sized to ~that many wall-clock
+        hours of the bucket's padded channel count at the target sampling
+        rate: cache eviction granularity then tracks consumption time rather
+        than an arbitrary byte count.  Buckets mix channel counts within their
+        bounds, so the padded target (B0=24, B1=36, B2=64, B3=128) is an upper
+        bound — real shards rotate at or before the hour target [INFERENCE].
+        """
+        if self.shard_target_hours is None:
+            return self.max_shard_bytes
+        pad_channels = CHANNEL_BUCKET_PAD_TARGETS[key[1]]
+        bytes_per_hour = (
+            pad_channels * int(round(self.config.target_sfreq)) * 3600 * 2
+        )
+        cap = int(self.shard_target_hours * bytes_per_hour)
+        # A single window must always fit: floor at one window plus alignment.
+        min_cap = pad_channels * self.config.window_samples * 2 + _ALIGN_BYTES
+        return max(cap, min_cap)
+
+    def _shard_stem(self, split_id: int, bucket: int, index: int) -> str:
+        # The generation is part of the path: shard relpaths must be unique
+        # across generations, otherwise the rolling cache's immutable-per-name
+        # invariant would collide when two generations produce B0_00000.bin.
+        return f"{ID_TO_SPLIT[split_id]}/g{self.generation:04d}/B{bucket}_{index:05d}"
+
+    def _seal_shard(self, key: Tuple[int, int]) -> None:
+        """Close the open shard for ``key``, hash it, and write its manifest."""
+        handle = self._shard_handles.pop(key, None)
+        if handle is None:
+            return
+        handle.close()
+        split_id, bucket = key
+        relpath = self._shard_relpaths.pop(key)
+        shard_path = self.root_dir / relpath
+        rows = self._pending_rows.pop(key, [])
+        if not rows:
+            # A shard file only exists once its first window was written, so
+            # this is unreachable in practice; guard anyway because an empty
+            # shard would corrupt the index invariant n_rows >= 1.
+            shard_path.unlink(missing_ok=True)
+            return
+
+        manifest_relpath = f"manifests/{self._shard_stem(split_id, bucket, self._shard_indices[key])}.{self._ext}"
+        manifest_path = self.root_dir / manifest_relpath
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_table(rows, manifest_path, self.manifest_format)
+
+        self._shard_index_rows.append(
+            {
+                "shard_relpath": relpath,
+                "split": split_id,
+                "channel_bucket": bucket,
+                "n_rows": len(rows),
+                "size_bytes": shard_path.stat().st_size,
+                "payload_sha256": _sha256_file(shard_path),
+                "manifest_relpath": manifest_relpath,
+                "manifest_size": manifest_path.stat().st_size,
+                "manifest_sha256": _sha256_file(manifest_path),
+                "generation": self.generation,
+            }
+        )
+        self._shard_offsets[key] = 0
+        self._shard_indices[key] += 1
+        if self._on_shard_sealed is not None:
+            self._on_shard_sealed(dict(self._shard_index_rows[-1]))
+
+    def _open_or_rotate_shard(
+        self, key: Tuple[int, int], needed_bytes: int
+    ) -> Tuple[Any, str, int]:
+        handle = self._shard_handles.get(key)
+        offset = self._shard_offsets[key]
+        if handle is not None and offset > 0 and offset + needed_bytes > self._shard_cap_bytes(key):
+            self._seal_shard(key)
             handle = None
             offset = 0
 
         if handle is None:
-            idx = self._shard_indices[bucket]
-            relpath = f"shards/B{bucket}_{idx:05d}.bin"
+            split_id, bucket = key
+            relpath = f"shards/{self._shard_stem(split_id, bucket, self._shard_indices[key])}.bin"
             path = self.root_dir / relpath
+            path.parent.mkdir(parents=True, exist_ok=True)
             handle = path.open("wb")
-            self._shard_handles[bucket] = handle
-            self._shard_relpaths[bucket] = relpath
-            self._shard_offsets[bucket] = 0
+            self._shard_handles[key] = handle
+            self._shard_relpaths[key] = relpath
+            self._shard_offsets[key] = 0
             offset = 0
 
         # Enforce 64-byte alignment for clean memmap reads.
@@ -229,9 +434,9 @@ class ShardWriter:
         if pad:
             handle.write(b"\x00" * pad)
             offset += pad
-            self._shard_offsets[bucket] = offset
+            self._shard_offsets[key] = offset
 
-        return handle, self._shard_relpaths[bucket], offset
+        return handle, self._shard_relpaths[key], offset
 
     def add_record(
         self,
@@ -263,7 +468,7 @@ class ShardWriter:
         device_clean = str(device).strip().lower()
         if device_clean not in DEVICE_TO_ID:
             raise ValueError(
-                f"device must be one of {DEVICES}, got {device!r}"
+                f"device must be one of {DEVICES}, got {device_clean!r}"
             )
 
         ds_clean = str(dataset_id).strip()
@@ -329,10 +534,15 @@ class ShardWriter:
                 raise ValueError("coords channels must match channel_names")
 
         bucket = channel_bucket_id(n_channels)
+        split_id = SPLIT_TO_ID[split]
+        key = (split_id, bucket)
         dataset_idx = self._dataset_to_idx.setdefault(ds_lower, len(self._dataset_to_idx))
         subject_idx = self._subject_to_idx.setdefault(canon_subj, len(self._subject_to_idx))
-        recording_id = self._next_recording_id
-        self._next_recording_id += 1
+        if self._id_allocator is not None:
+            recording_id = self._id_allocator.alloc_recording_id()
+        else:
+            recording_id = self._next_recording_id
+            self._next_recording_id += 1
 
         if split == "train":
             self._train_subjects.add(canon_subj)
@@ -343,7 +553,6 @@ class ShardWriter:
         inv_scale = 32767.0 / float(self.config.max_abs_uv)
         win_samples = self.config.window_samples
         ref_id = REFERENCE_TO_ID[reference_type]
-        split_id = SPLIT_TO_ID[split]
 
         self._recordings.append(
             {
@@ -380,39 +589,78 @@ class ShardWriter:
             )
             raw_bytes = np.ascontiguousarray(quant).tobytes()
             handle, relpath, byte_offset = self._open_or_rotate_shard(
-                bucket, len(raw_bytes)
+                key, len(raw_bytes)
             )
             handle.write(raw_bytes)
-            self._shard_offsets[bucket] = byte_offset + len(raw_bytes)
+            self._shard_offsets[key] = byte_offset + len(raw_bytes)
 
             mask_hex = pack_valid_mask(qc_result.channel_window_valid[w_idx]).hex()
-            self._manifest.append(
+            self._pending_rows[key].append(
                 {
-                    "window_uid": self._next_window_uid,
+                    "window_uid": (
+                        self._id_allocator.alloc_window_uid()
+                        if self._id_allocator is not None
+                        else self._next_window_uid
+                    ),
                     "recording_id": recording_id,
                     "dataset_id": ds_lower,
                     "dataset_index": dataset_idx,
                     "canonical_subject_id": canon_subj,
                     "subject_index": subject_idx,
-                    "shard_relpath": relpath,
                     "byte_offset": byte_offset,
                     "n_channels": n_channels,
                     "window_samples": win_samples,
                     "channel_bucket": bucket,
                     "valid_mask_hex": mask_hex,
                     "reference_type": ref_id,
-                    "split": split_id,
                 }
             )
-            self._next_window_uid += 1
+            if self._id_allocator is None:
+                self._next_window_uid += 1
+            self._window_counts[ID_TO_SPLIT[split_id]] += 1
+            self._bucket_counts[str(bucket)] += 1
             written += 1
 
         return written
 
-    def finalize(self) -> Dict[str, Any]:
-        """Flush shards, assert split invariants, and write manifests + hashes."""
+    @property
+    def shard_index_rows(self) -> List[Dict[str, Any]]:
+        """Sealed shard index rows so far (copy)."""
+        return list(self._shard_index_rows)
+
+    @property
+    def recordings_rows(self) -> List[Dict[str, Any]]:
+        """Recording table rows so far (copy)."""
+        return list(self._recordings)
+
+    @property
+    def train_subjects(self) -> set[str]:
+        return set(self._train_subjects)
+
+    @property
+    def val_subjects(self) -> set[str]:
+        return set(self._val_subjects)
+
+    @property
+    def next_recording_id(self) -> int:
+        """Next unallocated recording id — pass to the next generation's
+        writer as ``recording_id_start`` so ids stay globally unique."""
+        if self._id_allocator is not None:
+            return self._id_allocator.snapshot()[0]
+        return self._next_recording_id
+
+    @property
+    def next_window_uid(self) -> int:
+        if self._id_allocator is not None:
+            return self._id_allocator.snapshot()[1]
+        return self._next_window_uid
+
+    def finalize(self, extra: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+        """Seal open shards, assert split invariants, write index + metadata."""
         if self._finalized:
             raise RuntimeError("ShardWriter has already been finalized")
+        for key in list(self._shard_handles):
+            self._seal_shard(key)
         self._close_handles()
 
         overlap = self._train_subjects & self._val_subjects
@@ -421,13 +669,13 @@ class ShardWriter:
                 f"Subject leakage between train and val splits: {sorted(overlap)[:5]}"
             )
 
-        ext = "parquet" if self.manifest_format == "parquet" else "jsonl"
-        manifest_path = self.root_dir / f"manifest.{ext}"
+        ext = self._ext
+        index_path = self.root_dir / f"shard_index.{ext}"
         recordings_path = self.root_dir / f"recordings.{ext}"
         splits_path = self.root_dir / "splits.json"
         meta_path = self.root_dir / "build_meta.json"
 
-        _write_table(self._manifest, manifest_path, self.manifest_format)
+        _write_table(self._shard_index_rows, index_path, self.manifest_format)
         _write_table(self._recordings, recordings_path, self.manifest_format)
 
         splits_payload = {
@@ -440,34 +688,30 @@ class ShardWriter:
             json.dumps(splits_payload, indent=2, sort_keys=True), encoding="utf-8"
         )
 
-        bucket_counts = {str(b): 0 for b in range(4)}
-        split_counts = {"train": 0, "val": 0}
-        for row in self._manifest:
-            bucket_counts[str(row["channel_bucket"])] += 1
-            split_name = ID_TO_SPLIT[int(row["split"])]
-            if split_name in split_counts:
-                split_counts[split_name] += 1
-
         meta = {
-            "version": "layer2_v1",
+            "version": LAYER2_VERSION,
             "manifest_format": self.manifest_format,
-            "manifest_file": manifest_path.name,
+            "shard_index_file": index_path.name,
             "recordings_file": recordings_path.name,
             "splits_file": splits_path.name,
             "target_sfreq": float(self.config.target_sfreq),
             "window_seconds": float(self.config.window_seconds),
             "window_samples": int(self.config.window_samples),
             "max_abs_uv": float(self.config.max_abs_uv),
-            "manifest_sha256": _sha256_file(manifest_path),
+            "shard_index_sha256": _sha256_file(index_path),
             "recordings_sha256": _sha256_file(recordings_path),
             "splits_sha256": _sha256_file(splits_path),
+            "generation": self.generation,
             "counts": {
                 "recordings": len(self._recordings),
-                "windows": len(self._manifest),
-                "by_bucket": bucket_counts,
-                "by_split": split_counts,
+                "windows": sum(self._window_counts.values()),
+                "shards": len(self._shard_index_rows),
+                "by_bucket": dict(self._bucket_counts),
+                "by_split": dict(self._window_counts),
             },
         }
+        if extra:
+            meta.update(dict(extra))
         meta_path.write_text(
             json.dumps(meta, indent=2, sort_keys=True), encoding="utf-8"
         )
@@ -475,21 +719,36 @@ class ShardWriter:
         return meta
 
 
-def verify_shard_corpus(root_dir: Union[str, Path]) -> Dict[str, Any]:
-    """Verify SHA-256 digests, held-out exclusions, subject splits, and shards."""
+def verify_shard_corpus(root_dir: Union[str, Path], deep: bool = False) -> Dict[str, Any]:
+    """Verify structural integrity, held-out exclusions, and split invariants.
+
+    Default (``deep=False``) verification is cheap: it hashes only the small
+    global files (``shard_index``, ``recordings``, ``splits``), then checks
+    that every shard and per-shard manifest exists with the recorded size and
+    that all windows fit within their shard's byte length.  Payload bytes are
+    **not** re-hashed — the intended chain of custody is verify-once at seal
+    time plus the streaming cache's shard-level integrity tracking.  Pass
+    ``deep=True`` for a forensic audit that re-hashes every shard payload and
+    per-shard manifest.
+    """
     root = Path(root_dir)
     meta_path = root / "build_meta.json"
     if not meta_path.is_file():
         raise FileNotFoundError(f"missing build_meta.json in {root}")
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if meta.get("version") != LAYER2_VERSION:
+        raise ValueError(
+            f"unsupported corpus version {meta.get('version')!r}: "
+            f"expected {LAYER2_VERSION!r} (rebuild the corpus with the v2 writer)"
+        )
 
     fmt = meta["manifest_format"]
-    manifest_path = root / meta["manifest_file"]
+    index_path = root / meta["shard_index_file"]
     recordings_path = root / meta["recordings_file"]
     splits_path = root / meta["splits_file"]
 
     for key, path in (
-        ("manifest_sha256", manifest_path),
+        ("shard_index_sha256", index_path),
         ("recordings_sha256", recordings_path),
         ("splits_sha256", splits_path),
     ):
@@ -508,42 +767,78 @@ def verify_shard_corpus(root_dir: Union[str, Path]) -> Dict[str, Any]:
     heldout_ds = set(splits.get("heldout_datasets", []))
     heldout_subj = set(splits.get("heldout_subject_ids", []))
 
-    manifest_rows = _read_table(manifest_path, fmt)
-    shard_sizes: Dict[str, int] = {}
-    for row in manifest_rows:
-        if int(row["split"]) == SPLIT_TO_ID["train"]:
-            if row["dataset_id"] in heldout_ds:
-                raise ValueError(
-                    f"held-out dataset {row['dataset_id']!r} found in train manifest"
-                )
-            if row["canonical_subject_id"] in heldout_subj:
-                raise ValueError(
-                    f"held-out subject {row['canonical_subject_id']!r} found in train manifest"
-                )
-        rel = row["shard_relpath"]
-        if rel not in shard_sizes:
-            shard_path = root / rel
-            if not shard_path.is_file():
-                raise FileNotFoundError(f"missing shard file: {shard_path}")
-            shard_sizes[rel] = shard_path.stat().st_size
-        end_byte = (
-            int(row["byte_offset"])
-            + int(row["n_channels"]) * int(row["window_samples"]) * 2
-        )
-        if end_byte > shard_sizes[rel]:
+    index_rows = _read_table(index_path, fmt)
+    total_rows = 0
+    for shard in index_rows:
+        rel = shard["shard_relpath"]
+        shard_path = root / rel
+        if not shard_path.is_file():
+            raise FileNotFoundError(f"missing shard file: {shard_path}")
+        size = shard_path.stat().st_size
+        if size != int(shard["size_bytes"]):
             raise ValueError(
-                f"window_uid={row['window_uid']} exceeds shard {rel} size "
-                f"({end_byte} > {shard_sizes[rel]})"
+                f"shard {rel} size mismatch: index says {shard['size_bytes']}, disk has {size}"
             )
+        manifest_path = root / shard["manifest_relpath"]
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"missing shard manifest: {manifest_path}")
+        msize = manifest_path.stat().st_size
+        if msize != int(shard["manifest_size"]):
+            raise ValueError(
+                f"manifest {shard['manifest_relpath']} size mismatch: "
+                f"index says {shard['manifest_size']}, disk has {msize}"
+            )
+        if deep:
+            if _sha256_file(shard_path) != shard["payload_sha256"]:
+                raise ValueError(f"payload SHA-256 mismatch for shard {rel}")
+            if _sha256_file(manifest_path) != shard["manifest_sha256"]:
+                raise ValueError(
+                    f"manifest SHA-256 mismatch for {shard['manifest_relpath']}"
+                )
 
+        rows = _read_table(manifest_path, fmt)
+        if len(rows) != int(shard["n_rows"]):
+            raise ValueError(
+                f"shard {rel} row count mismatch: index says {shard['n_rows']}, "
+                f"manifest has {len(rows)}"
+            )
+        total_rows += len(rows)
+        is_train = int(shard["split"]) == SPLIT_TO_ID["train"]
+        for row in rows:
+            if is_train:
+                if row["dataset_id"] in heldout_ds:
+                    raise ValueError(
+                        f"held-out dataset {row['dataset_id']!r} found in train shard {rel}"
+                    )
+                if row["canonical_subject_id"] in heldout_subj:
+                    raise ValueError(
+                        f"held-out subject {row['canonical_subject_id']!r} found in train shard {rel}"
+                    )
+            end_byte = (
+                int(row["byte_offset"])
+                + int(row["n_channels"]) * int(row["window_samples"]) * 2
+            )
+            if end_byte > size:
+                raise ValueError(
+                    f"window_uid={row['window_uid']} exceeds shard {rel} size "
+                    f"({end_byte} > {size})"
+                )
+
+    expected = int(meta["counts"]["windows"])
+    if total_rows != expected:
+        raise ValueError(
+            f"window count mismatch: build_meta says {expected}, manifests hold {total_rows}"
+        )
     return meta
 
 
 class ShardedEEGDataset(Dataset):
-    """Zero-copy memmap Dataset over Layer 2 sharded EEG windows.
+    """Zero-copy memmap Dataset over Layer 2 v2 sharded EEG windows.
 
-    Outputs the exact sample dictionary contract of
-    :class:`neobert.eeg.data.EEGWindowDataset`:
+    Window metadata is loaded per shard from the two-level manifest and stored
+    in contiguous NumPy columns (rather than a list of Python dicts) so that
+    forked DataLoader workers share the physical pages copy-on-write.  Outputs
+    the exact sample dictionary contract of :class:`neobert.eeg.data.EEGWindowDataset`:
     ``{"patches": (T, C, P), "coords": (T, C, 4), "valid": (T, C),
     "subject_id": int, "dataset_id": int}``.
     """
@@ -559,6 +854,8 @@ class ShardedEEGDataset(Dataset):
         asinh: bool = False,
         augment: Optional[EEGAugment] = None,
         verify: bool = True,
+        generation: Optional[int] = None,
+        memmap_capacity: int = 1024,
     ) -> None:
         if split not in ("train", "val"):
             raise ValueError("split must be 'train' or 'val'")
@@ -579,6 +876,7 @@ class ShardedEEGDataset(Dataset):
         self.clamp = None if clamp is None else float(clamp)
         self.asinh = bool(asinh)
         self.augment = augment
+        self.generation = generation
 
         if verify:
             self.meta = verify_shard_corpus(self.root_dir)
@@ -594,13 +892,79 @@ class ShardedEEGDataset(Dataset):
             raise ValueError("window_samples is shorter than patch_samples")
 
         split_id = SPLIT_TO_ID[split]
-        all_rows = _read_table(self.root_dir / self.meta["manifest_file"], fmt)
-        self.rows = [row for row in all_rows if int(row["split"]) == split_id]
+        index_rows = _read_table(self.root_dir / self.meta["shard_index_file"], fmt)
+        shard_entries = [
+            row
+            for row in index_rows
+            if int(row["split"]) == split_id
+            and (generation is None or int(row["generation"]) == generation)
+        ]
+        shard_entries.sort(key=lambda row: str(row["shard_relpath"]))
+
+        # Columnar window table.  Forked DataLoader workers inherit these as
+        # copy-on-write pages; nothing in the read path mutates them.
+        n_total = sum(int(row["n_rows"]) for row in shard_entries)
+        self._byte_offset = np.empty(n_total, dtype=np.int64)
+        self._n_channels = np.empty(n_total, dtype=np.int32)
+        self._window_samples_col = np.empty(n_total, dtype=np.int32)
+        self._channel_bucket = np.empty(n_total, dtype=np.int8)
+        self._reference_type = np.empty(n_total, dtype=np.int8)
+        self._recording_id = np.empty(n_total, dtype=np.int32)
+        self._dataset_index = np.empty(n_total, dtype=np.int32)
+        self._subject_index = np.empty(n_total, dtype=np.int32)
+        self._window_uid = np.empty(n_total, dtype=np.int64)
+        self._shard_slot = np.empty(n_total, dtype=np.int32)
+        self._valid_mask_packed = np.zeros((n_total, _MASK_BYTES), dtype=np.uint8)
+        self._n_subjects = 0
+        self._n_datasets = 0
+
+        self._shard_relpaths: List[str] = []
+        pos = 0
+        for slot, shard in enumerate(shard_entries):
+            rows = _read_table(self.root_dir / shard["manifest_relpath"], fmt)
+            if len(rows) != int(shard["n_rows"]):
+                raise ValueError(
+                    f"shard {shard['shard_relpath']} row count mismatch: "
+                    f"index says {shard['n_rows']}, manifest has {len(rows)}"
+                )
+            self._shard_relpaths.append(str(shard["shard_relpath"]))
+            for row in rows:
+                i = pos
+                self._byte_offset[i] = int(row["byte_offset"])
+                n_ch = int(row["n_channels"])
+                self._n_channels[i] = n_ch
+                self._window_samples_col[i] = int(row["window_samples"])
+                self._channel_bucket[i] = int(row["channel_bucket"])
+                self._reference_type[i] = int(row["reference_type"])
+                self._recording_id[i] = int(row["recording_id"])
+                self._dataset_index[i] = int(row["dataset_index"])
+                self._subject_index[i] = int(row["subject_index"])
+                self._window_uid[i] = int(row["window_uid"])
+                self._shard_slot[i] = slot
+                packed = bytes.fromhex(row["valid_mask_hex"])
+                if len(packed) > _MASK_BYTES:
+                    raise ValueError(
+                        f"valid mask of {len(packed) * 8} channels exceeds the "
+                        f"{_MASK_BYTES * 8}-channel shard format capacity"
+                    )
+                self._valid_mask_packed[i, : len(packed)] = np.frombuffer(
+                    packed, dtype=np.uint8
+                )
+                pos += 1
+        if pos:
+            self._n_subjects = int(self._subject_index[:pos].max()) + 1
+            self._n_datasets = int(self._dataset_index[:pos].max()) + 1
+        self._length = pos
 
         rec_rows = _read_table(self.root_dir / self.meta["recordings_file"], fmt)
         self._recordings: Dict[int, Dict[str, Any]] = {}
+        self._rec_meta: Dict[int, Dict[str, str]] = {}
         for rec in rec_rows:
             rec_id = int(rec["recording_id"])
+            self._rec_meta[rec_id] = {
+                "dataset_id": str(rec["dataset_id"]),
+                "canonical_subject_id": str(rec["canonical_subject_id"]),
+            }
             n_ch = int(rec["n_channels"])
             xyz = np.asarray(
                 json.loads(rec["coords_flat_json"]), dtype=np.float32
@@ -629,38 +993,67 @@ class ShardedEEGDataset(Dataset):
             - self.window_samples / 2.0
         ) / self.sfreq
 
-        # Lazily populated per worker process for fork/spawn safety.
-        self._memmaps: Dict[str, np.memmap] = {}
+        # Lazily populated per worker process for fork/spawn safety; bounded
+        # because one memmap costs one file descriptor and a rolling cache can
+        # expose thousands of shards per worker.
+        self.memmap_capacity = int(memmap_capacity)
+        if self.memmap_capacity < 1:
+            raise ValueError("memmap_capacity must be >= 1")
+        self._memmaps = _MemmapLRU(self.memmap_capacity)
 
     def __len__(self) -> int:
-        return len(self.rows)
+        return self._length
+
+    def row(self, index: int) -> Dict[str, Any]:
+        """Materialize one window's metadata as a v1-style dict (debug/tests)."""
+        i = int(index)
+        if i < 0:
+            i += self._length
+        packed = self._valid_mask_packed[i]
+        n_ch = int(self._n_channels[i])
+        mask_len = (n_ch + 7) // 8
+        rec_id = int(self._recording_id[i])
+        rec_meta = self._rec_meta.get(rec_id, {})
+        return {
+            "window_uid": int(self._window_uid[i]),
+            "recording_id": rec_id,
+            "dataset_id": str(rec_meta.get("dataset_id", "")),
+            "dataset_index": int(self._dataset_index[i]),
+            "canonical_subject_id": str(rec_meta.get("canonical_subject_id", "")),
+            "subject_index": int(self._subject_index[i]),
+            "shard_relpath": self._shard_relpaths[int(self._shard_slot[i])],
+            "byte_offset": int(self._byte_offset[i]),
+            "n_channels": n_ch,
+            "window_samples": int(self._window_samples_col[i]),
+            "channel_bucket": int(self._channel_bucket[i]),
+            "valid_mask_hex": bytes(packed[:mask_len]).hex(),
+            "reference_type": int(self._reference_type[i]),
+            "split": SPLIT_TO_ID[self.split],
+        }
 
     def _get_memmap(self, relpath: str) -> np.memmap:
-        mm = self._memmaps.get(relpath)
-        if mm is None:
-            path = self.root_dir / relpath
-            mm = np.memmap(path, dtype=np.int16, mode="r")
-            self._memmaps[relpath] = mm
-        return mm
+        return self._memmaps.get(
+            relpath, lambda: np.memmap(self.root_dir / relpath, dtype=np.int16, mode="r")
+        )
 
     def __getstate__(self) -> Dict[str, Any]:
         state = self.__dict__.copy()
-        state["_memmaps"] = {}
+        state["_memmaps"] = _MemmapLRU(self.memmap_capacity)
         return state
 
     def __getitem__(self, index: int) -> Dict[str, torch.Tensor]:
         if index < 0:
-            index += len(self.rows)
-        if index < 0 or index >= len(self.rows):
+            index += self._length
+        if index < 0 or index >= self._length:
             raise IndexError(index)
 
-        row = self.rows[index]
-        rec = self._recordings[int(row["recording_id"])]
-        n_ch = int(row["n_channels"])
-        win_len = int(row["window_samples"])
-        elem_offset = int(row["byte_offset"]) // 2
+        i = int(index)
+        rec = self._recordings[int(self._recording_id[i])]
+        n_ch = int(self._n_channels[i])
+        win_len = int(self._window_samples_col[i])
+        elem_offset = int(self._byte_offset[i]) // 2
 
-        mm = self._get_memmap(row["shard_relpath"])
+        mm = self._get_memmap(self._shard_relpaths[int(self._shard_slot[i])])
         raw_i16 = mm[elem_offset : elem_offset + n_ch * win_len].reshape(n_ch, win_len)
         seg = raw_i16.astype(np.float32) * rec["scale_uv_per_lsb"]
 
@@ -676,7 +1069,10 @@ class ShardedEEGDataset(Dataset):
         if self.asinh:
             seg = np.arcsinh(seg)
 
-        ch_valid = unpack_valid_mask(bytes.fromhex(row["valid_mask_hex"]), n_ch)
+        mask_len = (n_ch + 7) // 8
+        ch_valid = unpack_valid_mask(
+            bytes(self._valid_mask_packed[i, :mask_len]), n_ch
+        )
         if not ch_valid.all():
             seg = np.where(ch_valid[:, None], seg, 0.0)
 
@@ -700,8 +1096,8 @@ class ShardedEEGDataset(Dataset):
             "patches": patches,
             "coords": coords,
             "valid": valid,
-            "subject_id": int(row["subject_index"]),
-            "dataset_id": int(row["dataset_index"]),
+            "subject_id": int(self._subject_index[i]),
+            "dataset_id": int(self._dataset_index[i]),
         }
         if self.augment is not None:
             sample = self.augment(sample)
@@ -757,12 +1153,20 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
     - Per-subject window cap per epoch (``max_windows_per_subject``).
     - Temperature-scaled dataset balancing (``p_d ∝ N_d^dataset_alpha``).
     - Temperature-scaled **subject** balancing inside each dataset
-      (``p_s ∝ N_s^subject_alpha``).  This is the level that matters: a single
-      corpus such as TUEG contributes tens of thousands of subjects, so
-      dataset-level weighting alone cannot stop one long ICU recording from
-      outnumbering a whole cognitive cohort.  ``subject_alpha = 1.0`` keeps the
-      legacy behaviour (subjects contribute in proportion to their windows).
+      (``p_s ∝ N_s^subject_alpha``).
     - Exact deterministic mid-epoch resume via ``set_epoch`` + ``set_step_offset``.
+
+    Memory: the per-epoch plan stores one int32 index per pooled window plus a
+    compact ``(bucket, start, end)`` triple per global batch; batches are
+    sliced lazily at iteration time.  The pre-v2 implementation materialized
+    every batch as a Python list of ints (~36+ bytes per window index versus
+    4 here), costing multiple GB of RAM per rank — tens of GB per node at
+    8 ranks — at corpus scale.
+
+    Generation semantics: the sampler plans over whatever rows the dataset
+    exposes (i.e. the shards of the active generation).  Because shard
+    retirement happens only at generation boundaries, a plan never references
+    an evicted shard within its own epoch/cycle.
     """
 
     is_distributed_bucket_sampler: bool = True
@@ -816,26 +1220,14 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
             None if allowed_buckets is None else frozenset(int(b) for b in allowed_buckets)
         )
 
-        # Pre-index rows by (bucket, dataset_id, canonical_subject_id).
-        self._by_subject: Dict[Tuple[int, str, str], np.ndarray] = {}
-        grouped: Dict[Tuple[int, str, str], List[int]] = defaultdict(list)
-        for idx, row in enumerate(dataset.rows):
-            bucket = int(row["channel_bucket"])
-            if self.allowed_buckets is not None and bucket not in self.allowed_buckets:
-                continue
-            key = (
-                bucket,
-                str(row["dataset_id"]),
-                str(row["canonical_subject_id"]),
-            )
-            grouped[key].append(idx)
-        for key in sorted(grouped):
-            self._by_subject[key] = np.asarray(grouped[key], dtype=np.int64)
-
         self.epoch = 0
         self.step_offset = 0
         self._cached_epoch: Optional[int] = None
-        self._cached_batches: List[List[int]] = []
+        # Per-epoch plan: bucket -> int32 row-index pool; plus per-global-batch
+        # (bucket, start, end) metas and their permuted emission order.
+        self._pools: Dict[int, np.ndarray] = {}
+        self._batch_meta = np.empty((0, 3), dtype=np.int64)
+        self._batch_order = np.empty(0, dtype=np.int64)
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
@@ -845,18 +1237,48 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
             raise ValueError("step_offset must be >= 0")
         self.step_offset = int(step_offset)
 
-    def _build_epoch_batches(self, epoch: int) -> List[List[int]]:
+    def _build_epoch_plan(self, epoch: int) -> None:
         if self._cached_epoch == epoch:
-            return self._cached_batches
+            return
 
         rng = np.random.default_rng(self.seed + epoch * 1_000_003)
+        ds = self.dataset
+        n = len(ds)
+        bucket_arr = ds._channel_bucket.astype(np.int64)
+        subj_arr = ds._subject_index.astype(np.int64)
+        ds_arr = ds._dataset_index
+
+        if self.allowed_buckets is not None:
+            keep = np.isin(
+                ds._channel_bucket, np.fromiter(self.allowed_buckets, dtype=np.int8)
+            )
+            base_indices = np.nonzero(keep)[0].astype(np.int64)
+        else:
+            base_indices = np.arange(n, dtype=np.int64)
+
+        # Group rows by (bucket, subject_index).  Canonical subject ids embed
+        # the dataset id, so subject_index already separates datasets; the
+        # dataset of each group is recovered from any of its rows.
+        n_subj = max(int(ds._n_subjects), 1)
+        grouped: Dict[Tuple[int, int], np.ndarray] = {}
+        if base_indices.shape[0]:
+            keys = bucket_arr[base_indices] * n_subj + subj_arr[base_indices]
+            order = np.argsort(keys, kind="stable")
+            sorted_keys = keys[order]
+            sorted_rows = base_indices[order]
+            uniq, first, counts = np.unique(
+                sorted_keys, return_index=True, return_counts=True
+            )
+            for u, f, c in zip(uniq, first, counts):
+                bucket = int(u // n_subj)
+                idxs = sorted_rows[f : f + c].astype(np.int64)
+                grouped[(bucket, int(ds_arr[idxs[0]]), int(subj_arr[idxs[0]]))] = idxs
 
         # 1. Per-subject cap, then temperature-scaled subject balancing inside
-        #    each (bucket, dataset).  The pool size of a dataset is preserved, so
-        #    the dataset-level weights below still reflect real corpus volume.
-        bucket_ds_indices: Dict[int, Dict[str, np.ndarray]] = defaultdict(dict)
-        capped: Dict[Tuple[int, str], Tuple[List[np.ndarray], List[int]]] = {}
-        for (bucket, ds_id, _subj), idxs in self._by_subject.items():
+        #    each (bucket, dataset).
+        bucket_ds_indices: Dict[int, Dict[int, np.ndarray]] = defaultdict(dict)
+        capped: Dict[Tuple[int, int], Tuple[List[np.ndarray], List[int]]] = {}
+        for (bucket, ds_idx, _subj), idxs in sorted(grouped.items()):
             if (
                 self.max_windows_per_subject is not None
                 and idxs.shape[0] > self.max_windows_per_subject
@@ -866,11 +1288,11 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
                 )
             else:
                 chosen = idxs.copy()
-            chunks, counts = capped.setdefault((bucket, ds_id), ([], []))
+            chunks, counts = capped.setdefault((bucket, ds_idx), ([], []))
             chunks.append(chosen)
             counts.append(int(chosen.shape[0]))
 
-        for (bucket, ds_id), (chunks, counts) in sorted(capped.items()):
+        for (bucket, ds_idx), (chunks, counts) in sorted(capped.items()):
             subject_counts = np.asarray(counts, dtype=np.float64)
             total = int(subject_counts.sum())
             if total == 0:
@@ -882,67 +1304,75 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
                     subject_counts, self.subject_alpha, total, floor_one=False
                 )
                 pool_ds = _draw_from_chunks(rng, chunks, targets)
-            bucket_ds_indices[bucket][ds_id] = pool_ds
+            bucket_ds_indices[bucket][ds_idx] = pool_ds
 
-        # 2. Temperature-scaled dataset resampling within each bucket.
-        global_batches: List[Tuple[int, np.ndarray]] = []
+        # 2. Temperature-scaled dataset resampling within each bucket, then
+        #    lazy batch metas: contiguous chunks of the shuffled pool.
+        pools: Dict[int, np.ndarray] = {}
+        batch_rows: List[Tuple[int, int, int]] = []
         for bucket in sorted(bucket_ds_indices):
             ds_map = bucket_ds_indices[bucket]
-            ds_names = sorted(ds_map)
+            ds_keys = sorted(ds_map)
             raw_counts = np.asarray(
-                [ds_map[d].shape[0] for d in ds_names], dtype=np.float64
+                [ds_map[d].shape[0] for d in ds_keys], dtype=np.float64
             )
             total_bucket = int(raw_counts.sum())
             if total_bucket == 0:
                 continue
 
-            if len(ds_names) == 1 or math.isclose(self.dataset_alpha, 1.0):
-                pool = np.concatenate([ds_map[d] for d in ds_names], axis=0)
+            if len(ds_keys) == 1 or math.isclose(self.dataset_alpha, 1.0):
+                pool = np.concatenate([ds_map[d] for d in ds_keys], axis=0)
             else:
                 targets = _temperature_targets(
                     raw_counts, self.dataset_alpha, total_bucket, floor_one=True
                 )
                 pool = _draw_from_chunks(
-                    rng, [ds_map[d] for d in ds_names], targets
+                    rng, [ds_map[d] for d in ds_keys], targets
                 )
 
             rng.shuffle(pool)
+            pool = pool.astype(np.int32, copy=False)
+            pools[bucket] = pool
             bs = self.bucket_batch_sizes[bucket]
             global_bs = bs * self.world_size
             n_full = pool.shape[0] // global_bs
             for i in range(n_full):
-                chunk = pool[i * global_bs : (i + 1) * global_bs]
-                global_batches.append((bucket, chunk))
+                batch_rows.append((bucket, i * global_bs, (i + 1) * global_bs))
             if not self.drop_last and pool.shape[0] % global_bs >= self.world_size:
-                rem = pool[n_full * global_bs :]
-                per_rank = rem.shape[0] // self.world_size
+                start = n_full * global_bs
+                rem = pool.shape[0] - start
+                per_rank = rem // self.world_size
                 if per_rank > 0:
-                    global_batches.append(
-                        (bucket, rem[: per_rank * self.world_size])
+                    batch_rows.append(
+                        (bucket, start, start + per_rank * self.world_size)
                     )
 
         # 3. Synchronized global batch shuffle across buckets (same order on all ranks).
-        order = rng.permutation(len(global_batches))
-        rank_batches: List[List[int]] = []
-        for idx in order:
-            _bucket, chunk = global_batches[int(idx)]
-            per_rank = chunk.shape[0] // self.world_size
-            start = self.rank * per_rank
-            rank_batches.append(chunk[start : start + per_rank].tolist())
+        batch_meta = (
+            np.asarray(batch_rows, dtype=np.int64)
+            if batch_rows
+            else np.empty((0, 3), dtype=np.int64)
+        )
+        order = rng.permutation(batch_meta.shape[0]) if batch_rows else np.empty(0, dtype=np.int64)
 
+        self._pools = pools
+        self._batch_meta = batch_meta
+        self._batch_order = order.astype(np.int64, copy=False)
         self._cached_epoch = epoch
-        self._cached_batches = rank_batches
-        return rank_batches
 
     def __len__(self) -> int:
-        batches = self._build_epoch_batches(self.epoch)
-        return max(0, len(batches) - self.step_offset)
+        self._build_epoch_plan(self.epoch)
+        return max(0, self._batch_meta.shape[0] - self.step_offset)
 
     def __iter__(self) -> Iterator[List[int]]:
-        batches = self._build_epoch_batches(self.epoch)
-        start = min(self.step_offset, len(batches))
-        for batch in batches[start:]:
-            yield batch
+        self._build_epoch_plan(self.epoch)
+        start = min(self.step_offset, self._batch_meta.shape[0])
+        for pos in self._batch_order[start:]:
+            bucket, s, e = (int(v) for v in self._batch_meta[pos])
+            chunk = self._pools[bucket][s:e]
+            per_rank = chunk.shape[0] // self.world_size
+            r0 = self.rank * per_rank
+            yield chunk[r0 : r0 + per_rank].tolist()
 
 
 def build_sharded_dataloader(

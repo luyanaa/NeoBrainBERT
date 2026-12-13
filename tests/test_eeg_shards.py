@@ -176,7 +176,7 @@ def test_shard_writer_verify_and_dataset_roundtrip(tmp_path, manifest_format):
     assert meta["counts"]["windows"] == 9
     assert meta["counts"]["by_split"] == {"train": 7, "val": 2}
     # B0 should have rotated into >=2 shards due to max_shard_bytes=120_000.
-    b0_shards = sorted((tmp_path / "shards").glob("B0_*.bin"))
+    b0_shards = sorted((tmp_path / "shards" / "train").rglob("B0_*.bin"))
     assert len(b0_shards) >= 2
 
     train_ds = ShardedEEGDataset(tmp_path, split="train", verify=True)
@@ -215,9 +215,9 @@ def test_shard_writer_verify_and_dataset_roundtrip(tmp_path, manifest_format):
         assert states[-1].shape == (2, 40 * 32, 32)
         assert torch.isfinite(states[-1]).all()
 
-    # Tampering with manifest must fail SHA-256 verification.
-    manifest_file = tmp_path / meta["manifest_file"]
-    manifest_file.write_bytes(manifest_file.read_bytes() + b"corrupt")
+    # Tampering with the shard index must fail SHA-256 verification.
+    index_file = tmp_path / meta["shard_index_file"]
+    index_file.write_bytes(index_file.read_bytes() + b"corrupt")
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         verify_shard_corpus(tmp_path)
 
@@ -310,13 +310,13 @@ def test_distributed_channel_bucket_sampler_sync_cap_and_resume(tmp_path):
     # Every global step must have identical channel bucket across ranks and disjoint indices.
     mega_count = 0
     for b0, b1 in zip(batches_r0, batches_r1):
-        buckets_0 = {ds.rows[i]["channel_bucket"] for i in b0}
-        buckets_1 = {ds.rows[i]["channel_bucket"] for i in b1}
+        buckets_0 = {ds.row(i)["channel_bucket"] for i in b0}
+        buckets_1 = {ds.row(i)["channel_bucket"] for i in b1}
         assert len(buckets_0) == 1
         assert buckets_0 == buckets_1
         assert set(b0).isdisjoint(set(b1))
         for i in b0 + b1:
-            if ds.rows[i]["canonical_subject_id"] == "icare:mega_icu":
+            if ds.row(i)["canonical_subject_id"] == "icare:mega_icu":
                 mega_count += 1
 
     # Per-subject cap=4 limits mega_icu to at most 4 windows before any oversampling.
@@ -379,3 +379,168 @@ def test_add_record_rejects_unknown_device(tmp_path):
                 split="train",
                 device="eeglab",
             )
+
+
+def test_shard_rotation_seals_immutably_and_manifests_match(tmp_path):
+    """Rotation seals shards: per-shard manifests exist, row counts and sizes match."""
+    cfg = PreprocessConfig(target_sfreq=256.0, window_seconds=5.0)
+    with ShardWriter(
+        tmp_path, config=cfg, max_shard_bytes=120_000, manifest_format="jsonl"
+    ) as writer:
+        writer.add_record(
+            _make_clean_eeg(19, duration_sec=30.0, sfreq=256.0, seed=30),
+            CH19,
+            sfreq=256.0,
+            dataset_id="tuh_tueg",
+            subject_id="rot_1",
+            split="train",
+        )
+
+    import json as _json
+
+    index_rows = [
+        _json.loads(line)
+        for line in (tmp_path / "shard_index.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    assert len(index_rows) >= 2  # rotation forced multiple B0 shards
+    total = 0
+    for shard in index_rows:
+        shard_path = tmp_path / shard["shard_relpath"]
+        assert shard_path.is_file()
+        assert shard["shard_relpath"].startswith("shards/train/")
+        assert shard["manifest_relpath"].startswith("manifests/train/")
+        manifest_rows = [
+            _json.loads(line)
+            for line in (tmp_path / shard["manifest_relpath"]).read_text().splitlines()
+            if line.strip()
+        ]
+        assert len(manifest_rows) == shard["n_rows"]
+        size = shard_path.stat().st_size
+        assert size == shard["size_bytes"]
+        for row in manifest_rows:
+            # 64-byte alignment invariant for memmap access.
+            assert row["byte_offset"] % 64 == 0
+        total += shard["n_rows"]
+    assert total == 6
+
+
+def test_split_physical_separation_and_generation_filter(tmp_path):
+    """val windows never share a shard file with train; generation filter scopes rows."""
+    cfg = PreprocessConfig(target_sfreq=256.0, window_seconds=5.0)
+    with ShardWriter(tmp_path, config=cfg) as writer:
+        writer.add_record(
+            _make_clean_eeg(19, duration_sec=15.0, sfreq=256.0, seed=40),
+            CH19,
+            sfreq=256.0,
+            dataset_id="tuh_tueg",
+            subject_id="sep_train",
+            split="train",
+        )
+        writer.add_record(
+            _make_clean_eeg(19, duration_sec=10.0, sfreq=256.0, seed=41),
+            CH19,
+            sfreq=256.0,
+            dataset_id="tuh_tueg",
+            subject_id="sep_val",
+            split="val",
+        )
+
+    # Same bucket for both subjects: v1 would have mixed them in one shard.
+    train_bins = sorted((tmp_path / "shards" / "train").rglob("*.bin"))
+    val_bins = sorted((tmp_path / "shards" / "val").rglob("*.bin"))
+    assert train_bins and val_bins
+    assert not set(train_bins) & set(val_bins)
+
+    train_ds = ShardedEEGDataset(tmp_path, split="train", verify=True)
+    assert {train_ds.row(i)["canonical_subject_id"] for i in range(len(train_ds))} == {
+        "tuh_tueg:sep_train"
+    }
+
+    # Offline corpora are generation 0: filter matches all / none.
+    assert len(
+        ShardedEEGDataset(tmp_path, split="train", verify=True, generation=0)
+    ) == len(train_ds)
+    assert (
+        len(ShardedEEGDataset(tmp_path, split="train", verify=True, generation=1)) == 0
+    )
+
+
+def test_deep_verify_catches_payload_bitflip(tmp_path):
+    """Cheap verify trusts sizes; deep verify re-hashes payloads and catches flips."""
+    cfg = PreprocessConfig(target_sfreq=256.0, window_seconds=5.0)
+    with ShardWriter(tmp_path, config=cfg) as writer:
+        writer.add_record(
+            _make_clean_eeg(19, duration_sec=15.0, sfreq=256.0, seed=50),
+            CH19,
+            sfreq=256.0,
+            dataset_id="tuh_tueg",
+            subject_id="flip_1",
+            split="train",
+        )
+
+    bin_path = next((tmp_path / "shards" / "train").rglob("*.bin"))
+    data = bytearray(bin_path.read_bytes())
+    data[0] ^= 0xFF  # flip one payload bit: size unchanged, hash diverges
+    bin_path.write_bytes(bytes(data))
+
+    verify_shard_corpus(tmp_path)  # cheap verify passes: size still matches
+    with pytest.raises(ValueError, match="payload SHA-256 mismatch"):
+        verify_shard_corpus(tmp_path, deep=True)
+
+
+def test_empty_corpus_finalizes_and_verifies(tmp_path):
+    """A corpus with zero windows still finalizes, verifies, and loads empty."""
+    cfg = PreprocessConfig(target_sfreq=256.0, window_seconds=5.0)
+    with ShardWriter(tmp_path, config=cfg) as writer:
+        written = writer.add_record(
+            _make_clean_eeg(19, duration_sec=3.0, sfreq=256.0, seed=60),  # too short
+            CH19,
+            sfreq=256.0,
+            dataset_id="tuh_tueg",
+            subject_id="short_1",
+            split="train",
+        )
+        assert written == 0
+
+    meta = verify_shard_corpus(tmp_path)
+    assert meta["counts"]["windows"] == 0
+    ds = ShardedEEGDataset(tmp_path, split="train", verify=True)
+    assert len(ds) == 0
+    sampler = DistributedChannelBucketSampler(
+        ds, bucket_batch_sizes=2, world_size=1, rank=0
+    )
+    assert list(sampler) == []
+
+
+def test_sampler_epoch_memory_layout(tmp_path):
+    """Epoch plan stores pools + batch metas lazily instead of per-batch Python lists."""
+    cfg = PreprocessConfig(target_sfreq=256.0, window_seconds=5.0)
+    with ShardWriter(tmp_path, config=cfg) as writer:
+        writer.add_record(
+            _make_clean_eeg(19, duration_sec=60.0, sfreq=256.0, seed=70),
+            CH19,
+            sfreq=256.0,
+            dataset_id="tuh_tueg",
+            subject_id="mem_1",
+            split="train",
+        )
+    ds = ShardedEEGDataset(tmp_path, split="train", verify=True)
+    sampler = DistributedChannelBucketSampler(
+        ds, bucket_batch_sizes=2, world_size=1, rank=0, seed=7
+    )
+    assert len(sampler) > 0
+    import numpy as np
+
+    assert all(isinstance(pool, np.ndarray) for pool in sampler._pools.values())
+    assert sampler._pools[0].dtype == np.int32
+    assert sampler._batch_meta.ndim == 2 and sampler._batch_meta.shape[1] == 3
+    batches = list(sampler)
+    assert batches
+    assert all(len(b) == 2 for b in batches)
+    # Re-iteration must reproduce identical batches (cache hit, same epoch).
+    assert list(sampler) == batches
+    # Epoch advancement reshuffles deterministically.
+    sampler.set_epoch(1)
+    sampler.set_step_offset(0)
+    assert len(list(sampler)) == len(batches)

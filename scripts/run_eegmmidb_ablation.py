@@ -725,13 +725,15 @@ def build_eegmmidb_corpus(
             except Exception as exc:
                 print(f"  [warn] S{subj:03d} R{run_idx:02d} skipped: {exc}")
 
-    meta = writer.finalize()
-    meta["corpus_fingerprint"] = expected_fingerprint
-    meta["split_subjects"] = {
-        "train": sorted(int(value) for value in train_subjects),
-        "val": sorted(int(value) for value in val_subjects),
-    }
-    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    meta = writer.finalize(
+        extra={
+            "corpus_fingerprint": expected_fingerprint,
+            "split_subjects": {
+                "train": sorted(int(value) for value in train_subjects),
+                "val": sorted(int(value) for value in val_subjects),
+            },
+        }
+    )
     verify_shard_corpus(corpus_dir)
     print(f"[corpus] Finalized {total_windows} windows ({meta.get('counts', {})})")
     return meta

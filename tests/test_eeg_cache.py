@@ -1,0 +1,592 @@
+"""Tests for the rolling shard cache (step 2 of streaming pretraining).
+
+Covers verify-once admission, quota eviction ordering, generation-boundary
+retirement safety, view materialization, the memmap LRU in ShardedEEGDataset,
+and a scaled rolling simulation plus a sparse-file 50 GiB quota validation.
+"""
+
+import json
+import os
+import pickle
+
+import numpy as np
+import pytest
+import torch
+
+from neobert.eeg.cache import CachePressureError, ShardCache
+from neobert.eeg.preprocess import PreprocessConfig
+from neobert.eeg.shards import (
+    SPLIT_TO_ID,
+    ShardWriter,
+    ShardedEEGDataset,
+    DistributedChannelBucketSampler,
+    verify_shard_corpus,
+)
+from neobert.eeg.data import CHANNEL_3D_POSITIONS
+
+ALL_NAMES = list(CHANNEL_3D_POSITIONS.keys())
+CH19 = ALL_NAMES[:19]
+CH64 = ALL_NAMES[:64]
+
+
+def _make_clean_eeg(
+    n_channels: int,
+    duration_sec: float = 15.0,
+    sfreq: float = 256.0,
+    seed: int = 0,
+    amplitude_uv: float = 25.0,
+) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    n_samples = int(round(duration_sec * sfreq))
+    t = np.arange(n_samples, dtype=np.float64) / sfreq
+    phases = rng.uniform(0.0, 2.0 * np.pi, size=(n_channels, 1))
+    alpha = amplitude_uv * np.sin(2.0 * np.pi * 10.0 * t[None, :] + phases)
+    beta = 0.4 * amplitude_uv * np.sin(2.0 * np.pi * 20.0 * t[None, :] + 2.0 * phases)
+    noise = rng.normal(0.0, 5.0, size=(n_channels, n_samples))
+    return (alpha + beta + noise).astype(np.float32)
+
+
+
+def _build_generation(
+    root, generation, *, n_records=3, with_val=False, seed=0, max_shard_bytes=None
+):
+    """Write one small generation corpus and return everything admit() needs."""
+    cfg = PreprocessConfig(target_sfreq=256.0, window_seconds=5.0)
+    # Globally unique recording/window ids per generation, as the producer does.
+    base = 900_000 if with_val else generation * 10_000
+    kwargs = dict(
+        config=cfg,
+        generation=generation,
+        manifest_format="parquet",
+        recording_id_start=base,
+        window_uid_start=base,
+    )
+    if max_shard_bytes:
+        kwargs["max_shard_bytes"] = max_shard_bytes
+    split = "val" if with_val else "train"
+    ds_id = "val_src" if with_val else f"gen{generation}_src"
+    with ShardWriter(root, **kwargs) as writer:
+        for r in range(n_records):
+            writer.add_record(
+                _make_clean_eeg(19, duration_sec=15.0, sfreq=256.0, seed=seed * 100 + r),
+                CH19,
+                sfreq=256.0,
+                dataset_id=ds_id,
+                subject_id=f"g{generation}_s{r}" if not with_val else f"val_s{r}",
+                split=split,
+            )
+    meta = json.loads((root / "build_meta.json").read_text())
+    index_rows = []
+    import pyarrow.parquet as pq
+
+    for row in pq.read_table(root / meta["shard_index_file"]).to_pylist():
+        index_rows.append(row)
+    recordings = pq.read_table(root / meta["recordings_file"]).to_pylist()
+    subjects = [
+        f"{ds_id}:{'val' if with_val else 'g' + str(generation)}_s{r}"
+        for r in range(n_records)
+    ]
+    config = {
+        "target_sfreq": meta["target_sfreq"],
+        "window_seconds": meta["window_seconds"],
+        "window_samples": meta["window_samples"],
+        "max_abs_uv": meta["max_abs_uv"],
+    }
+    return {
+        "root": root,
+        "index_rows": index_rows,
+        "recordings": recordings,
+        "subjects": subjects,
+        "config": config,
+    }
+
+
+def _admit_generation(cache, gen_info):
+    results = []
+    for row in gen_info["index_rows"]:
+        results.append(
+            cache.admit(
+                row,
+                payload_src=gen_info["root"] / row["shard_relpath"],
+                manifest_src=gen_info["root"] / row["manifest_relpath"],
+            )
+        )
+    return results
+
+
+def _register(cache, generation, gen_info):
+    cache.register_metadata(
+        generation,
+        recordings_rows=gen_info["recordings"],
+        subjects=gen_info["subjects"],
+        config=gen_info["config"],
+        shard_relpaths=[r["shard_relpath"] for r in gen_info["index_rows"]],
+    )
+
+
+@pytest.fixture()
+def gen0(tmp_path):
+    return _build_generation(tmp_path / "gen0", 0, n_records=3, seed=1)
+
+
+@pytest.fixture()
+def valgen(tmp_path):
+    return _build_generation(tmp_path / "valgen", 0, n_records=2, with_val=True, seed=90)
+
+
+def test_admit_verify_once(tmp_path, gen0):
+    cache = ShardCache(tmp_path / "cache", quota_bytes=10 * 1024**2)
+    row = gen0["index_rows"][0]
+    payload = gen0["root"] / row["shard_relpath"]
+    manifest = gen0["root"] / row["manifest_relpath"]
+
+    import neobert.eeg.cache as cache_mod
+
+    calls = {"n": 0}
+    real = cache_mod._sha256_file
+
+    def counting(path):
+        calls["n"] += 1
+        return real(path)
+
+    cache_mod._sha256_file = counting
+    try:
+        first = cache.admit(row, payload, manifest)
+        hashes_first = calls["n"]
+        assert first.hash_performed
+        assert hashes_first == 2  # payload + manifest, exactly once each
+
+        second = cache.admit(row, payload, manifest)
+        assert second.already_present
+        assert not second.hash_performed
+        assert calls["n"] == hashes_first  # verify-once: no re-hashing
+    finally:
+        cache_mod._sha256_file = real
+
+    # Corrupted re-admission under the same name is a contract violation.
+    bad_row = dict(row, payload_sha256="0" * 64)
+    cache.db.execute("DELETE FROM shards WHERE shard_relpath = ?", (row["shard_relpath"],))
+    cache.db.commit()
+    with pytest.raises(ValueError, match="payload SHA-256 mismatch"):
+        cache.admit(bad_row, payload, manifest)
+    cache.close()
+
+
+def test_admit_rejects_size_mismatch(tmp_path, gen0):
+    cache = ShardCache(tmp_path / "cache", quota_bytes=10 * 1024**2)
+    row = dict(gen0["index_rows"][0], size_bytes=123)
+    with pytest.raises(ValueError, match="size mismatch"):
+        cache.admit(
+            row,
+            gen0["root"] / row["shard_relpath"],
+            gen0["root"] / row["manifest_relpath"],
+        )
+    cache.close()
+
+
+def test_quota_eviction_order_and_protection(tmp_path):
+    """Only older prefetch evicts, never the in-flight generation, val, or active."""
+    gens = {
+        g: _build_generation(tmp_path / f"gen{g}", g, n_records=2, seed=10 + g)
+        for g in (1, 2, 3)
+    }
+    val = _build_generation(tmp_path / "val", 0, n_records=1, with_val=True, seed=99)
+
+    gen_bytes = {
+        g: sum(int(r["size_bytes"]) for r in gens[g]["index_rows"]) for g in gens
+    }
+    val_bytes = sum(int(r["size_bytes"]) for r in val["index_rows"])
+    # Fits val + active gen1 + prefetch gen2 + prefetch gen3 fully.
+    quota = val_bytes + gen_bytes[1] + gen_bytes[2] + gen_bytes[3] + 1
+    cache = ShardCache(tmp_path / "cache", quota_bytes=quota)
+
+    cache.register_metadata(-1, val["recordings"], val["subjects"], val["config"], shard_relpaths=[r["shard_relpath"] for r in val["index_rows"]])
+    for g in gens:
+        _register(cache, g, gens[g])
+
+    _admit_generation(cache, val)
+    _admit_generation(cache, gens[1])
+    cache.advance_generation(1)
+    # Prefetch gen2 fully, then shrink the quota so gen3 prefetch must evict.
+    _admit_generation(cache, gens[2])
+    cache.quota_bytes = val_bytes + gen_bytes[1] + gen_bytes[3] + 1
+
+    results = _admit_generation(cache, gens[3])
+    evicted = [rel for r in results for rel in r.evicted]
+    assert evicted, "expected eviction under quota pressure"
+
+    gen2_names = {r["shard_relpath"] for r in gens[2]["index_rows"]}
+    gen3_names = {r["shard_relpath"] for r in gens[3]["index_rows"]}
+    # Victims come only from the older prefetch generation, never gen3 itself.
+    assert set(evicted) <= gen2_names
+    assert not (set(evicted) & gen3_names)
+
+    resident = {r["shard_relpath"] for r in cache.resident_rows()}
+    # The in-flight generation completed in full; active and val are intact.
+    assert gen3_names <= resident
+    assert {r["shard_relpath"] for r in gens[1]["index_rows"]} <= resident
+    assert {r["shard_relpath"] for r in val["index_rows"]} <= resident
+    assert cache.usage_bytes() <= quota
+    cache.close()
+
+
+def test_cache_pressure_error_when_only_protected_remains(tmp_path):
+    gen = _build_generation(tmp_path / "gen", 0, n_records=4, seed=7)
+    val = _build_generation(tmp_path / "val", 0, n_records=1, with_val=True, seed=98)
+    gen_bytes = sum(int(r["size_bytes"]) for r in gen["index_rows"])
+    val_bytes = sum(int(r["size_bytes"]) for r in val["index_rows"])
+
+    cache = ShardCache(tmp_path / "cache", quota_bytes=gen_bytes)
+    _register(cache, 0, gen)
+    _admit_generation(cache, gen)  # gen0 == current generation: protected
+    cache.register_metadata(-1, val["recordings"], val["subjects"], val["config"], shard_relpaths=[r["shard_relpath"] for r in val["index_rows"]])
+
+    with pytest.raises(CachePressureError):
+        _admit_generation(cache, val)
+    cache.close()
+
+
+def test_advance_generation_view_is_training_ready(tmp_path, gen0, valgen):
+    gen1 = _build_generation(tmp_path / "gen1", 1, n_records=3, seed=5)
+    cache = ShardCache(tmp_path / "cache", quota_bytes=50 * 1024**2)
+    cache.register_metadata(-1, valgen["recordings"], valgen["subjects"], valgen["config"], shard_relpaths=[r["shard_relpath"] for r in valgen["index_rows"]])
+    _register(cache, 0, gen0)
+    _register(cache, 1, gen1)
+    _admit_generation(cache, valgen)
+    _admit_generation(cache, gen0)
+
+    view = cache.advance_generation(0)
+    meta = verify_shard_corpus(view)
+    assert meta["counts"]["by_split"]["train"] > 0
+    assert meta["counts"]["by_split"]["val"] > 0
+
+    ds = ShardedEEGDataset(view, split="train", verify=True)
+    assert len(ds) == 9  # 3 records x 3 windows
+    sample = ds[0]
+    assert torch.isfinite(sample["patches"]).all()
+
+    # Deep verify passes because the view hardlinks verified inodes.
+    verify_shard_corpus(view, deep=True)
+
+    # Prefetch gen1, then advance: gen0 payloads leave the store, but the
+    # already-published gen0 view stays fully readable (generation-boundary
+    # safety for a sampling cycle still in flight).
+    _admit_generation(cache, gen1)
+    cache.advance_generation(1)
+    resident = {r["shard_relpath"] for r in cache.resident_rows()}
+    assert {r["shard_relpath"] for r in gen1["index_rows"]} <= resident
+    assert not ({r["shard_relpath"] for r in gen0["index_rows"]} & resident)
+
+    # The old view directory contents remain complete even though the payloads
+    # were unlinked from the store: hardlinked inodes keep them alive.
+    old_view_dir = cache.root_dir / "view_gen0"
+    assert old_view_dir.is_dir()
+    verify_shard_corpus(old_view_dir, deep=True)
+    ds_old = ShardedEEGDataset(old_view_dir, split="train", verify=False)
+    assert len(ds_old) == 9
+    assert torch.isfinite(ds_old[3]["patches"]).all()
+
+    # The new view exposes only gen1 train + val.
+    ds_new = ShardedEEGDataset(view, split="train", verify=True)
+    subjects = {ds_new.row(i)["canonical_subject_id"] for i in range(len(ds_new))}
+    assert subjects == set(gen1["subjects"])
+    cache.close()
+
+
+def test_view_passes_train_val_overlap_guard(tmp_path, gen0, valgen):
+    """Producer metadata with a train/val subject overlap must fail view publication."""
+    cache = ShardCache(tmp_path / "cache", quota_bytes=50 * 1024**2)
+    bad_subjects = list(valgen["subjects"])  # val subjects claimed as train
+    cache.register_metadata(-1, valgen["recordings"], valgen["subjects"], valgen["config"], shard_relpaths=[r["shard_relpath"] for r in valgen["index_rows"]])
+    cache.register_metadata(0, gen0["recordings"], bad_subjects, gen0["config"])
+    _admit_generation(cache, valgen)
+    _admit_generation(cache, gen0)
+    with pytest.raises(ValueError, match="overlap"):
+        cache.advance_generation(0)
+    cache.close()
+
+
+def test_rolling_simulation_scaled(tmp_path):
+    """Scaled rolling pretraining simulation: quota enforced at every step.
+
+    Mirrors the real loop: gen k trains while gen k+1 prefetches; at the cycle
+    boundary the generation advances and the old one retires.  Asserts quota,
+    view integrity and sampling correctness after each advance.
+    """
+    n_gens = 4
+    gens = {
+        g: _build_generation(
+            tmp_path / f"gen{g}", g, n_records=2, seed=20 + g, max_shard_bytes=60_000
+        )
+        for g in range(n_gens)
+    }
+    val = _build_generation(tmp_path / "val", 0, n_records=1, with_val=True, seed=97)
+    gen_bytes = {
+        g: sum(int(r["size_bytes"]) for r in gens[g]["index_rows"]) for g in gens
+    }
+    val_bytes = sum(int(r["size_bytes"]) for r in val["index_rows"])
+    quota = val_bytes + max(gen_bytes.values()) * 2 + 1
+
+    cache = ShardCache(tmp_path / "cache", quota_bytes=quota)
+    cache.register_metadata(-1, val["recordings"], val["subjects"], val["config"], shard_relpaths=[r["shard_relpath"] for r in val["index_rows"]])
+    for g in range(n_gens):
+        _register(cache, g, gens[g])
+    _admit_generation(cache, val)
+    _admit_generation(cache, gens[0])
+    view = cache.advance_generation(0)
+    assert cache.usage_bytes() <= quota
+
+    for gen in range(1, n_gens):
+        # Prefetch next generation while the current one "trains".
+        results = _admit_generation(cache, gens[gen])
+        assert cache.usage_bytes() <= quota, f"quota exceeded after admitting gen{gen}"
+
+        # Train one epoch on the current view before advancing.
+        ds = ShardedEEGDataset(view, split="train", verify=True)
+        sampler = DistributedChannelBucketSampler(
+            ds, bucket_batch_sizes=2, world_size=1, rank=0, seed=gen
+        )
+        seen = 0
+        for batch in sampler:
+            for sample in (ds[i] for i in batch):
+                assert torch.isfinite(sample["patches"]).all()
+                seen += 1
+        assert seen > 0
+
+        view = cache.advance_generation(gen)
+        assert cache.usage_bytes() <= quota, f"quota exceeded after advancing to gen{gen}"
+        verify_shard_corpus(view, deep=True)
+        ds = ShardedEEGDataset(view, split="train", verify=True)
+        subjects = {ds.row(i)["canonical_subject_id"] for i in range(len(ds))}
+        assert subjects == set(gens[gen]["subjects"])
+    cache.close()
+
+
+def test_memmap_lru_bounded_and_correct(tmp_path):
+    """The dataset never holds more than memmap_capacity open shard maps."""
+    cfg = PreprocessConfig(target_sfreq=256.0, window_seconds=5.0)
+    corpus = tmp_path / "corpus"
+    with ShardWriter(corpus, config=cfg, max_shard_bytes=20_000) as writer:
+        writer.add_record(
+            _make_clean_eeg(19, duration_sec=60.0, sfreq=256.0, seed=42),
+            CH19,
+            sfreq=256.0,
+            dataset_id="src",
+            subject_id="s0",
+            split="train",
+        )
+    ds = ShardedEEGDataset(corpus, split="train", verify=True, memmap_capacity=2)
+    n_shards = len(ds._shard_relpaths)
+    assert n_shards >= 3, f"need >=3 shards for LRU pressure, got {n_shards}"
+
+    values = []
+    for i in range(len(ds)):
+        sample = ds[i]
+        values.append(sample["patches"].sum().item())
+    assert len(ds._memmaps) <= 2, f"LRU holds {len(ds._memmaps)} memmaps"
+
+    # Re-read after eviction: values must be identical (no stale view reuse).
+    for i in range(len(ds)):
+        assert ds[i]["patches"].sum().item() == pytest.approx(values[i], rel=1e-4)
+
+    # Pickle roundtrip resets the LRU but preserves capacity.
+    ds2 = pickle.loads(pickle.dumps(ds))
+    assert ds2.memmap_capacity == 2
+    assert len(ds2._memmaps) == 0
+    assert ds2[0]["patches"].sum().item() == pytest.approx(values[0], rel=1e-4)
+
+
+def test_shard_target_hours_rotation(tmp_path):
+    """shard_target_hours sizes rotation by wall-clock hours per bucket."""
+    cfg = PreprocessConfig(target_sfreq=256.0, window_seconds=5.0)
+    corpus = tmp_path / "corpus"
+    # B0: padded to 24ch -> 24 * 256 * 2 * 3600 = 44.2 MB/h cap.
+    # A 5s window is 19*1280*2 = 48.6 KB; target 1 window-hour ~ 48.6/44.2M h
+    # puts the cap near one window, so 12 windows must rotate heavily.
+    one_window_hours = (19 * 1280 * 2) / (24 * 256 * 2 * 3600)
+    with ShardWriter(corpus, config=cfg, shard_target_hours=one_window_hours * 2) as writer:
+        writer.add_record(
+            _make_clean_eeg(19, duration_sec=60.0, sfreq=256.0, seed=43),
+            CH19,
+            sfreq=256.0,
+            dataset_id="src",
+            subject_id="s0",
+            split="train",
+        )
+    shards = sorted((corpus / "shards" / "train").rglob("B0_*.bin"))
+    assert len(shards) >= 2
+
+    # A tiny target must never drop windows: cap floors at one window.
+    corpus2 = tmp_path / "corpus2"
+    with ShardWriter(corpus2, config=cfg, shard_target_hours=1e-6) as writer:
+        written = writer.add_record(
+            _make_clean_eeg(19, duration_sec=10.0, sfreq=256.0, seed=44),
+            CH19,
+            sfreq=256.0,
+            dataset_id="src",
+            subject_id="s0",
+            split="train",
+        )
+        assert written == 2
+    verify_shard_corpus(corpus2)
+
+
+@pytest.mark.parametrize("quota_gib", [50])
+def test_sparse_scale_quota_validation(tmp_path, quota_gib):
+    """50 GiB-quota rolling validation with sparse payloads (no real network/disk).
+
+    Logical sizes are real (st_size counts full length); physical usage stays
+    near zero.  Hashing is skipped for sparse zero-content shards — the hash
+    code path is proven by the scaled tests above; what this validates is
+    quota accounting, eviction ordering and retirement at production scale.
+    """
+    quota = quota_gib * 1024**3
+    shard_bytes = 500 * 1024**2  # 500 MiB per shard, B2-scale
+    gen_shard_count = 6  # 3 GiB per generation
+    n_gens = 8
+    rows_per_shard = 1000
+
+    def make_sparse_gen(gen):
+        src_dir = tmp_path / f"src_gen{gen}"
+        rows = []
+        for s in range(gen_shard_count):
+            rel = f"shards/train/g{gen:04d}/B2_{s:05d}.bin"
+            path = src_dir / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "wb") as f:
+                f.truncate(shard_bytes)
+            mrel = f"manifests/train/g{gen:04d}/B2_{s:05d}.jsonl"
+            mpath = src_dir / mrel
+            mpath.parent.mkdir(parents=True, exist_ok=True)
+            mpath.write_text("{}\n" * rows_per_shard)
+            rows.append(
+                {
+                    "shard_relpath": rel,
+                    "split": SPLIT_TO_ID["train"],
+                    "channel_bucket": 2,
+                    "n_rows": rows_per_shard,
+                    "size_bytes": shard_bytes,
+                    "payload_sha256": f"sparse{gen}_{s}",
+                    "manifest_relpath": mrel,
+                    "manifest_size": mpath.stat().st_size,
+                    "manifest_sha256": f"msparse{gen}_{s}",
+                    "generation": gen,
+                }
+            )
+        return src_dir, rows
+
+    def make_val():
+        src_dir = tmp_path / "src_val"
+        rel = "shards/val/g0000/B0_00000.bin"
+        path = src_dir / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "wb") as f:
+            f.truncate(shard_bytes)
+        mrel = "manifests/val/g0000/B0_00000.jsonl"
+        mpath = src_dir / mrel
+        mpath.parent.mkdir(parents=True, exist_ok=True)
+        mpath.write_text("{}\n" * rows_per_shard)
+        row = {
+            "shard_relpath": rel,
+            "split": SPLIT_TO_ID["val"],
+            "channel_bucket": 0,
+            "n_rows": rows_per_shard,
+            "size_bytes": shard_bytes,
+            "payload_sha256": "sparseval",
+            "manifest_relpath": mrel,
+            "manifest_size": mpath.stat().st_size,
+            "manifest_sha256": "msparseval",
+            "generation": 0,
+        }
+        return src_dir, [row]
+
+    cache = ShardCache(
+        tmp_path / "cache",
+        quota_bytes=quota,
+        verify_hashes=False,
+        install_mode="link",
+    )
+    val_dir, val_rows = make_val()
+    cache.register_metadata(-1, [], ["val:s0"], {"target_sfreq": 256.0, "window_seconds": 5.0,
+                                                 "window_samples": 1280, "max_abs_uv": 500.0})
+    for row in val_rows:
+        cache.admit(row, val_dir / row["shard_relpath"], val_dir / row["manifest_relpath"])
+
+    for gen in range(n_gens):
+        src_dir, rows = make_sparse_gen(gen)
+        cache.register_metadata(
+            gen, [], [f"g{gen}:s{s}" for s in range(3)],
+            {"target_sfreq": 256.0, "window_seconds": 5.0, "window_samples": 1280, "max_abs_uv": 500.0},
+        )
+        for row in rows:
+            cache.admit(row, src_dir / row["shard_relpath"], src_dir / row["manifest_relpath"])
+        stats = cache.stats()
+        assert stats["usage_bytes"] <= quota, (
+            f"quota exceeded at gen{gen}: {stats['usage_bytes'] / 2**30:.2f} GiB"
+        )
+        cache.advance_generation(gen)
+        assert cache.usage_bytes() <= quota
+        # Active generation must be fully resident after advancing.
+        resident = {r["shard_relpath"] for r in cache.resident_rows()}
+        active = {r["shard_relpath"] for r in rows}
+        missing = active - resident
+        gen_size = gen_shard_count * shard_bytes
+        if gen_size + shard_bytes <= quota:
+            # With val + one full generation comfortably inside the quota the
+            # active generation must survive complete.
+            assert not missing, f"active gen{gen} lost shards: {sorted(missing)[:3]}"
+
+    # Physical disk usage stays near zero: the simulation is truly sparse.
+    physical = 0
+    for dirpath, _dirnames, filenames in os.walk(cache.store_dir):
+        for name in filenames:
+            if name.endswith(".bin"):
+                physical += os.stat(os.path.join(dirpath, name)).st_blocks * 512
+    assert physical < 64 * 1024**2, f"sparse simulation is not sparse: {physical / 2**20:.1f} MiB"
+    cache.close()
+
+
+def test_restart_persistence_and_reconcile(tmp_path, gen0):
+    """SQLite state survives restart: re-admission never re-hashes; missing
+    files after a crash are reconciled to 'evicted' rather than trusted."""
+    cache_dir = tmp_path / "cache"
+    cache = ShardCache(cache_dir, quota_bytes=10 * 1024**2)
+    _admit_generation(cache, gen0)
+    cache.close()
+
+    import neobert.eeg.cache as cache_mod
+
+    calls = {"n": 0}
+    real = cache_mod._sha256_file
+
+    def counting(path):
+        calls["n"] += 1
+        return real(path)
+
+    cache_mod._sha256_file = counting
+    try:
+        cache2 = ShardCache(cache_dir, quota_bytes=10 * 1024**2)
+        results = _admit_generation(cache2, gen0)
+        assert all(r.already_present for r in results)
+        assert not any(r.hash_performed for r in results)
+        assert calls["n"] == 0, "verify-once must survive cache restart"
+    finally:
+        cache_mod._sha256_file = real
+
+    # Crash simulation: delete one payload behind the cache's back, then reopen.
+    victim = gen0["index_rows"][0]["shard_relpath"]
+    (cache2.store_dir / victim).unlink()
+    cache2.close()
+    cache3 = ShardCache(cache_dir, quota_bytes=10 * 1024**2)
+    resident = {r["shard_relpath"] for r in cache3.resident_rows()}
+    assert victim not in resident, "reconcile must not trust missing payloads"
+    # Re-admission of the lost shard re-verifies and restores it.
+    row = gen0["index_rows"][0]
+    result = cache3.admit(
+        row,
+        gen0["root"] / row["shard_relpath"],
+        gen0["root"] / row["manifest_relpath"],
+    )
+    assert not result.already_present
+    assert victim in {r["shard_relpath"] for r in cache3.resident_rows()}
+    cache3.close()

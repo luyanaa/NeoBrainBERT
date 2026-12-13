@@ -84,6 +84,7 @@ from .probe import (
     pool_features,
 )
 from .rope import AxisRoPE, apply_rotary
+from .cache import CachePressureError, ShardCache
 from .shards import (
     ID_TO_SPLIT,
     SPLIT_TO_ID,
@@ -148,6 +149,8 @@ __all__ = [
     "SPLIT_TO_ID",
     "ID_TO_SPLIT",
     "ShardWriter",
+    "ShardCache",
+    "CachePressureError",
     "verify_shard_corpus",
     "ShardedEEGDataset",
     "DistributedChannelBucketSampler",
