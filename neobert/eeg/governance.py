@@ -124,3 +124,25 @@ class CorpusGovernancePolicy:
             "heldout_subject_ids": self.subjects,
             "skip_heldout": self.skip_heldout,
         }
+
+    def fingerprint(self) -> str:
+        """One immutable content hash of everything the policy decides.
+
+        Offline ingest, the streaming producer, acquisition catalogs and
+        published corpus snapshots must agree on the *same* governance; the
+        fingerprint travels in ingest reports and corpus metadata so a drift
+        between writer paths is detectable instead of silent (P0-4).
+        """
+        import json as _json
+
+        payload = _json.dumps(
+            {
+                "datasets": sorted(self.datasets),
+                "subjects": sorted(self.subjects),
+                "aliases": sorted(self.aliases.items()),
+                "skip_heldout": bool(self.skip_heldout),
+                "val_fraction": float(self.val_fraction),
+            },
+            sort_keys=True,
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()

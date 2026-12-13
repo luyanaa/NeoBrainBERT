@@ -353,3 +353,62 @@ def test_build_corpus_fieldtrip_end_to_end(tmp_path):
     assert sample["coords"].shape[-1] == 4
     assert sample["valid"].shape == sample["coords"].shape[:2]
     verify_shard_corpus(tmp_path / "corpus")
+
+def test_build_corpus_alias_identity_and_fingerprint(tmp_path):
+    """P0-4r: offline ingest routes identity through the campaign policy —
+    an alias-collapsed subject must appear under its canonical id in the
+    recordings manifest and split lists, and the governance fingerprint
+    must land in splits.json and the ingest report."""
+    from neobert.eeg.governance import CorpusGovernancePolicy
+
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    _write_fieldtrip(source_dir / "sub-01.mat")
+    _write_fieldtrip(source_dir / "sub-02.mat")
+
+    config = {
+        "corpus": {
+            "root_dir": str(tmp_path / "corpus"),
+            "manifest_format": "jsonl",
+            "skip_heldout": True,
+            # sub-02 is the same patient as sub-01 under a second id.
+            "subject_alias_groups": [["ft:sub-01", "ft:sub-02"]],
+            "constraints": {"min_channels": 4, "min_sfreq": 10, "min_record_seconds": 2},
+            "preprocess": {
+                "target_sfreq": 64,
+                "bandpass": [1, 20],
+                "window_seconds": 2,
+                "min_valid_channels": 1,
+                "max_abs_uv": 1000,
+            },
+        },
+        "sources": [
+            {
+                "name": "fieldtrip",
+                "kind": "fieldtrip",
+                "dataset_id": "ft",
+                "paths": [str(source_dir)],
+                "suffixes": [".mat"],
+                "split": "train",
+                "units": "uV",
+            }
+        ],
+    }
+    report = build_corpus(config)
+    assert report["status"] == "ok"
+
+    policy = CorpusGovernancePolicy(
+        subject_alias_groups=[["ft:sub-01", "ft:sub-02"]],
+    )
+    splits = json.loads((tmp_path / "corpus" / "splits.json").read_text())
+    assert splits["governance_fingerprint"] == policy.fingerprint()
+    assert report["governance_fingerprint"] == policy.fingerprint()
+    assert "ft:sub-02" not in splits["train_subjects"]
+    assert "ft:sub-01" in splits["train_subjects"]
+    recordings = [
+        json.loads(line)
+        for line in (tmp_path / "corpus" / "recordings.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    assert {rec["canonical_subject_id"] for rec in recordings} == {"ft:sub-01"}
+    verify_shard_corpus(tmp_path / "corpus")

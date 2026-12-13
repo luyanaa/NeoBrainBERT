@@ -425,6 +425,7 @@ def _resolve_split(
     record: SourceRecord,
     spec: Any,
     corpus: Any,
+    canonical: str | None = None,
 ) -> str:
     split = str(_get(spec, "split", "train")).strip().lower()
     val_subjects = {
@@ -434,7 +435,8 @@ def _resolve_split(
             + _as_list(_get(corpus, "val_subjects"))
         )
     }
-    canonical = _canonical_subject(record)
+    if canonical is None:
+        canonical = _canonical_subject(record)
     by_subject = bool(_get(spec, "split_by_subject", False)) or split in {
         "auto",
         "subject",
@@ -488,6 +490,7 @@ def ingest_records(
     max_records: int | None = None,
     preprocess: PreprocessConfig | None = None,
     device: str = "eeg",
+    policy: Any = None,
 ) -> dict[str, Any]:
     """Write records into ``writer`` with constraint gates and split assignment.
 
@@ -536,10 +539,20 @@ def ingest_records(
                 "windows": 0,
             }
             continue
-        split = _resolve_split(record, spec, corpus)
+        # Canonical identity comes from ONE definition (P0-4): when a
+        # governance policy is attached it decides — alias redirections then
+        # apply not just to split/heldout routing but to the identity the
+        # writer embeds in manifests and the budget ledger.  Without a policy
+        # the identity is the record's own canonical_subject_id fallback.
+        canonical = (
+            policy.canonical_subject(record) if policy is not None
+            else _canonical_subject(record)
+        )
+        split = _resolve_split(record, spec, corpus, canonical=canonical)
+
         heldout = (
             record.dataset_id.lower() in writer.heldout_datasets
-            or _canonical_subject(record) in writer.heldout_subject_ids
+            or canonical in writer.heldout_subject_ids
             or record.subject_id in writer.heldout_subject_ids
         )
         if heldout and split != "heldout_excluded":
@@ -578,7 +591,7 @@ def ingest_records(
                 split=split,
                 reference_type=record.reference_type,
                 coords=record.coords,
-                canonical_subject_id=record.canonical_subject_id,
+                canonical_subject_id=canonical,
             )
         except Exception as error:
             if _is_infra_error(error):
@@ -688,6 +701,19 @@ def build_corpus(
             "patient-level leakage is guaranteed. Configure the held-out patient "
             "list or keep skip_heldout: true."
         )
+    # One policy object owns canonical identity, heldout expansion and val
+    # assignment (P0-4): the writer receives exactly the same expanded sets,
+    # and ingest_records routes through the policy so alias redirections
+    # reach manifests and budgets — not just routing.
+    from .governance import CorpusGovernancePolicy
+
+    policy = CorpusGovernancePolicy(
+        heldout_datasets=configured_heldout,
+        heldout_subject_ids=heldout_subject_ids,
+        skip_heldout=skip_heldout,
+        val_fraction=float(_get(corpus, "val_fraction", 0.0) or 0.0),
+        subject_alias_groups=_get(corpus, "subject_alias_groups"),
+    )
     writer = ShardWriter(
         root_dir=root,
         config=preprocess,
@@ -697,6 +723,7 @@ def build_corpus(
         heldout_datasets=heldout_set,
         heldout_subject_ids=heldout_subjects,
         skip_heldout=skip_heldout,
+        governance_fingerprint=policy.fingerprint(),
     )
 
     report: dict[str, Any] = {
@@ -709,6 +736,8 @@ def build_corpus(
         "heldout_added": sorted(
             heldout_set - ({str(v) for v in configured_heldout} if configured_heldout else set())
         ),
+        "heldout_subject_ids_count": len(heldout_subjects),
+        "governance_fingerprint": policy.fingerprint(),
     }
     try:
         for spec in sources:
@@ -734,6 +763,7 @@ def build_corpus(
                     max_records=max_records,
                     preprocess=source_preprocess,
                     device=device,
+                    policy=policy,
                 )
             except Exception as error:
                 report["status"] = "partial"

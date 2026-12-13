@@ -400,3 +400,139 @@ def test_infra_error_is_fatal_despite_continue_on_error(tmp_path):
         f"{committed} keys committed although the generation never completed — "
         "exactly-once violated"
     )
+
+def test_alias_canonical_id_propagates_to_writer_and_budget(tmp_path):
+    """P0-4r: subject_alias_groups must collapse identities end-to-end —
+    writer manifests, recordings metadata and the usage ledger all key on
+    the alias-resolved canonical id, so one patient appearing under two ids
+    can never double-dip budgets or cross the train/val barrier."""
+    import json as _json
+
+    config = _budget_producer_config(
+        tmp_path,
+        1 / 60,  # 12 windows per subject budget
+        generation_target_hours=100.0,
+        val_target_hours=100.0,
+        # sub0001 is the same patient as sub0000 under a second id.
+        subject_alias_groups=[["synthetic:sub0000", "synthetic:sub0001"]],
+    )
+    _run_producer(config)
+
+    cache = ShardCache(tmp_path / "cache", quota_bytes=512 * 1024**2)
+    usage = cache.usage_totals()
+    rows = cache.db.execute(
+        "SELECT recordings_json, subjects_json FROM metadata ORDER BY generation"
+    ).fetchall()
+    cache.close()
+
+    canonical_in_records = set()
+    for recordings_json, subjects_json in rows:
+        for rec in _json.loads(recordings_json):
+            canonical_in_records.add(rec["canonical_subject_id"])
+        for subj in _json.loads(subjects_json):
+            canonical_in_records.add(subj)
+
+    # The redirected id must never appear anywhere: it IS sub0000.
+    assert "synthetic:sub0001" not in canonical_in_records
+    assert "synthetic:sub0001" not in usage
+    # Combined budget: sub0000 has 600 s = 120 windows of source data, but
+    # the merged identity must cap at the 12-window subject budget — not
+    # 12 for each alias.
+    merged = usage.get("synthetic:sub0000")
+    assert merged is not None, "canonical id missing from usage ledger"
+    total_dip = merged + usage.get("synthetic:sub0001", 0)
+    assert total_dip <= 12, (
+        f"alias identities double-dipped the budget: total {total_dip} windows "
+        "across one patient"
+    )
+
+
+def test_view_splits_json_carries_governance(tmp_path):
+    """P0-4r: a published view's splits.json must embed the campaign's
+    heldout lists and policy fingerprint — a downstream snapshot is auditable
+    without trusting the producing config."""
+    import json as _json
+
+    config = _budget_producer_config(
+        tmp_path,
+        1 / 60,
+        generation_target_hours=100.0,
+        val_target_hours=100.0,
+        heldout_subject_ids=["synthetic:sub0099"],
+    )
+    _run_producer(config)
+
+    cache = ShardCache(tmp_path / "cache", quota_bytes=512 * 1024**2)
+    generations = [
+        int(row[0])
+        for row in cache.db.execute(
+            "SELECT generation FROM metadata WHERE generation >= 0 ORDER BY generation"
+        ).fetchall()
+    ]
+    assert generations, "no train generation registered"
+    view = cache.advance_generation(generations[-1])
+    splits = _json.loads((view / "splits.json").read_text(encoding="utf-8"))
+    governance = cache.governance()
+    cache.close()
+
+    assert "synthetic:sub0099" in splits["heldout_subject_ids"]
+    assert splits["heldout_datasets"], "heldout dataset expansion lost in view"
+    assert splits["governance_fingerprint"] == governance["governance_fingerprint"]
+    assert len(splits["governance_fingerprint"]) == 64  # sha256 hex
+
+    # A producer restarted against the same cache under DIFFERENT governance
+    # must die at startup rather than mix regimes in one cache.
+    config2 = _budget_producer_config(
+        tmp_path,
+        1 / 60,
+        heldout_subject_ids=["synthetic:someone-else"],
+    )
+    with pytest.raises(ValueError, match="governance mismatch"):
+        Producer(config2)
+
+
+def test_heldout_subject_ids_file_loads_in_producer(tmp_path):
+    """P0-4r: the patient exclusion file must load in the streaming producer
+    exactly as in offline ingest — TUEG/TUH patient manifests only protect
+    the corpus if both writer paths read them.  A listed subject's records
+    must never enter any generation."""
+    import json as _json
+
+    ids_file = tmp_path / "heldout_patients.txt"
+    ids_file.write_text(
+        "# held-out patients, one canonical id per line\nsynthetic:sub0003\n",
+        encoding="utf-8",
+    )
+    config = _budget_producer_config(
+        tmp_path,
+        1 / 60,
+        generation_target_hours=100.0,
+        val_target_hours=100.0,
+        heldout_subject_ids_file=str(ids_file),
+    )
+    _run_producer(config)
+
+    cache = ShardCache(tmp_path / "cache", quota_bytes=512 * 1024**2)
+    rows = cache.db.execute(
+        "SELECT recordings_json FROM metadata ORDER BY generation"
+    ).fetchall()
+    governance = cache.governance()
+    cache.close()
+
+    canonical = set()
+    for (recordings_json,) in rows:
+        for rec in _json.loads(recordings_json):
+            canonical.add(rec["canonical_subject_id"])
+    assert "synthetic:sub0003" not in canonical, (
+        "heldout-file patient leaked into the corpus"
+    )
+    assert "synthetic:sub0003" in governance["heldout_subject_ids"]
+
+    # Missing file must be a hard config error, same as offline ingest.
+    config_bad = _budget_producer_config(
+        tmp_path, 1 / 60, heldout_subject_ids_file=str(tmp_path / "nope.txt"),
+    )
+    config_bad["stream"]["cache_dir"] = str(tmp_path / "cache2")
+    config_bad["stream"]["staging_dir"] = str(tmp_path / "staging2")
+    with pytest.raises(FileNotFoundError):
+        Producer(config_bad)

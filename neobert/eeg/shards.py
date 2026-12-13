@@ -259,6 +259,7 @@ class ShardWriter:
         compression_level: int = 3,
         delta_encode: bool = False,
         block_target_bytes: int = 256 * 1024,
+        governance_fingerprint: Optional[str] = None,
     ) -> None:
         if max_shard_bytes < _ALIGN_BYTES:
             raise ValueError("max_shard_bytes must be >= 64")
@@ -307,6 +308,9 @@ class ShardWriter:
             s.strip() for s in (heldout_subject_ids or ())
         )
         self.skip_heldout = bool(skip_heldout)
+        self.governance_fingerprint = (
+            None if governance_fingerprint is None else str(governance_fingerprint)
+        )
 
         # Keyed by (split_id, bucket): open shard state.
         self._shard_handles: Dict[Tuple[int, int], Any] = {}
@@ -834,6 +838,7 @@ class ShardWriter:
             "val_subjects": sorted(self._val_subjects),
             "heldout_datasets": sorted(self.heldout_datasets),
             "heldout_subject_ids": sorted(self.heldout_subject_ids),
+            "governance_fingerprint": self.governance_fingerprint,
         }
         splits_path.write_text(
             json.dumps(splits_payload, indent=2, sort_keys=True), encoding="utf-8"

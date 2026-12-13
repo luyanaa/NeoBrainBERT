@@ -230,12 +230,56 @@ class Producer:
         # expanded sets as a fail-closed second layer (P0-4).
         from .governance import CorpusGovernancePolicy
 
+        heldout_ids = set(str(v) for v in _as_list(_get(stream, "heldout_subject_ids")))
+        # Same contract as offline ingest (P0-4): the patient exclusion file
+        # must load identically in the streaming producer — TUEG/TUH patient
+        # manifests only protect the corpus if BOTH writer paths read them.
+        subject_file = _get(stream, "heldout_subject_ids_file")
+        if subject_file:
+            subject_path = Path(os.path.expandvars(str(subject_file))).expanduser()
+            if not subject_path.is_file():
+                raise FileNotFoundError(f"heldout_subject_ids_file not found: {subject_path}")
+            for line in subject_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    heldout_ids.add(line)
         self.policy = CorpusGovernancePolicy(
             heldout_datasets=_get(stream, "heldout_datasets"),
-            heldout_subject_ids=_as_list(_get(stream, "heldout_subject_ids")),
+            heldout_subject_ids=heldout_ids,
             skip_heldout=bool(_get(stream, "skip_heldout", True)),
             val_fraction=self.val_fraction,
             subject_alias_groups=_get(stream, "subject_alias_groups"),
+        )
+        # Same patient-leakage contract as offline ingest (P0-4): TUAB/TUEV
+        # are patient-level corpora — streaming them with skip_heldout
+        # disabled and no held-out patient list leaks evaluation patients
+        # into training.  One policy, one guard, both writer paths.
+        skip_heldout_cfg = bool(_get(stream, "skip_heldout", True))
+        tuh_names = {
+            str(_get(spec, "dataset_id", _get(spec, "name", ""))).lower()
+            for spec in _as_list(_get(config, "sources", []))
+            if bool(_get(spec, "enabled", True))
+        }
+        tuh_names = {name for name in tuh_names if name.startswith(("tuab", "tuev"))}
+        if tuh_names and not skip_heldout_cfg and not heldout_ids:
+            raise ValueError(
+                "TUH sources "
+                f"{sorted(tuh_names)} are enabled while skip_heldout is false, "
+                "but no heldout_subject_ids/heldout_subject_ids_file is configured: "
+                "patient-level leakage is guaranteed. Configure the held-out "
+                "patient list or keep skip_heldout: true."
+            )
+        # Publish the campaign governance identity into the cache: every view
+        # the consumer builds then embeds the exact exclusion lists and the
+        # policy fingerprint in splits.json (P0-4), and a producer restarted
+        # against a cache built under different governance dies at startup
+        # instead of silently mixing regimes.
+        self.cache.set_governance(
+            {
+                "heldout_datasets": sorted(self.policy.datasets),
+                "heldout_subject_ids": sorted(self.policy.subjects),
+                "governance_fingerprint": self.policy.fingerprint(),
+            }
         )
         # Byte-based generation cap (stream.generation_max_bytes): measured at
         # shard admission, so it is immune to channel-count estimation error.
@@ -342,6 +386,7 @@ class Producer:
             corpus={"continue_on_error": self.continue_on_error, "split_by_subject": True},
             constraints=self.constraints,
             report=None,
+            policy=self.policy,
         )
         outcomes = report.get("outcomes", {})
         if outcomes:

@@ -341,6 +341,38 @@ class ShardCache:
             (str(int(generation)),),
         )
 
+    def set_governance(self, governance: Mapping[str, Any]) -> None:
+        """Persist the campaign governance identity (P0-4).
+
+        The producer registers this once at startup; every published view
+        embeds it in ``splits.json`` so a downloaded corpus snapshot carries
+        the exact exclusion lists and policy fingerprint it was built with,
+        and any drift between offline ingest and streaming is detectable.
+        The value never changes within a campaign — rewriting it with a
+        different payload raises.
+        """
+        payload = json.dumps(dict(governance), sort_keys=True)
+        row = self.db.execute(
+            "SELECT value FROM cache_meta WHERE key = 'governance'"
+        ).fetchone()
+        if row is not None and row[0] != payload:
+            raise ValueError(
+                "governance mismatch: cache already registered a different "
+                "policy fingerprint — refuse to mix governance regimes in "
+                "one cache"
+            )
+        self.db.execute(
+            "INSERT OR IGNORE INTO cache_meta (key, value) VALUES ('governance', ?)",
+            (payload,),
+        )
+        self.db.commit()
+
+    def governance(self) -> Dict[str, Any]:
+        row = self.db.execute(
+            "SELECT value FROM cache_meta WHERE key = 'governance'"
+        ).fetchone()
+        return json.loads(row[0]) if row is not None else {}
+
     def usage_bytes(self) -> int:
         (total,) = self.db.execute(
             "SELECT COALESCE(SUM(size_bytes), 0) FROM shards WHERE state = 'resident'"
@@ -966,11 +998,18 @@ class ShardCache:
         _write_table(index_rows, index_path, fmt)
         _write_table(recordings_rows, recordings_path, fmt)
 
+        # Governance travels with the published view (P0-4): the exclusion
+        # lists and policy fingerprint are facts of the cache the producer
+        # registered, so a downstream snapshot can audit exactly which
+        # patients/benchmarks were held out instead of trusting an empty
+        # array.
+        governance = self.governance()
         splits_payload = {
             "train_subjects": sorted(train_subjects),
             "val_subjects": sorted(val_subjects),
-            "heldout_datasets": [],
-            "heldout_subject_ids": [],
+            "heldout_datasets": list(governance.get("heldout_datasets", [])),
+            "heldout_subject_ids": list(governance.get("heldout_subject_ids", [])),
+            "governance_fingerprint": governance.get("governance_fingerprint"),
         }
         splits_path = target / "splits.json"
         splits_path.write_text(
