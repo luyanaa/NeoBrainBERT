@@ -44,6 +44,12 @@ class _FilesHandler(BaseHTTPRequestHandler):
             return 404, b""
         return 200, target.read_bytes()
 
+    def do_HEAD(self):
+        status, body = self._payload(self.path.split("?")[0])
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+
     def do_GET(self):
         status, body = self._payload(self.path.split("?")[0])
         if status == 404:
@@ -217,6 +223,7 @@ def test_openneuro_index_pagination_and_etags(monkeypatch):
     assert entries[0]["relpath"] == "sub-01/eeg/a.edf"
     assert entries[0]["md5"] == "abc"
     assert entries[1]["md5"] is None  # multipart ETag cannot verify
+    assert entries[1]["etag"] == '"def-3"'
     assert len(calls) == 2 and calls[1]["ContinuationToken"] == "t2"
     assert calls[0]["Prefix"] == "ds004504/"
     # No credentials were configured anywhere — unsigned access only.
@@ -407,3 +414,209 @@ def test_prefetched_bundle_survives_later_skip(tmp_path, http_server):
         # The ingested bundle's raw files (and partials) were released; the
         # skipped one was never downloaded at all.
         assert not [p for p in (tmp_path / "raw").rglob("*") if p.is_file()]
+
+
+def _remote_fif_config(tmp_path, http_server, *, training=3, validation=0):
+    import mne
+    from neobert.eeg.governance import stable_val_assignment
+    from .test_eeg_streaming import _producer_config
+
+    base, remote = http_server
+    names = ["Fp1", "Fp2", "C3", "C4", "O1", "O2", "F3", "F4"]
+    data = np.random.default_rng(17).normal(0, 1e-5, (len(names), 256 * 24))
+    path = tmp_path / "sample_raw.fif"
+    mne.io.RawArray(data, mne.create_info(names, 256, "eeg"), verbose=False).save(path, verbose=False)
+    ids = []
+    for val, count in ((True, validation), (False, training)):
+        candidates = [str(i) for i in range(200) if stable_val_assignment(f"pilot:{i}", 0.1) == val]
+        ids.extend(candidates[:count])
+    payload = path.read_bytes()
+    _physionet_layout(remote, {f"{i}_raw.fif": payload for i in ids})
+    cfg = _producer_config(tmp_path, gen_hours=10, val_hours=10, ahead=5)
+    cfg["stream"].update(raw_quota_bytes=len(payload), constraints={"min_channels": 8},
+                         preprocess={"window_seconds": 4.0, "window_stride_seconds": 4.0})
+    cfg["sources"] = [{"name": "pilot", "subject_regex": r"^(\d+)_", "acquire": {
+        "kind": "physionet", "base_url": base, "project_path": "proj/1.0",
+        "mode": "streaming", "suffixes": [".fif"], "mirror_dir": str(tmp_path / "raw")}}]
+    return cfg, len(payload)
+
+
+@pytest.mark.parametrize("slots,high,expected", [(1, 1, 3), (2, 1, 3), (2, 2, 2)])
+def test_pressure_seals_before_prefetch(tmp_path, http_server, slots, high, expected):
+    from neobert.eeg.producer import Producer
+
+    cfg, size = _remote_fif_config(tmp_path, http_server)
+    cfg["stream"].update(raw_quota_bytes=slots * size, raw_high_watermark=high * size)
+    with Producer(cfg) as producer:
+        assert producer.run() == expected
+        assert producer.cache.db.execute(
+            "SELECT sum(received),sum(released) FROM acquisitions"
+        ).fetchone() == (3 * size, 3)
+        assert len(producer.cache.committed_recording_keys()) == 3
+    assert not list((tmp_path / "raw").rglob("*.fif"))
+
+
+def test_qc_only_pressure_and_oversize(tmp_path, http_server):
+    from neobert.eeg.producer import Producer
+
+    cfg, size = _remote_fif_config(tmp_path, http_server, validation=2)
+    cfg["stream"].update(raw_quota_bytes=size - 1, constraints={"min_channels": 64})
+    with Producer(cfg) as producer, pytest.raises(AcquisitionError, match="raw_quota"):
+        producer.run()
+    assert not (tmp_path / "raw").exists()
+    cfg["stream"]["raw_quota_bytes"] = size
+    with Producer(cfg) as producer:
+        assert producer.run() == 0
+        assert producer.cache.db.execute("SELECT sum(released) FROM acquisitions").fetchone() == (5,)
+        assert len(producer.cache.committed_recording_keys()) == 5
+
+
+def test_chunk_commit_restart_uses_same_raw_and_ordinal(tmp_path, http_server, monkeypatch):
+    from neobert.eeg.producer import Producer
+    from neobert.eeg.acquire import enumerate_recordings
+
+    cfg, size = _remote_fif_config(tmp_path, http_server, training=1)
+    spec = cfg["sources"][0]
+    spec["chunk_seconds"] = 8
+    cfg["stream"].update(generation_target_hours=1 / 900, network_quota_bytes=size)
+    bundle, = enumerate_recordings(spec)
+    keys = [f"{bundle.source_key}|{i:08d}" for i in range(3)]
+    with Producer(cfg) as producer:
+        ingest = producer._ingest_one
+
+        def crash(record, *args, **kwargs):
+            if record.source_key == keys[1]:
+                assert producer.cache.committed_recording_keys() == {keys[0]}
+                assert bundle.primary.stat().st_size == size
+                raise ValueError("writer crashed")
+            return ingest(record, *args, **kwargs)
+
+        monkeypatch.setattr(producer, "_ingest_one", crash)
+        with pytest.raises(ValueError, match="writer crashed"):
+            producer.run()
+    spec["chunk_seconds"] = 12
+    with Producer(cfg) as producer, pytest.raises(AcquisitionError, match="recipe"):
+        producer.run()
+    spec["chunk_seconds"] = 8
+    with Producer(cfg) as producer:
+        assert producer.run() == 2
+        assert producer.cache.committed_recording_keys() == set(keys)
+        assert producer.cache.db.execute("SELECT chunks,received,released FROM acquisitions").fetchone() == (3, size, 1)
+        assert producer.cache.db.execute("SELECT count(*) FROM recording_ranges").fetchone() == (3,)
+    assert not bundle.primary.exists()
+    with Producer(cfg) as producer:
+        assert producer.run() == 0
+
+
+def test_validation_completes_bundle_before_commit(tmp_path, http_server):
+    from neobert.eeg.producer import Producer
+
+    cfg, size = _remote_fif_config(tmp_path, http_server, training=1, validation=2)
+    cfg["sources"][0]["chunk_seconds"] = 8
+    cfg["stream"].update(val_target_hours=1 / 900)
+    with Producer(cfg) as producer:
+        assert producer.run() == 1
+        assert producer.cache.db.execute("SELECT chunks,received,released FROM acquisitions").fetchall() == [
+            (3, size, 1), (3, size, 1)]
+        assert len(producer.cache.committed_recording_keys()) == 6
+
+
+def test_revision_pins_every_member_and_release(tmp_path, http_server):
+    from neobert.eeg.acquire import enumerate_recordings
+    from neobert.eeg.producer import Producer
+    from .test_eeg_streaming import _producer_config
+
+    base, remote = http_server
+    spec = {"name": "test", "acquire": {"kind": "physionet", "project_path": "proj/1.0",
+            "mode": "streaming", "mirror_dir": str(tmp_path / "raw"), "base_url": base}}
+    files = {"a.vhdr": b"header", "a.vmrk": b"marker", "a.eeg": b"signal"}
+    _physionet_layout(remote, files)
+    original, = enumerate_recordings(spec)
+    cfg = _producer_config(tmp_path)
+    cfg["sources"] = [spec]
+    with Producer(cfg) as producer:
+        producer.acquisition.pin_index(spec, [original])
+    for name in files:
+        _physionet_layout(remote, {**files, name: b"change"})
+        changed, = enumerate_recordings(spec)
+        assert changed.logical_uid == original.logical_uid and changed.revision != original.revision
+        with Producer(cfg) as producer, pytest.raises(AcquisitionError, match="revision changed"):
+            producer.run()
+    _physionet_layout(remote, files)
+    spec["acquire"]["release"] = "2"
+    revised, = enumerate_recordings(spec)
+    assert revised.logical_uid == original.logical_uid and revised.source_key != original.source_key
+    spec["acquire"]["checksums_file"] = None
+    with pytest.raises(AcquisitionError, match="checksum"):
+        list(enumerate_recordings(spec))
+
+
+def test_multipart_etag_must_match_index(tmp_path, monkeypatch):
+    import io
+    from neobert.eeg import acquire
+
+    def response(request, timeout):
+        assert request.get_header("If-match") == '"old-2"'
+        body = io.BytesIO(b"new")
+        body.status = 200
+        body.headers = {"Content-Length": "3", "ETag": '"new-2"'}
+        return body
+
+    monkeypatch.setattr(acquire, "_urlopen", response)
+    dest = tmp_path / "record.edf"
+    dest.write_bytes(b"old")
+    with pytest.raises(AcquisitionError, match="ETag"):
+        download_file("https://example.invalid/record.edf", dest, expected_size=3, expected_etag='"old-2"')
+    assert not dest.exists()
+
+
+def test_resume_part_is_not_charged_twice(tmp_path, http_server):
+    from neobert.eeg.acquire import enumerate_recordings
+    from neobert.eeg.producer import Producer
+
+    cfg, size = _remote_fif_config(tmp_path, http_server, training=1)
+    bundle, = enumerate_recordings(cfg["sources"][0])
+    cfg["stream"]["network_quota_bytes"] = 0
+    with Producer(cfg) as producer, pytest.raises(AcquisitionError, match="network quota"):
+        producer.run()
+    partial = bundle.primary.with_name(bundle.primary.name + ".part")
+    partial.write_bytes((tmp_path / "sample_raw.fif").read_bytes()[:size // 2])
+    cfg["stream"]["network_quota_bytes"] = size - partial.stat().st_size
+    with Producer(cfg) as producer:
+        with producer.cache.db:
+            producer.cache.db.execute("UPDATE acquisitions SET size=?", (partial.stat().st_size,))
+        assert producer.run() == 1
+        assert producer.cache.db.execute("SELECT released,received FROM acquisitions").fetchone() == (
+            1, size - size // 2)
+    assert not partial.exists() and not bundle.primary.exists()
+
+
+def test_committed_bundle_cannot_hide_same_url_update(tmp_path, http_server):
+    from neobert.eeg.producer import Producer
+    from neobert.eeg.acquire import enumerate_recordings
+
+    cfg, size = _remote_fif_config(tmp_path, http_server, training=1)
+    spec = cfg["sources"][0]
+    bundle, = enumerate_recordings(spec)
+    with Producer(cfg) as producer:
+        assert producer.run() == 1
+    _physionet_layout(http_server[1], {bundle.primary.name: bytes(size)})
+    with Producer(cfg) as producer:
+        with pytest.raises(AcquisitionError, match="revision changed"):
+            producer.run()
+        assert producer.cache.committed_recording_keys() == {bundle.source_key}
+        assert producer.cache.db.execute("SELECT sum(received) FROM acquisitions").fetchone() == (size,)
+        assert not json.loads(producer.state_path.read_text())["finished"]
+
+
+def test_raw_pressure_can_finish_validation_before_next_download(tmp_path, http_server):
+    from neobert.eeg.producer import Producer
+
+    cfg, size = _remote_fif_config(tmp_path, http_server, training=1, validation=2)
+    cfg["stream"]["network_quota_bytes"] = 2 * size
+    with Producer(cfg) as producer:
+        assert producer.run() == 1
+        assert producer.cache.db.execute(
+            "SELECT generation,count(*) FROM committed_recordings GROUP BY generation ORDER BY generation"
+        ).fetchall() == [(-1, 1), (0, 1)]
+        assert producer.cache.db.execute("SELECT sum(released) FROM acquisitions").fetchone() == (2,)

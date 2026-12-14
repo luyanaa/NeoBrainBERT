@@ -256,6 +256,8 @@ class ShardCache:
         install_mode: str = "copy",
         disk_reserve_bytes: int = 256 * 1024 * 1024,
         append_only: bool = False,
+        physical_high_watermark: Optional[float] = None,
+        physical_low_watermark: Optional[float] = None,
     ) -> None:
         if quota_bytes < 1:
             raise ValueError("quota_bytes must be positive")
@@ -274,6 +276,18 @@ class ShardCache:
         # move whenever possible.  Use 'copy' only when the producer's
         # output may be mutated or reclaimed independently.
         self.install_mode = install_mode
+        # Hysteresis watermarks over the *filesystem* size: eviction starts
+        # before the disk is full and stops at the low mark, so a rollout with
+        # a shared 50 GB disk keeps a 15-20% safety margin instead of failing
+        # at 99% when every remaining inode is view-pinned.
+        high = 0.80 if physical_high_watermark is None else float(physical_high_watermark)
+        low = 0.65 if physical_low_watermark is None else float(physical_low_watermark)
+        if not 0.0 < low < high < 1.0:
+            raise ValueError("physical watermarks must satisfy 0 < low < high < 1")
+        enabled = physical_high_watermark is not None or physical_low_watermark is not None
+        self.physical_high_watermark = high if enabled else None
+        self.physical_low_watermark = low if enabled else None
+        self._reclaiming = False
         # Free-space floor the eviction loop enforces with statvfs: sqlite
         # accounting tracks only cache-owned bytes, but the volume is shared
         # with staging, views, checkpoints and the OS.
@@ -668,7 +682,8 @@ class ShardCache:
             if stale_gen < generation - 1 and stale.is_dir() and not stale.is_symlink():
                 self._reap(stale)
 
-        self._evict_to_quota()
+        # Admission owns eviction. A consumer must not mistake the producer's
+        # still-open generation for debris or fail after publishing the view.
         return self.root_dir / "view"
 
     def close(self) -> None:
@@ -750,7 +765,8 @@ class ShardCache:
         return generation <= self.current_generation
 
     def _evict_to_quota(
-        self, needed_bytes: int = 0, exclude_generation: Optional[int] = None
+        self, needed_bytes: int = 0, exclude_generation: Optional[int] = None,
+        *, physical_bytes: Optional[int] = None,
     ) -> List[str]:
         """Drop shards until quota holds: debris first, then rolling eviction.
 
@@ -778,18 +794,26 @@ class ShardCache:
         Returns the relpaths evicted.
         """
         evicted: List[str] = []
+        allocation = needed_bytes if physical_bytes is None else physical_bytes
+        projected = self.usage_bytes() + needed_bytes
+        target = self.quota_bytes
+        if projected > target and self.physical_high_watermark is not None:
+            # Shrink the next snapshot while logical space, not actual free
+            # space, is the limiting factor. Its predecessors still pin data.
+            target = int(target * self.physical_low_watermark / self.physical_high_watermark)
         while True:
-            # Two independent ceilings: sqlite accounting (cache-owned bytes
-            # against the logical quota) AND the real filesystem headroom
-            # against the reserve floor.  The second is what a shared 50 GB
-            # data disk actually enforces; shards evicted to satisfy it are
-            # the same farthest-future prefetch victims.
-            over_quota = self.usage_bytes() + needed_bytes - self.quota_bytes
-            free = shutil.disk_usage(self.store_dir).free
-            over_disk = needed_bytes - max(0, free - self.disk_reserve_bytes)
-            if over_quota <= 0 and over_disk <= 0:
+            usage = shutil.disk_usage(self.store_dir)
+            free = usage.free - allocation
+            floor = self.disk_reserve_bytes
+            goal = floor
+            if self.physical_high_watermark is not None:
+                high_free = usage.total - int(usage.total * self.physical_high_watermark)
+                low_free = usage.total - int(usage.total * self.physical_low_watermark)
+                floor = max(floor, high_free)
+                self._reclaiming = free <= high_free or (self._reclaiming and free < low_free)
+                goal = max(floor, low_free) if self._reclaiming else floor
+            if projected <= target and free >= goal:
                 return evicted
-            over = max(over_quota, over_disk)
             rows = self.db.execute(
                 """SELECT shard_relpath, split, generation, size_bytes, manifest_relpath
                      FROM shards WHERE state = 'resident'
@@ -801,7 +825,7 @@ class ShardCache:
             # leftovers).  Not yet part of the corpus: dropping it never
             # shrinks training data.  Farthest-from-current first, larger
             # shards first (the row ordering above).
-            if over_disk > 0:
+            if free < floor or (free < goal and projected <= target):
                 rows = [r for r in rows if (self.store_dir / r[0]).stat().st_nlink == 1]
             for rel, split, gen, _size, _mrel in rows:
                 if (
@@ -847,6 +871,11 @@ class ShardCache:
                 if rolling:
                     victim = (rolling[0][0], rolling[0][1])
             if victim is None:
+                # A low watermark is a target, not a reason to deadlock
+                # when the working set is pinned and the hard limits hold.
+                if free >= floor and projected <= self.quota_bytes:
+                    return evicted
+                over = max(projected - self.quota_bytes, floor - free)
                 raise CachePressureError(
                     f"cannot free {over} bytes: only validation, the active "
                     f"generation (gen {self.current_generation}) and unpublished/"
@@ -862,6 +891,7 @@ class ShardCache:
             )
             self.db.commit()
             evicted.append(rel)
+            projected -= next(row[3] for row in rows if row[0] == rel)
 
     # ------------------------------------------------------------------
     # admission
@@ -927,9 +957,16 @@ class ShardCache:
                     f"manifest SHA-256 mismatch for {shard_index_row['manifest_relpath']}"
                 )
 
-        evicted = self._evict_to_quota(
-            needed_bytes=size, exclude_generation=int(shard_index_row["generation"])
-        )
+        generation = int(shard_index_row["generation"])
+        store_device = self.store_dir.stat().st_dev
+
+        def needs_copy(src):
+            return self.install_mode == "copy" or src.stat().st_dev != store_device
+
+        # Staging already occupies disk. Charge both files for copies, but
+        # no second payload allocation for links within this filesystem.
+        allocation = (size if needs_copy(payload_src) else 0) + (msize if needs_copy(manifest_src) else 0)
+        evicted = self._evict_to_quota(size, generation, physical_bytes=allocation)
 
         payload_dst = self.store_dir / rel
         payload_dst.parent.mkdir(parents=True, exist_ok=True)
@@ -942,6 +979,10 @@ class ShardCache:
                 except OSError:
                     if self.install_mode == "link":
                         raise
+                    if not needs_copy(src):
+                        evicted.extend(self._evict_to_quota(
+                            size, generation, physical_bytes=src.stat().st_size
+                        ))
             tmp = dst.with_name(dst.name + ".tmp")
             shutil.copyfile(src, tmp)
             os.replace(tmp, dst)

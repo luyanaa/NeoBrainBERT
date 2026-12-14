@@ -20,7 +20,19 @@ Data collection is per-rank and cheap:
   the campaign's window count once and stays there);
 - subject usage is a dense ``uint32`` histogram indexed by
   ``subject_index`` (same contiguity argument);
-- scalar counters (tokens, samples, padded tokens) are ints.
+- per-persistent-corpus usage is a dense histogram pair indexed by
+  ``dataset_index``: draws and valid tokens.  Dataset ids come from the
+  corpus identity registry, so they name the same corpus in every
+  generation and every snapshot, and the pair can be added across ranks,
+  cycles and restarts exactly like the window/subject histograms;
+- novelty is labelled at draw time, not planned: a window is *new* when its
+  shard's birth generation equals the generation active when it was drawn.
+  The subject fraction counts distinct subjects with at least one such
+  draw among distinct subjects with known generation labels. These counts
+  survive a merge, a DDP reduce and a
+  checkpoint round-trip instead of being a per-step average;
+- scalar counters (tokens, samples, padded tokens, new tokens, new draws)
+  are ints.
 
 At a merge point (cycle end / checkpoint / stop check), all ranks reduce
 bounded integer chunks into identical cumulative exposure records.
@@ -46,29 +58,50 @@ def _grow(arr: np.ndarray, size: int) -> np.ndarray:
     return grown
 
 
+_HISTOGRAMS = ("window_counts", "subject_counts", "dataset_counts", "dataset_valid_tokens",
+               "labelled_subject_counts", "new_subject_counts")
+_SCALARS = ("valid_tokens", "padded_tokens", "samples", "new_tokens", "new_samples",
+            "labelled_tokens", "labelled_samples")
+
+
 @dataclass
 class ExposureTracker:
     """Per-rank exposure fragment, merged at cycle boundaries.
 
     Usage::
 
-        tracker.observe(window_uids_tensor, subject_ids_tensor, valid_tokens)
+        tracker.observe(window_uids, subject_ids, valid_tokens, padded_tokens)
         ...
         fragment = tracker.fragment()          # this rank, since last reset
         merged = merge_fragments(prior_state, [fragment])
+
+    Every per-window quantity is passed as a parallel array, so one draw is
+    counted once in every histogram it belongs to; scalars are only used for
+    totals that cannot be attributed to a window (loader wait).
     """
 
-    window_counts: np.ndarray = field(
-        default_factory=lambda: np.zeros(1 << 16, dtype=np.uint32)
-    )
-    subject_counts: np.ndarray = field(
-        default_factory=lambda: np.zeros(1 << 12, dtype=np.uint32)
-    )
+    counts: Dict[str, np.ndarray] = field(default_factory=lambda: {
+        key: np.empty(0, dtype=np.uint64 if key.startswith("dataset_") else np.uint32)
+        for key in _HISTOGRAMS
+    })
+    ends: Dict[str, int] = field(default_factory=dict)
     valid_tokens: int = 0
     padded_tokens: int = 0
     samples: int = 0
-    _window_end: int = field(default=0, init=False)
-    _subject_end: int = field(default=0, init=False)
+    new_tokens: int = 0
+    new_samples: int = 0
+    labelled_tokens: int = 0
+    labelled_samples: int = 0
+
+    def _add(self, key, ids, values=1):
+        if not ids.size:
+            return
+        end = int(ids.max()) + 1
+        self.ends[key] = max(self.ends.get(key, 0), end)
+        hist = self.counts[key]
+        if end > len(hist):
+            hist = self.counts[key] = _grow(hist, max(end, 64, 2 * len(hist)))
+        np.add.at(hist, ids, values)
 
     def observe(
         self,
@@ -76,44 +109,53 @@ class ExposureTracker:
         subject_ids: Optional[np.ndarray],
         valid_tokens: int,
         padded_tokens: int,
+        dataset_ids: Optional[np.ndarray] = None,
+        *,
+        tokens_per_draw: Optional[np.ndarray] = None,
+        fresh: Optional[np.ndarray] = None,
     ) -> None:
         uids = np.asarray(window_uids, dtype=np.int64).reshape(-1)
-        if uids.size:
-            need = int(uids.max()) + 1
-            self._window_end = max(self._window_end, need)
-            if need > self.window_counts.shape[0]:
-                self.window_counts = _grow(self.window_counts, max(need, self.window_counts.shape[0] * 2))
-            # bincount with clip: uids are unique per window, so counts can
-            # never overflow uint32 within any conceivable campaign.
-            np.add.at(self.window_counts, uids, 1)
+        if tokens_per_draw is not None:
+            tokens_per_draw = np.asarray(tokens_per_draw, dtype=np.uint64).reshape(uids.shape)
+        if fresh is not None:
+            if tokens_per_draw is None:
+                raise ValueError("new-data accounting requires valid token counts per draw")
+            fresh = np.asarray(fresh, dtype=bool).reshape(uids.shape)
+            self.labelled_samples += int(uids.size)
+            self.labelled_tokens += int(valid_tokens)
+            self.new_samples += int(fresh.sum())
+            self.new_tokens += int(tokens_per_draw[fresh].sum())
+        self._add("window_counts", uids)
         if subject_ids is not None:
-            sids = np.asarray(subject_ids, dtype=np.int64).reshape(-1)
-            sids = sids[sids >= 0]
-            if sids.size:
-                need = int(sids.max()) + 1
-                self._subject_end = max(self._subject_end, need)
-                if need > self.subject_counts.shape[0]:
-                    self.subject_counts = _grow(self.subject_counts, max(need, self.subject_counts.shape[0] * 2))
-                np.add.at(self.subject_counts, sids, 1)
+            sids = np.asarray(subject_ids, dtype=np.int64).reshape(uids.shape)
+            known = sids >= 0
+            subjects = sids[known]
+            self._add("subject_counts", subjects)
+            if fresh is not None:
+                self._add("labelled_subject_counts", subjects)
+                self._add("new_subject_counts", sids[known & fresh])
+        if dataset_ids is not None:
+            dids = np.asarray(dataset_ids, dtype=np.int64).reshape(uids.shape)
+            known = dids >= 0
+            datasets = dids[known]
+            self._add("dataset_counts", datasets)
+            if tokens_per_draw is not None:
+                self._add("dataset_valid_tokens", datasets, tokens_per_draw[known])
         self.valid_tokens += int(valid_tokens)
         self.padded_tokens += int(padded_tokens)
         self.samples += int(uids.size)
 
     def fragment(self) -> Dict[str, Any]:
         """The since-last-reset fragment; resets the per-rank accumulators."""
-        frag = {
-            "window_counts": self.window_counts[:self._window_end].copy(),
-            "subject_counts": self.subject_counts[:self._subject_end].copy(),
-            "valid_tokens": self.valid_tokens,
-            "padded_tokens": self.padded_tokens,
-            "samples": self.samples,
-        }
-        self.window_counts[:self._window_end] = 0
-        self.subject_counts[:self._subject_end] = 0
-        self._window_end = self._subject_end = 0
-        self.valid_tokens = 0
-        self.padded_tokens = 0
-        self.samples = 0
+        frag = {}
+        for key, hist in self.counts.items():
+            used = hist[:self.ends.get(key, 0)]
+            frag[key] = used.copy()
+            used.fill(0)
+        self.ends.clear()
+        for key in _SCALARS:
+            frag[key] = getattr(self, key)
+            setattr(self, key, 0)
         return frag
 
 
@@ -122,8 +164,7 @@ def reduce_fragment(fragment: Dict[str, Any], device: Any) -> None:
     import torch
     import torch.distributed as dist
 
-    histograms = ("window_counts", "subject_counts")
-    scalars = ("valid_tokens", "padded_tokens", "samples")
+    histograms, scalars = _HISTOGRAMS, _SCALARS
     ends = torch.tensor([len(fragment[k]) for k in histograms], device=device)
     dist.all_reduce(ends, op=dist.ReduceOp.MAX)
     totals = torch.tensor([fragment[k] for k in scalars], device=device, dtype=torch.int64)
@@ -159,52 +200,52 @@ def merge_fragments(base: Dict[str, Any], fragments: list) -> Dict[str, Any]:
     sidecar .npz written next to every checkpoint.  Counts are uint64
     everywhere: exposure must survive long campaigns exactly.
     """
-    raw_wc = base.get("window_counts")
-    raw_sc = base.get("subject_counts")
-    wc = np.zeros(1, dtype=np.uint64) if raw_wc is None else np.asarray(raw_wc, dtype=np.uint64).copy()
-    sc = np.zeros(1, dtype=np.uint64) if raw_sc is None else np.asarray(raw_sc, dtype=np.uint64).copy()
-    valid = int(base.get("valid_tokens", 0))
-    padded = int(base.get("padded_tokens", 0))
-    samples = int(base.get("samples", 0))
-    wait = float(base.get("data_wait_seconds", 0.0))
-    for frag in fragments:
-        if frag is None:
-            continue
-        fw = np.asarray(frag["window_counts"], dtype=np.uint64)
-        fs = np.asarray(frag["subject_counts"], dtype=np.uint64)
-        if fw.shape[0] > wc.shape[0]:
-            wc = _grow(wc, fw.shape[0])
-        if fs.shape[0] > sc.shape[0]:
-            sc = _grow(sc, fs.shape[0])
-        wc[: fw.shape[0]] += fw
-        sc[: fs.shape[0]] += fs
-        valid += int(frag["valid_tokens"])
-        padded += int(frag["padded_tokens"])
-        samples += int(frag["samples"])
-        wait += float(frag.get("data_wait_seconds", 0.0))
-    return {
-        **{key: base[key] for key in _PLAN_KEYS if key in base},
-        "window_counts": wc,
-        "subject_counts": sc,
-        "valid_tokens": valid,
-        "padded_tokens": padded,
-        "samples": samples,
-        "data_wait_seconds": wait,
-    }
+    parts = [base, *(frag for frag in fragments if frag is not None)]
+    merged = {key: base[key] for key in _PLAN_KEYS if key in base}
+    for key in _HISTOGRAMS:
+        arrays = [part[key] for part in parts if key in part]
+        total = np.zeros(max(map(len, arrays), default=0), dtype=np.uint64)
+        for arr in arrays:
+            total[:len(arr)] += arr
+        merged[key] = total
+    for key in _SCALARS:
+        merged[key] = sum(int(part.get(key, 0)) for part in parts)
+    merged["data_wait_seconds"] = sum(float(part.get("data_wait_seconds", 0)) for part in parts)
+    return merged
 
 
 def summarize(exposure: Dict[str, Any]) -> Dict[str, Any]:
-    """Scalar summary for logs, ledgers, and stop-condition checks."""
+    """Campaign ratios over labelled draws only; never invent history for old sidecars."""
     wc = np.asarray(exposure.get("window_counts", []), dtype=np.uint64)
     sc = np.asarray(exposure.get("subject_counts", []), dtype=np.uint64)
+    dc = np.asarray(exposure.get("dataset_counts", []), dtype=np.uint64)
+    samples = int(exposure.get("samples", 0))
+    valid = int(exposure.get("valid_tokens", 0))
+    labelled = int(exposure.get("labelled_samples", 0))
+    tokens = int(exposure.get("labelled_tokens", 0))
+    subjects = int(np.count_nonzero(exposure.get("labelled_subject_counts", [])))
+    dt = exposure.get("dataset_valid_tokens", ())
+    def fraction(count, total):
+        return int(count) / total if total else None
     return {
-        "valid_tokens": int(exposure.get("valid_tokens", 0)),
+        "valid_tokens": valid,
         "padded_tokens": int(exposure.get("padded_tokens", 0)),
-        "samples": int(exposure.get("samples", 0)),
+        "samples": samples,
         "unique_windows_seen": int(np.count_nonzero(wc)),
         "unique_subjects_seen": int(np.count_nonzero(sc)),
+        "unique_datasets_seen": int(np.count_nonzero(dc)),
         "max_window_exposure": int(wc.max()) if wc.size else 0,
         "max_subject_exposure": int(sc.max()) if sc.size else 0,
+        "max_dataset_exposure": int(dc.max()) if dc.size else 0,
+        "labelled_samples": labelled,
+        "labelled_tokens": tokens,
+        "new_token_fraction": fraction(exposure.get("new_tokens", 0), tokens),
+        "new_window_fraction": fraction(exposure.get("new_samples", 0), labelled),
+        "new_subject_fraction": fraction(np.count_nonzero(exposure.get("new_subject_counts", [])), subjects),
+        "dataset_exposure": {
+            str(i): {"samples": int(dc[i]), "valid_tokens": int(dt[i]) if i < len(dt) else None}
+            for i in np.flatnonzero(dc)
+        },
         "data_wait_seconds": float(exposure.get("data_wait_seconds", 0.0)),
     }
 
@@ -213,11 +254,8 @@ def save_sidecar(exposure: Dict[str, Any], path: Path) -> None:
     """Persist the exact histograms next to a checkpoint as .npz."""
     np.savez(
         str(path),
-        window_counts=np.asarray(exposure.get("window_counts", []), dtype=np.uint64),
-        subject_counts=np.asarray(exposure.get("subject_counts", []), dtype=np.uint64),
-        valid_tokens=np.int64(exposure.get("valid_tokens", 0)),
-        padded_tokens=np.int64(exposure.get("padded_tokens", 0)),
-        samples=np.int64(exposure.get("samples", 0)),
+        **{k: np.asarray(exposure.get(k, ()), dtype=np.uint64) for k in _HISTOGRAMS},
+        **{k: np.int64(exposure.get(k, 0)) for k in _SCALARS},
         data_wait_seconds=np.float64(exposure.get("data_wait_seconds", 0.0)),
         **{key: exposure[key] for key in _PLAN_KEYS if key in exposure},
     )
@@ -226,11 +264,8 @@ def save_sidecar(exposure: Dict[str, Any], path: Path) -> None:
 def load_sidecar(path: Path) -> Dict[str, Any]:
     with np.load(str(path)) as data:
         return {
-            "window_counts": data["window_counts"],
-            "subject_counts": data["subject_counts"],
-            "valid_tokens": int(data["valid_tokens"]),
-            "padded_tokens": int(data["padded_tokens"]),
-            "samples": int(data["samples"]),
+            **{k: data[k] for k in _HISTOGRAMS if k in data},
+            **{k: int(data.get(k, 0)) for k in _SCALARS},
             "data_wait_seconds": float(data.get("data_wait_seconds", 0.0)),
             **{key: data[key] for key in _PLAN_KEYS if key in data},
         }

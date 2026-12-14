@@ -66,6 +66,8 @@ def config_fingerprint(cfg: Any) -> str:
             sections[key] = _plain(dict(_get(cfg, key)))
         except (KeyError, AttributeError, TypeError):
             sections[key] = None
+    if sections["stream"] is not None:
+        sections["stream"].pop("recover_terminal", None)
     try:
         sections["seed"] = int(dict(_get(cfg, "trainer")).get("seed", 0))
         sections["accumulation"] = int(dict(_get(cfg, "trainer")).get("gradient_accumulation_steps", 1))
@@ -783,6 +785,7 @@ class EEGTrainer:
         if self.resume:
             state = self._load_state()
             if state is not None:
+                self._exposure_stop_reason_text = self._exposure_stop_reason(summarize(self._exposure))
                 if streaming and state.get("stream_state"):
                     # The consumer reconciles its checkpointed generation with
                     # the (monotonic) cache, rebuilds the loader, and owns the
@@ -847,20 +850,33 @@ class EEGTrainer:
                 if isinstance(batch, Mapping) and "window_uids" in batch:
                     raw_uids = batch["window_uids"]
                     raw_sids = batch.get("subject_ids")
+                    raw_dids = batch.get("dataset_ids")
+                    raw_gens = batch.get("generations")
                 else:
-                    raw_uids = None
-                    raw_sids = None
+                    raw_uids = raw_sids = raw_dids = raw_gens = None
                 batch = self._prepare_batch(batch)
                 self._interval_samples += int(batch.patches.shape[0])
-                valid_now = int(batch.valid.sum().item())
+                if raw_uids is not None:
+                    per_draw = batch.valid.flatten(1).sum(1).cpu().numpy()
+                    valid_now = int(per_draw.sum())
+                else:
+                    valid_now = int(batch.valid.sum().item())
                 self._interval_tokens += valid_now
                 if raw_uids is not None:
                     total_now = int(batch.valid.numel())
+                    fresh = None
+                    if raw_gens is not None and streaming:
+                        fresh = raw_gens.detach().cpu().numpy() == self.stream_consumer.generation
                     self._exposure_tracker.observe(
                         raw_uids.detach().cpu().numpy(),
                         None if raw_sids is None else raw_sids.detach().cpu().numpy(),
                         valid_now,
                         total_now - valid_now,
+                        dataset_ids=(
+                            None if raw_dids is None
+                            else raw_dids.detach().cpu().numpy()
+                        ),
+                        tokens_per_draw=per_draw, fresh=fresh,
                     )
                     self._exposure_window_sum += valid_now
                 mask_ratio, channel_ratio = self.schedule.at(

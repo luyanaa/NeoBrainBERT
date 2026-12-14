@@ -796,3 +796,46 @@ def test_advance_is_idempotent_noop_for_completed_generation(tmp_path, gen0, val
     with pytest.raises(ValueError, match="backwards"):
         cache.advance_generation(-1)
     cache.close()
+
+
+def test_physical_hysteresis_and_checkpoint_floor(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import shutil
+
+    with ShardCache(tmp_path / "cache", 1 << 25, physical_high_watermark=.8,
+                    physical_low_watermark=.65, disk_reserve_bytes=0) as cache:
+        monkeypatch.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(total=1 << 25, free=1 << 24))
+        for gen in range(3):
+            _admit_generation(cache, _build_generation(tmp_path / str(gen), gen, n_records=1))
+        # Real unlink, scaled virtual volume: 19% -> 28% -> 37% free.
+        def disk(_):
+            return SimpleNamespace(total=1000, free=190 + 90 * (3 - len(cache.resident_rows())))
+        monkeypatch.setattr(shutil, "disk_usage", disk)
+        assert len(cache._evict_to_quota()) == 2
+        assert len(cache.resident_rows()) == 1
+        cache.disk_reserve_bytes = 500
+        with pytest.raises(CachePressureError):
+            cache._evict_to_quota()
+
+
+def test_links_charge_no_second_payload_and_pins_are_not_free_space(tmp_path, gen0, monkeypatch):
+    from types import SimpleNamespace
+    import shutil
+
+    with ShardCache(tmp_path / "cache", 1 << 25, install_mode="auto",
+                    physical_high_watermark=.8, disk_reserve_bytes=0) as cache:
+        volume = SimpleNamespace(total=1000, free=260)
+        monkeypatch.setattr(shutil, "disk_usage", lambda _: volume)
+        _admit_generation(cache, gen0)
+        row, = cache.resident_rows()
+        payload = cache.store_dir / row["shard_relpath"]
+        assert payload.stat().st_nlink == 2
+        volume.free = 150
+        with pytest.raises(CachePressureError):
+            cache._evict_to_quota()
+        assert payload.exists()
+        (gen0["root"] / row["shard_relpath"]).unlink()
+        volume.free = 290
+        # Back between the marks, but the prior high-water event is latched.
+        assert cache._evict_to_quota() == [row["shard_relpath"]]
+        assert not payload.exists()

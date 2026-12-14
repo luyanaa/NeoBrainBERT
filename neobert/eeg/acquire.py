@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import http.client
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from contextlib import contextmanager
 import hashlib
 import json
@@ -133,6 +133,7 @@ def download_file(
     expected_size: Optional[int] = None,
     sha256: Optional[str] = None,
     md5: Optional[str] = None,
+    expected_etag: Optional[str] = None,
     timeout: float = DEFAULT_TIMEOUT,
     reserve_bytes: int = 256 * 1024 * 1024,
     progress=None,
@@ -166,7 +167,8 @@ def download_file(
     validator = part.with_name(part.name + ".etag")
     if any(p.is_symlink() for p in (dest, part, validator)):
         raise AcquisitionError("symlink in download target")
-    if _verify_existing(dest):
+    # An opaque S3 multipart ETag is a version, not a local content hash.
+    if (not expected_etag or sha256 or md5) and _verify_existing(dest):
         return dict(size=dest.stat().st_size, bytes_downloaded=0, resumed=False, skipped=True)
     # Recover pre-.part mirrors only if the assembled object has a trusted hash.
     if dest.exists():
@@ -177,10 +179,14 @@ def download_file(
     downloaded = 0
     for attempt in range(MAX_RETRIES):
         etag = validator.read_text() if validator.exists() else None
+        if expected_etag and etag != expected_etag:
+            etag = None
         offset = part.stat().st_size if part.exists() else 0
         if not (etag or md5 or sha256) or (expected_size is not None and offset >= expected_size):
             offset = 0
         headers = {"Accept-Encoding": "identity"}
+        if expected_etag:
+            headers["If-Match"] = expected_etag
         if offset:
             headers["Range"] = f"bytes={offset}-"
             if etag:
@@ -190,6 +196,8 @@ def download_file(
                 length = response.headers.get("Content-Length")
                 length = int(length) if length is not None else None
                 tag = response.headers.get("ETag", "")
+                if expected_etag and tag != expected_etag:
+                    raise AcquisitionError("HTTP ETag disagrees with pinned recording revision")
                 if response.status == 206:
                     match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
                     if not offset or not match:
@@ -392,6 +400,7 @@ def openneuro_index(
                 "url": f"https://s3.amazonaws.com/{bucket}/{urllib.parse.quote(key)}",
                 "size": int(obj["Size"]),
                 "md5": md5,
+                "etag": f'"{etag}"' if etag else None,
             })
         if not page.get("IsTruncated"):
             break
@@ -572,10 +581,57 @@ class RecordingBundle:
     root: Path
     entries: tuple
     settings: dict
+    logical_uid: str
+    revision: str
+    chunked: bool
 
     @property
     def primary(self):
         return self.root / Path(self.entries[0]["relpath"]).name
+
+    @property
+    def projected_bytes(self):
+        """Uncompressed footprint the raw staging cap must admit."""
+        return sum(int(entry.get("size") or 0) for entry in self.entries)
+
+    def with_sizes(self):
+        """Resolve unknown lengths only for admitted recordings on capped disks."""
+        if all(e.get("size") is not None for e in self.entries):
+            return self
+        entries = []
+        for entry in self.entries:
+            if entry.get("size") is None:
+                request = urllib.request.Request(
+                    entry["url"], method="HEAD", headers={"Accept-Encoding": "identity"}
+                )
+                with _urlopen(request, float(self.settings.get("timeout", DEFAULT_TIMEOUT))) as response:
+                    length = response.headers.get("Content-Length", "")
+                    if not length.isdigit():
+                        raise AcquisitionError(f"raw quota requires a known size: {entry['relpath']}")
+                    entry = dict(entry, size=int(length))
+            entries.append(entry)
+        return replace(self, entries=tuple(entries))
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _source_release(acq):
+    return {k: acq[k] for k in ("kind", "release", "project_path", "record_id",
+                                "dataset_id", "directory_sha256") if k in acq}
+
+
+def _bundle_revision(entries, release):
+    members = []
+    for entry in entries:
+        versions = {k: entry[k] for k in ("sha256", "md5", "etag") if entry.get(k)}
+        if "zip_member" in entry:
+            versions["crc32"] = entry["crc32"]
+        if not versions:
+            raise AcquisitionError(f"no publisher checksum or strong ETag for {entry['relpath']}")
+        members.append((entry["relpath"], entry.get("size"), versions))
+    return _digest([release, sorted(members)])
 
 
 def enumerate_recordings(spec, *, reserve=None):
@@ -583,6 +639,10 @@ def enumerate_recordings(spec, *, reserve=None):
     from .sources import _subject_from_path
     acq = dict(spec["acquire"])
     dataset = str(spec.get("dataset_id") or spec["name"]).lower()
+    release = _source_release(acq)
+    chunk = spec.get("chunk_seconds")
+    if chunk is not None and not 0 <= float(spec.get("chunk_overlap_seconds", 0)) < float(chunk):
+        raise AcquisitionError("require 0 <= chunk_overlap_seconds < chunk_seconds")
     entries = _index(spec, reserve=reserve)
     remote = {}
     for entry in entries:
@@ -615,12 +675,15 @@ def enumerate_recordings(spec, *, reserve=None):
                 members.append(companion)
             elif suffix != ".fdt":
                 raise AcquisitionError(f"missing {suffix} sidecar for {rel}")
-        uid = hashlib.sha256(json.dumps([dataset, primary["url"], primary["relpath"]]).encode()).hexdigest()
+        logical = _digest([dataset, primary["relpath"]])
+        revision = _bundle_revision(members, release)
+        uid = f"{logical}:{revision}"
         root = Path(acq["mirror_dir"]).expanduser().resolve() / ".bundles" / uid
         if root.is_symlink() or root.parent.is_symlink():
             raise AcquisitionError("symlink in managed bundle path")
         selected += 1
-        yield RecordingBundle(dataset, subject, "remote:" + uid, root, tuple(members), acq)
+        yield RecordingBundle(dataset, subject, "remote:" + uid, root, tuple(members), acq,
+                              "remote:" + logical, revision, chunk is not None)
     if not selected:
         raise AcquisitionError(f"no recordings selected for {dataset}")
 
@@ -641,6 +704,7 @@ def acquire_recording(bundle, *, reserve=None, progress=None, reserve_bytes=0, m
             result = download_member(e, dst, **common)
         else:
             result = download_file(e["url"], dst, expected_size=e.get("size"),
+                                   expected_etag=e.get("etag"),
                                    sha256=e.get("sha256"), md5=e.get("md5"), max_size=max_size, **common)
         if max_size is not None:
             max_size -= result["size"]

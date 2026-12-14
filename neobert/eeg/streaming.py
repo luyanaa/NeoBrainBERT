@@ -77,6 +77,9 @@ class StreamConsumer:
         starvation: Optional[Mapping[str, Any]] = None,
         cycle_budget: Optional[Mapping[str, Any]] = None,
         sampling: Optional[Mapping[str, Any]] = None,
+        eof_policy: str = "stop",
+        eof_epochs: int = 1,
+        recover_terminal: bool = False,
     ) -> None:
         self.cache = cache
         from .pipeline import EEGDataConfig  # lazy: pipeline imports streaming
@@ -147,6 +150,19 @@ class StreamConsumer:
         for limit in (self.window_cap, self.subject_cap, self.max_cycle_steps, self.max_cycle_tokens):
             if limit is not None and (type(limit) is not int or limit <= 0):
                 raise ValueError("sampling caps and cycle budgets must be positive integers")
+        # EOF is a data fact, not a training decision.  "stop" keeps the
+        # one-shot semantics; "train_to_budget" keeps sampling the final
+        # snapshot until max_steps or an exposure cap ends the run.
+        self.eof_policy = str(eof_policy)
+        if self.eof_policy not in ("stop", "train_to_budget", "fixed_epochs", "freeze_snapshot"):
+            raise ValueError(f"unknown eof_policy: {self.eof_policy}")
+        if type(eof_epochs) is not int or eof_epochs < 1:
+            raise ValueError("eof_epochs must be a positive integer")
+        self.eof_epochs = eof_epochs
+        self.final_cycles = 0
+        # A repaired producer should not require a fresh output_dir: an
+        # explicitly recovered terminal error resumes the same generation.
+        self.recover_terminal = bool(recover_terminal)
         self.exhausted = False
         self._replay_count = 0
         # Explicit stream state (P0-5): training | starved | eof | stop | error.
@@ -359,11 +375,29 @@ class StreamConsumer:
                 raise GenerationStarvationError(result.get("reason", "producer finished without a view"))
             time.sleep(0.1)
 
+    def _final_decision(self):
+        if self.exhausted:
+            return {"action": "eof", "reason": "no eligible batches in final snapshot"}
+        if self.eof_policy == "stop" or (
+            self.eof_policy == "fixed_epochs" and self.final_cycles >= self.eof_epochs
+        ):
+            return {"action": "eof"}
+        return {"action": "replay", "eof_replay": True, "replay_count": self._replay_count}
+
+    def _set_final_cycles(self, cycles):
+        self.final_cycles = cycles
+        if cycles and self.eof_policy in ("freeze_snapshot", "fixed_epochs"):
+            # These policies commit to full passes over a pinned snapshot.
+            # Global trainer limits and exposure caps still apply.
+            self.max_cycle_steps = self.max_cycle_tokens = None
+
     def _poll_cycle(self, waited: float) -> dict:
         """A single rank-zero poll; never sleep inside a collective."""
         if self._terminal_decision is not None:
             return dict(self._terminal_decision)
-        view = self.cache.try_advance(strict_determinism=self.strict_determinism)
+        if self.final_cycles and self.eof_policy in ("freeze_snapshot", "fixed_epochs"):
+            return self._final_decision()
+        view = self.cache.try_advance()
         if view is not None:
             return {"action": "advance", "generation": self.cache.current_generation}
         status = self._producer_status()
@@ -371,7 +405,11 @@ class StreamConsumer:
             # EOF may race the final metadata commit after try_advance.
             if status["action"] == "eof" and self.cache.try_advance() is not None:
                 return {"action": "advance", "generation": self.cache.current_generation}
+            if status["action"] == "eof":
+                return self._final_decision()
             return status
+        if self.strict_determinism:
+            raise GenerationStarvationError("strict determinism: no next generation available")
         policy = self.starvation_policy
         if policy == "bounded_replay":
             policy = "replay" if self._replay_count < self.starvation_max_replay else self.starvation_after_limit
@@ -426,6 +464,7 @@ class StreamConsumer:
             self.cycle = 0
             self.step_offset = 0
             self._replay_count = 0
+            self.final_cycles = 0
             self.state = "training"
             event: Dict[str, Any] = {
                 "event": "advance",
@@ -443,10 +482,14 @@ class StreamConsumer:
             self._replay_count = int(decision["replay_count"])
             self.cycle += 1
             self.step_offset = 0
-            self.state = "starved"
+            final = bool(decision.get("eof_replay"))
+            if final:
+                self._set_final_cycles(self.final_cycles + 1)
+            self.state = "training" if final else "starved"
             self._append_ledger(
                 {
-                    "event": "replay",
+                    "event": "final_cycle" if final else "replay",
+                    "final_cycles": self.final_cycles,
                     "step": int(global_step),
                     "generation": self.generation,
                     "cycle": self.cycle,
@@ -532,6 +575,7 @@ class StreamConsumer:
             # the bounded-replay ladder and terminal-state stickiness are
             # usage accounting, not ephemera.
             "replay_count": int(self._replay_count),
+            "final_cycles": self.final_cycles,
             "stream_state": str(self.state),
         }
 
@@ -547,15 +591,30 @@ class StreamConsumer:
         self.step_offset = int(state.get("step_offset", 0))
         self._replay_count = int(state.get("replay_count", 0))
         restored_state = str(state.get("stream_state", "training"))
+        cache_generation = self.cache.current_generation
+        self._set_final_cycles(int(state.get("final_cycles", 0)))
+        if cache_generation != generation and (
+            (self.final_cycles and self.eof_policy in ("freeze_snapshot", "fixed_epochs"))
+            or restored_state in ("error", "stop", "eof")
+        ):
+            raise StreamStateError("recovery or frozen snapshot requires the same generation")
+        self._terminal_decision = None
+        recovered = None
         if restored_state in ("eof", "error", "stop"):
-            # Terminal stream states are sticky across restarts: the data is
-            # gone or the producer is dead — resuming into silent replay
-            # would falsify the exposure accounting the checkpoint preserved.
-            self.state = restored_state
-            self._terminal_decision = {"action": restored_state}
+            if self.recover_terminal and restored_state == "error":
+                # An operator explicitly declares the failure repaired; the
+                # data lineage check below still guards the generation.
+                recovered = restored_state
+                self.state = "training"
+                self._terminal_decision = None
+            else:
+                # Terminal states are sticky by default: the data is gone or
+                # the producer is dead, and silent replay would falsify the
+                # exposure accounting the checkpoint preserved.
+                self.state = restored_state
+                self._terminal_decision = {"action": restored_state}
         else:
             self.state = "training" if restored_state == "training" else "starved"
-        cache_generation = self.cache.current_generation
 
         if cache_generation > generation:
             message = (
@@ -579,6 +638,7 @@ class StreamConsumer:
             self.generation = cache_generation
             self.cycle = 0
             self._replay_count = 0
+            self.final_cycles = 0
             self.state = "training"
             self._terminal_decision = None
             self.step_offset = 0
@@ -601,6 +661,7 @@ class StreamConsumer:
                 "generation": self.generation,
                 "cycle": self.cycle,
                 "step_offset": self.step_offset,
+                "recovered_terminal": recovered,
             }
         )
         self.open()

@@ -1464,6 +1464,10 @@ class ShardedEEGDataset(Dataset):
             "valid": valid,
             "subject_id": int(self._subject_index[i]),
             "dataset_id": int(self._dataset_index[i]),
+            # Birth generation of this window's shard: the exposure ledger
+            # needs it to report new-vs-historical token fractions without
+            # trusting sampler intent.
+            "generation": int(self._shard_generation[self._shard_slot[i]]),
             # window_uid rides the sample so exposure accounting (P0
             # exposure round) can count exact per-window re-exposures
             # without re-deriving sampler plans.

@@ -335,6 +335,8 @@ def run_pretraining(
             install_mode=str(stream_cfg.get("install_mode", "copy")),
             append_only=bool(stream_cfg.get("append_only", False)),
             disk_reserve_bytes=int(stream_cfg.get("disk_reserve_bytes", 256 * 1024**2)),
+            physical_high_watermark=stream_cfg.get("physical_high_watermark"),
+            physical_low_watermark=stream_cfg.get("physical_low_watermark"),
         )
         stream_consumer = StreamConsumer(
             cache,
@@ -349,6 +351,9 @@ def run_pretraining(
             starvation=stream_cfg.get("starvation"),
             cycle_budget=stream_cfg.get("cycle_budget"),
             sampling=stream_cfg.get("sampling"),
+            eof_policy=str(stream_cfg.get("eof_policy", "stop")),
+            eof_epochs=stream_cfg.get("eof_epochs", 1),
+            recover_terminal=bool(stream_cfg.get("recover_terminal", False)),
         )
         stream_consumer.open()
         val_loader = build_val_loader(

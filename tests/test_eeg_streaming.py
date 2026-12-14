@@ -269,6 +269,8 @@ def test_cycle_end_replay_padding_and_events(tmp_path):
 def test_strict_determinism_starvation_raises(tmp_path):
     config, produced = _produce(tmp_path)
     assert produced >= 1
+    # Strict starvation means a live producer is behind, not confirmed EOF.
+    (tmp_path / "cache" / "producer_state.json").write_text('{"finished":false}')
     cache = ShardCache(tmp_path / "cache", quota_bytes=config["stream"]["quota_bytes"])
     consumer = StreamConsumer(
         cache, _data_cfg(tmp_path / "cache"), tmp_path / "ledger.jsonl",
@@ -746,3 +748,60 @@ def test_config_fingerprint_stability_and_sensitivity(tmp_path):
     # Determinism across key orderings.
     reordered = {"trainer": base["trainer"], "model": base["model"], "data": base["data"]}
     assert config_fingerprint(reordered) == fp1
+
+
+@pytest.mark.parametrize("policy", ["stop", "train_to_budget", "fixed_epochs", "freeze_snapshot"])
+def test_final_snapshot_policies_and_resume(tmp_path, policy, monkeypatch):
+    _produce(tmp_path, n_subjects=6, gen_hours=10)
+    root = tmp_path / "cache"
+    with ShardCache(root, quota_bytes=512 * 1024**2) as cache:
+        def consumer():
+            return StreamConsumer(cache, _data_cfg(root), tmp_path / "ledger", strict_determinism=True,
+                                  eof_policy=policy, eof_epochs=2, cycle_budget={"max_optimizer_steps": 1})
+        first = consumer()
+        first.open()
+        first.cycle_end(1)
+        if policy == "stop":
+            assert first.state == "eof"
+            return
+        assert first.state == "training" and first.cycle == 1
+        resumed = consumer()
+        resumed.load_state_dict(first.state_dict())
+        if policy in ("fixed_epochs", "freeze_snapshot"):
+            assert resumed.max_cycle_steps is None
+            monkeypatch.setattr(cache, "try_advance", lambda: pytest.fail("polled a frozen view"))
+        else:
+            assert resumed.max_cycle_steps == 1
+        resumed.cycle_end(2)
+        assert resumed.final_cycles == 2
+        resumed.cycle_end(3)
+        if policy == "fixed_epochs":
+            assert resumed.state == "eof" and resumed.cycle == 2
+        else:
+            assert resumed.cycle == 3
+            resumed.exhausted = True
+            resumed.cycle_end(4)
+            assert resumed.state == "eof"
+
+
+def test_repair_is_explicit_and_same_generation_only(tmp_path):
+    from neobert.eeg.trainer import config_fingerprint
+    _produce(tmp_path, n_subjects=8, gen_hours=1 / 50)
+    root = tmp_path / "cache"
+    with ShardCache(root, quota_bytes=512 * 1024**2) as cache:
+        args = cache, _data_cfg(root), tmp_path / "ledger"
+        first = StreamConsumer(*args)
+        first.open()
+        first.step_offset = 1
+        first.apply_cycle_decision({"action": "error", "reason": "network"}, 1)
+        state = first.state_dict()
+        sticky = StreamConsumer(*args)
+        sticky.load_state_dict(state)
+        assert sticky.decide_cycle_end(1)["action"] == "error"
+        repaired = StreamConsumer(*args, recover_terminal=True)
+        repaired.load_state_dict(state)
+        assert repaired.state == "training" and repaired.step_offset == 1
+        assert repaired.cycle_end(1) and repaired.generation == 1
+        with pytest.raises(StreamStateError, match="same generation"):
+            StreamConsumer(*args, recover_terminal=True).load_state_dict(state)
+        assert config_fingerprint({"stream": {}}) == config_fingerprint({"stream": {"recover_terminal": True}})

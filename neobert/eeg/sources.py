@@ -305,23 +305,7 @@ def _read_mne_raw(path: Path, verbose: str = "ERROR") -> Any:
     return mne.io.read_raw(path, **kwargs)
 
 
-def _record_from_mne_raw(
-    raw: Any,
-    path: Path,
-    *,
-    dataset_id: str,
-    subject_id: str | None = None,
-    session_id: str | None = None,
-    reference_type: str = "unknown",
-    unit_scale: float = 1.0,
-    mne_units: str = "uV",
-    include_channels: Sequence[str] | None = None,
-    exclude_channels: Sequence[str] | None = None,
-    start_seconds: float | None = None,
-    max_seconds: float | None = None,
-    coords: bool | np.ndarray | None = None,
-    allow_non_eeg: bool = False,
-) -> SourceRecord:
+def _pick_mne_channels(raw, path, include_channels, exclude_channels, allow_non_eeg):
     import mne
 
     if include_channels or exclude_channels:
@@ -346,25 +330,47 @@ def _record_from_mne_raw(
             raise ValueError(f"no EEG channels found in {path}")
         raw.pick(picks, verbose="ERROR")
 
+
+def _record_from_mne_raw(
+    raw: Any,
+    path: Path,
+    *,
+    dataset_id: str,
+    subject_id: str | None = None,
+    session_id: str | None = None,
+    reference_type: str = "unknown",
+    unit_scale: float = 1.0,
+    mne_units: str = "uV",
+    include_channels: Sequence[str] | None = None,
+    exclude_channels: Sequence[str] | None = None,
+    start_seconds: float | None = None,
+    max_seconds: float | None = None,
+    coords: bool | np.ndarray | None = None,
+    allow_non_eeg: bool = False,
+    sample_bounds: tuple[int, int] | None = None,
+) -> SourceRecord:
     sfreq = float(raw.info["sfreq"])
-    # MNE crop's tmax is the last sample time, not the nominal duration.
-    duration = max(0.0, (raw.n_times - 1) / sfreq)
-    tmin = max(0.0, float(start_seconds or 0.0))
-    if tmin >= duration:
-        raise ValueError(f"start_seconds {tmin} is beyond recording duration {duration}")
-    tmax = duration if max_seconds is None else min(duration, tmin + float(max_seconds))
-    if tmax <= tmin:
-        raise ValueError("recording crop is empty")
-    if tmin > 0 or tmax < duration:
-        raw.crop(tmin=tmin, tmax=tmax, verbose="ERROR")
+    if sample_bounds is None:
+        _pick_mne_channels(raw, path, include_channels, exclude_channels, allow_non_eeg)
+        # MNE crop's tmax is inclusive. Preserve the non-chunked API.
+        duration = max(0.0, (raw.n_times - 1) / sfreq)
+        tmin = max(0.0, float(start_seconds or 0.0))
+        if tmin >= duration:
+            raise ValueError(f"start_seconds {tmin} is beyond recording duration {duration}")
+        tmax = duration if max_seconds is None else min(duration, tmin + float(max_seconds))
+        if tmax <= tmin:
+            raise ValueError("recording crop is empty")
+        if tmin > 0 or tmax < duration:
+            raw.crop(tmin=tmin, tmax=tmax, verbose="ERROR")
+        sample_bounds = (0, raw.n_times)
 
     names = tuple(str(name) for name in raw.ch_names)
     # ``mne_units`` selects the raw unit; ``unit_scale`` then converts that
     # unit to microvolts.  With the default uV both factors are 1.
     try:
-        signal = raw.get_data(units=mne_units)
+        signal = raw.get_data(start=sample_bounds[0], stop=sample_bounds[1], units=mne_units)
     except TypeError:  # pragma: no cover - old MNE fallback
-        signal = raw.get_data()
+        signal = raw.get_data(start=sample_bounds[0], stop=sample_bounds[1])
         if mne_units.lower() in ("uv", "µv", "μv"):
             signal = signal * 1e6
     signal = _coerce_signal(signal, unit_scale)
@@ -468,24 +474,27 @@ def iter_mne_records(
             continue
 
         sfreq = float(raw.info["sfreq"])
-        # MNE treats tmax as the last sample time, i.e. (n_times - 1) / sfreq.
-        duration = max(0.0, (raw.n_times - 1) / sfreq)
-        total_start = max(0.0, float(start_seconds or 0.0))
-        total_stop = duration if max_seconds is None else min(
-            duration, total_start + float(max_seconds)
+        # Half-open sample intervals include the last sample exactly once.
+        # Never copy the whole Raw (some EEGLAB files preload even when
+        # requested lazy) or repeatedly crop its full-length time axis.
+        _pick_mne_channels(raw, path, include_channels, exclude_channels, allow_non_eeg)
+        width = round(chunk_seconds * sfreq)
+        stride = width - round(float(chunk_overlap_seconds) * sfreq)
+        if stride <= 0:
+            raise ValueError("chunk stride must span at least one sample")
+        total_start = max(0, round(float(start_seconds or 0.0) * sfreq))
+        total_stop = raw.n_times if max_seconds is None else min(
+            raw.n_times, total_start + round(float(max_seconds) * sfreq)
         )
         if total_start >= total_stop:
             raise ValueError(f"empty MNE crop for {path}")
         base_session = session_id or _mne_subject_session(raw, path)[1]
         offset = total_start
         index = 0
-        while offset < total_stop - 1e-9:
-            stop = min(total_stop, offset + chunk_seconds)
-            chunk_raw = raw.copy().crop(
-                tmin=offset, tmax=stop, include_tmax=False, verbose="ERROR"
-            )
+        while offset < total_stop:
+            stop = min(total_stop, offset + width)
             yield _record_from_mne_raw(
-                chunk_raw,
+                raw,
                 path,
                 dataset_id=dataset_id,
                 subject_id=subject_hint,
@@ -493,16 +502,13 @@ def iter_mne_records(
                 reference_type=reference_type,
                 unit_scale=scale,
                 mne_units=mne_units,
-                include_channels=include_channels,
-                exclude_channels=exclude_channels,
-                start_seconds=None,
-                max_seconds=None,
+                sample_bounds=(offset, stop),
                 coords=coords,
                 allow_non_eeg=allow_non_eeg,
             )
             index += 1
-            offset = stop - float(chunk_overlap_seconds)
-            if stop >= total_stop - 1e-9:
+            offset += stride
+            if stop == total_stop:
                 break
 
 

@@ -41,7 +41,9 @@ def _worker(rank, root, port):
         param = next(trainer.objective.parameters())
         initial = param.detach().clone()
         tracker = trainer._exposure_tracker
-        tracker.observe(np.array([1, 4 + rank]), np.array([2, 2 + rank]), 10 + rank, rank)
+        tracker.observe(np.array([1, 4 + rank]), np.array([2, 2 + rank]), 10 + rank, rank,
+                        dataset_ids=np.array([0, 65 + rank]), tokens_per_draw=np.array([3, 7 + rank]),
+                        fresh=np.array([True, False]))
         trainer._data_wait_seconds = 0.5 + rank
         trainer.global_step = 1
         mask_rng = trainer.generator.get_state()
@@ -53,6 +55,11 @@ def _worker(rank, root, port):
         summary = trainer._merge_exposure()
         assert summary["valid_tokens"] == 28 and summary["samples"] == 5
         assert summary["unique_subjects_seen"] == 2
+        assert summary["new_subject_fraction"] == .5
+        assert summary["new_window_fraction"] == .5
+        assert summary["new_token_fraction"] == 6 / 21
+        assert summary["dataset_exposure"]["0"] == {"samples": 2, "valid_tokens": 6}
+        assert summary["dataset_exposure"]["66"]["valid_tokens"] == 8
         assert summary["max_subject_exposure"] == 3
         assert summary["max_window_exposure"] == 2
         assert summary["unique_windows_seen"] == 4
@@ -66,6 +73,7 @@ def _worker(rank, root, port):
         assert torch.equal(mask_rng, trainer.generator.get_state())
         np.testing.assert_array_equal(trainer._exposure["window_counts"], [0, 2, 0, 0, 1, 1])
         assert trainer._exposure["valid_tokens"] == 21
+        assert trainer._merge_exposure()["new_token_fraction"] == 6 / 21
 
         with ShardCache(cache_dir, quota_bytes=1 << 27) as cache:
             consumer = StreamConsumer(

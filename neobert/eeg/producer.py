@@ -178,6 +178,8 @@ class Producer:
             # payloads exist exactly once on disk.
             install_mode=str(_get(stream, "install_mode", "auto")),
             disk_reserve_bytes=int(_get(stream, "disk_reserve_bytes", 256 * 1024 * 1024)),
+            physical_high_watermark=_get(stream, "physical_high_watermark"),
+            physical_low_watermark=_get(stream, "physical_low_watermark"),
             append_only=bool(_get(stream, "append_only", False)),
         )
 
@@ -361,6 +363,7 @@ class Producer:
                 if name not in self._indexes:
                     self.acquisition.mark("indexing")
                     self._indexes[name] = list(enumerate_recordings(spec, reserve=self.acquisition.reserve))
+                    self.acquisition.pin_index(spec, self._indexes[name])
                 return iter(self._indexes[name])
             return iter(_iter_source(spec))
         iterators = [(spec, records(spec)) for spec in self._specs]
@@ -374,67 +377,82 @@ class Producer:
                     active.remove(entry)
                 # A failed source iterator cannot resume: it is not EOF.
 
-    def _ready_records(self, defer_train, state):
+    def _ready_records(self, defer_train, state, seal):
         """Single-flight raw prefetch: never fetch a bundle policy will drop.
 
-        A prefetched bundle that is already on disk MUST be emitted before
-        any later record is skipped: the raw-quota ledger charges it, and a
-        dropped bundle would leak both the file and its admission slot.
+        Two invariants:
+        - skipped entries never overwrite the in-flight slot;
+        - raw staging is admitted only after ``seal()`` had a chance to
+          finalize the current generation, because finalization is what
+          commits recordings and therefore releases their raw files.
         """
+        def emit(slot, next_uid=""):
+            yield slot
+            if slot[2] is not None and self.acquisition.at_high_watermark(next_uid):
+                seal()
+
         pending = None
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="raw-fetch") as pool:
             for spec, record in self._round_robin_records():
                 future = None
+                if defer_train and state["val_done"]:
+                    break
                 if isinstance(record, RecordingBundle):
                     val = self.policy.is_val(record)
                     subject = self.policy.canonical_subject(record)
                     cap = self.subject_budget_windows_by_dataset.get(
                         record.dataset_id, self.subject_budget_windows
                     )
-                    skip = (
+                    if pending and self.policy.canonical_subject(pending[1]) == subject:
+                        yield from emit(pending)
+                        pending = None
+                    if (
                         self.policy.is_heldout(record)
                         or (defer_train and not val)
                         or (val and state["val_done"])
-                        or cap and self._subject_usage.get(subject, 0) >= cap
-                        or self.cache.db.execute(
-                            "SELECT 1 FROM committed_recordings WHERE recording_key=?",
-                            (record.source_key,),
-                        ).fetchone() is not None
-                    )
-                    if pending and (
-                        skip or self.policy.canonical_subject(pending[1]) == subject
+                        or self.acquisition.done(record.source_key)
+                        or (cap and self._subject_usage.get(subject, 0) >= cap
+                            and not self.acquisition.staged(record.source_key))
                     ):
-                        yield pending
-                        pending = None
-                    if skip:
                         continue
+                    if self.acquisition.raw_limit:
+                        record = record.with_sizes()
+                        if pending and self.acquisition.would_block(record, pending[1]):
+                            # Drain the in-flight slot before sealing. Its raw
+                            # reservation may not even be in SQLite yet.
+                            yield from emit(pending)
+                            pending = None
+                        if self.acquisition.would_block(record):
+                            seal()
+                            if val and state["val_done"]:
+                                continue
                     future = pool.submit(self.acquisition.prefetch, record)
                 if pending:
-                    yield pending
+                    yield from emit(pending, record.source_key if future else "")
                 pending = (spec, record, future)
                 if defer_train or future is None or not state["val_done"]:
-                    yield pending
+                    yield from emit(pending)
                     pending = None
             if pending:
-                yield pending
+                yield from emit(pending)
 
     def _decode(self, spec, bundle, future):
+        """Prefetched bundle -> lazy SourceRecord iterator.
+
+        Chunked sources (`chunk_seconds`) yield one record per temporal slice
+        and must not be materialized: each chunk is read from the raw file and
+        ingested before the next is built, so peak memory stays one chunk.
+        """
         try:
             primary = future.result()
         except ValueError as exc:
             raise AcquisitionError(f"invalid transport metadata: {exc}") from exc
         self.acquisition.mark("decoding", current_recording_uid=bundle.source_key)
-        local = dict(spec, paths=[primary], subject_id=bundle.subject_id, recursive=False)
+        local = dict(spec, paths=[primary], dataset_id=bundle.dataset_id,
+                     subject_id=bundle.subject_id, recursive=False)
         local.pop("acquire")
         local.pop("subject_regex", None)
-        records = iter(_iter_source(local))
-        record = next(records, None)
-        if record is None or next(records, None) is not None:
-            raise AcquisitionError("streaming bundles require one complete recording per primary file")
-        if record.subject_id != bundle.subject_id or record.dataset_id.lower() != bundle.dataset_id:
-            raise AcquisitionError("recording identity changed after admission")
-        record.source_key = bundle.source_key
-        return record
+        return iter(_iter_source(local))
 
     def _ingest_one(self, record: Any, spec: Any, writer: ShardWriter, forced_split: Optional[str]) -> Dict[str, Any]:
         """Run one record through the standard gates into ``writer``.
@@ -896,6 +914,8 @@ class Producer:
                 record_keys=gen_keys, record_statuses=gen_statuses, record_reasons=gen_reasons,
             )
             gen_keys = []
+            gen_statuses.clear()
+            gen_reasons.clear()
             log.info(
                 "generation %d complete: %d windows (%.2f h, %s)",
                 generation, train_windows, _window_hours(train_windows, ws),
@@ -948,114 +968,157 @@ class Producer:
             )
             train_windows = 0
 
+        def commit_rejections(keys, statuses, reasons, gen):
+            # A QC-only split has no payload to publish or usage to merge.
+            if not keys:
+                return
+            with self.cache.db:
+                self.cache.db.executemany(
+                    "INSERT INTO committed_recordings(recording_key,generation,committed_at,status,reason) "
+                    "VALUES(?,?,?,?,?)",
+                    ((k, gen, time.time(), statuses[k], reasons[k]) for k in keys),
+                )
+            self.acquisition.release_committed()
+            keys.clear()
+            statuses.clear()
+            reasons.clear()
+
+        def seal_for_raw() -> None:
+            if val_writer is not None and not val_windows:
+                commit_rejections(val_keys, val_statuses, val_reasons, VAL_METADATA_GENERATION)
+            if not train_windows:
+                commit_rejections(gen_keys, gen_statuses, gen_reasons, generation)
+            if val_writer is not None and (val_windows or train_windows):
+                log.info("sealing validation early under raw pressure")
+                finish_validation()
+            if train_windows:
+                log.info("sealing generation %d under raw pressure", generation)
+                finish_generation()
+
+        def ingest_record(spec, record, key, defer_train) -> None:
+            nonlocal val_windows, train_windows
+            self.acquisition.mark(
+                "processing", current_recording_uid=key, pending_generation=generation
+            )
+            # Exactly-once (P0-2): the key is committed atomically with the
+            # generation that consumed the record, so a restart skips
+            # precisely the work already guaranteed durable.
+            if self.cache.db.execute(
+                "SELECT 1 FROM committed_recordings WHERE recording_key = ?", (key,)
+            ).fetchone() is not None:
+                return
+            # In-memory exactly-once across passes (val is durable only after
+            # its writer finalizes).
+            if key in val_statuses or key in gen_statuses:
+                return
+            if self.policy.is_heldout(record):
+                return
+            if self.policy.is_val(record):
+                if val_writer is not None:
+                    outcome = self._ingest_one(record, spec, val_writer, forced_split="val")
+                    val_windows += int(outcome["windows"])
+                    if outcome["status"] in COMMITTABLE_STATUSES:
+                        val_keys.append(key)
+                        val_statuses[key] = outcome["status"]
+                        val_reasons[key] = outcome["reason"]
+                # Val subjects never enter train — even after val closes.
+            else:
+                if defer_train:
+                    return
+                outcome = self._ingest_one(record, spec, train_writer, forced_split="train")
+                train_windows += int(outcome["windows"])
+                if outcome["status"] in COMMITTABLE_STATUSES:
+                    gen_keys.append(key)
+                    gen_statuses[key] = outcome["status"]
+                    gen_reasons[key] = outcome["reason"]
+            persist_counters()
+
+            byte_cap_hit = (
+                self.generation_max_bytes is not None
+                and self._admitted_bytes.get((generation, 0), 0) + train_writer.open_bytes()
+                >= self.generation_max_bytes
+            )
+            # A generation may not finalize while validation is still open:
+            # validation must register before any train generation, or the
+            # consumer's first advance (which requires validation) can never
+            # happen while gen1 admission waits on it.
+            if val_writer is None and (
+                train_windows >= gen_target_windows
+                or (byte_cap_hit and train_windows > 0)
+            ):
+                finish_generation()
+
+        def ingest_bundle(spec, bundle, future, defer_train):
+            uid = bundle.source_key
+            chunks = 0
+            records = None
+            while True:
+                try:
+                    if records is None:
+                        records = self._decode(spec, bundle, future)
+                    chunk = next(records, None)
+                    if chunk is None and not chunks:
+                        raise CorruptRecording("empty remote recording")
+                except (CorruptRecording, ValueError) as exc:
+                    # Never quarantine a writer failure or the remainder of a
+                    # partially committed recording as a complete bundle.
+                    if chunks or not self.continue_on_error or self.cache.db.execute(
+                        "SELECT 1 FROM committed_recordings WHERE recording_key>=? "
+                        "AND recording_key<? LIMIT 1", (uid + "|", uid + "}"),
+                    ).fetchone():
+                        raise
+                    with self.cache.db:
+                        self.cache.db.execute("UPDATE acquisitions SET chunks=1 WHERE uid=?", (uid,))
+                        self.cache.db.execute(
+                            "INSERT INTO committed_recordings(recording_key,generation,committed_at,status,reason) "
+                            "VALUES(?,?,?,?,?)",
+                            (uid, VAL_METADATA_GENERATION if self.policy.is_val(bundle) else generation,
+                             time.time(), STATUS_QC_REJECTED, str(exc)[:500]),
+                        )
+                    self.acquisition.release_committed(uid)
+                    log.warning("quarantined %s: %s", uid, exc)
+                    return
+                if chunk is None:
+                    break
+                if chunk.dataset_id != bundle.dataset_id or chunk.subject_id != bundle.subject_id:
+                    raise AcquisitionError("decoded recording identity disagrees with admission")
+                if chunks and not bundle.chunked:
+                    raise AcquisitionError("multiple records without chunk_seconds")
+                chunk.source_key = f"{uid}|{chunks:08d}" if bundle.chunked else uid
+                ingest_record(spec, chunk, chunk.source_key, defer_train)
+                chunks += 1
+                del chunk
+            if bundle.chunked:
+                self.acquisition.set_chunks(uid, chunks)
+
         def run_pass(defer_train: bool) -> int:
-            """Iterate all sources once; returns how many records were seen.
+            """Iterate all sources once; returns how many bundles were seen.
 
             ``defer_train`` skips train-routed records entirely (validation
             pass): their keys are never committed, so a later pass re-ingests
             them exactly once.
             """
-            nonlocal val_windows, train_windows
             positions: Dict[str, int] = {}
             seen = 0
-            for spec, record, future in self._ready_records(defer_train, state):
+            for spec, record, future in self._ready_records(
+                defer_train, state, seal_for_raw
+            ):
                 seen += 1
                 spec_name = str(_get(spec, "name", _get(spec, "dataset_id", "source")))
                 position = positions.get(spec_name, 0)
                 positions[spec_name] = position + 1
                 key = getattr(record, "source_key", None) or f"{spec_name}:{position}"
-                self.acquisition.mark("processing", current_recording_uid=key, pending_generation=generation)
 
-                # Exactly-once (P0-2): the key is committed atomically with
-                # the generation that consumed the record, so a restart skips
-                # precisely the work already guaranteed durable.  SQLite point
-                # lookup, indexed by primary key — no unbounded in-memory set.
-                if self.cache.db.execute(
-                    "SELECT 1 FROM committed_recordings WHERE recording_key = ?", (key,)
-                ).fetchone() is not None:
-                    continue
-
-                # In-memory exactly-once across passes: a record ingested in
-                # the validation pass is durable-but-uncommitted until its
-                # writer finalizes, so the committed-key check alone cannot
-                # see it.  Without this the second pass re-ingests every
-                # pass-1 val record and overwrites its outcome status —
-                # e.g. a QC_REJECTED vanishing under a later SUCCESS.
-                if key in val_statuses or key in gen_statuses:
-                    continue
-
-                if self.policy.is_heldout(record):
-                    # Governance routing (P0-4): heldout records are dropped
-                    # here — never written, never counted as train or val.
-                    continue
-
-                if future is not None:
-                    try:
-                        record = self._decode(spec, record, future)
-                    except (CorruptRecording, ValueError) as exc:
-                        if not self.continue_on_error:
-                            raise
-                        self.cache.db.execute(
-                            "INSERT OR IGNORE INTO committed_recordings(recording_key,generation,committed_at,status,reason) VALUES(?,?,?,?,?)",
-                            (key, -1 if self.policy.is_val(record) else generation,
-                             time.time(), STATUS_QC_REJECTED, str(exc)[:500]))
-                        self.cache.db.commit()
-                        self.acquisition.release_committed()
-                        log.warning("quarantined %s: %s", key, exc)
-                        continue
-                if self.policy.is_val(record):
-                    if val_writer is not None:
-                        outcome = self._ingest_one(record, spec, val_writer, forced_split="val")
-                        val_windows += int(outcome["windows"])
-                        # P0-2: only committable outcomes land in the exactly-
-                        # once ledger.  RETRYABLE/PARTIAL never reach here —
-                        # they raise — so a committed key always means "this
-                        # record can never yield more data".
-                        if outcome["status"] in COMMITTABLE_STATUSES:
-                            val_keys.append(key)
-                            val_statuses[key] = outcome["status"]
-                            val_reasons[key] = outcome["reason"]
-                    # Val subjects never enter train — even after val closes.
+                if future is None:
+                    ingest_record(spec, record, key, defer_train)
                 else:
-                    if defer_train:
-                        continue
-                    outcome = self._ingest_one(record, spec, train_writer, forced_split="train")
-                    train_windows += int(outcome["windows"])
-                    if outcome["status"] in COMMITTABLE_STATUSES:
-                        gen_keys.append(key)
-                        gen_statuses[key] = outcome["status"]
-                        gen_reasons[key] = outcome["reason"]
-                persist_counters()
-
+                    ingest_bundle(spec, record, future, defer_train)
+                # Even if the validation target was reached mid-recording,
+                # register only after its final chunk count is durable.
                 if val_writer is not None and val_windows >= val_target_windows:
                     finish_validation()
                     if defer_train:
-                        # Validation complete: end the first pass now and
-                        # start the training pass — remaining records are
-                        # covered by the re-iteration.
                         break
-
-                # The byte cap counts sealed shards at admission plus the
-                # unsealed tail the writer is still holding (P0-3) — without
-                # the open bytes the cap overshoots by up to one full shard
-                # per bucket.
-                byte_cap_hit = (
-                    self.generation_max_bytes is not None
-                    and self._admitted_bytes.get((generation, 0), 0) + train_writer.open_bytes()
-                    >= self.generation_max_bytes
-                )
-                # A generation may not finalize while validation is still
-                # open.  Ordering invariant: validation registers before any
-                # train generation, because the consumer's first advance
-                # requires validation — finalizing gen0 early admits gen1
-                # shards whose backpressure gate blocks on consumer progress
-                # that can never happen, a circular wait (verified deadlock
-                # in test_no_train_records_dropped_under_backpressure).
-                if val_writer is None and (
-                    train_windows >= gen_target_windows
-                    or (byte_cap_hit and train_windows > 0)
-                ):
-                    finish_generation()
             return seen
 
         try:
@@ -1098,12 +1161,9 @@ class Producer:
             self._save_state(state)
         else:
             _close_unfinalized(train_writer)
-            if gen_keys:
-                with self.cache.db:
-                    self.cache.db.executemany(
-                        "INSERT OR IGNORE INTO committed_recordings(recording_key,generation,committed_at,status,reason) VALUES(?,?,?,?,?)",
-                        [(k, generation, time.time(), gen_statuses[k], gen_reasons[k]) for k in gen_keys])
-                self.acquisition.release_committed()
+            commit_rejections(gen_keys, gen_statuses, gen_reasons, generation)
+        if self.cache.db.execute("SELECT 1 FROM acquisitions WHERE released=0 LIMIT 1").fetchone():
+            raise AcquisitionError("uncommitted raw bundles remain at source exhaustion")
         # EOF signal (P0-5): consumers waiting on the next generation can
         # distinguish "producer is merely slow" from "the corpus is finite
         # and done" — replay-padding past this point double-counts data the

@@ -78,3 +78,23 @@ def test_mixed_prefix_and_cross_dataset_alias_exposure_cap():
                          max_window_exposure=1, window_counts=np.ones(70))
     rows = np.concatenate(list(sampler))
     assert len(rows) == len(set(rows)) == 4 and min(rows) >= 70
+
+
+def test_eof_training_runs_to_budget_and_restores_frozen_plan(tmp_path):
+    cache, out = tmp_path / "cache", tmp_path / "run"
+    _produce(tmp_path, n_subjects=6, gen_hours=10)
+    cfg = _make_stream_cfg(cache, out, max_steps=2)
+    cfg["stream"].update(eof_policy="train_to_budget", cycle_budget={"max_optimizer_steps": 1},
+                         sampling={"exposure_aware": True, "max_window_exposure": 1})
+    cfg["trainer"].update(save_steps=1, eval_interval=0)
+    run_pretraining(cfg, accelerator=_accelerator(out))
+    cfg["trainer"].update(resume=True, max_steps=3)
+    run_pretraining(cfg, accelerator=_accelerator(out))
+    state = json.loads((out / "trainer_state.json").read_text())
+    assert state["step"] == 3
+    assert state["stream_state"]["final_cycles"] == 2
+    assert state["stream_state"]["replay_count"] == 0
+    assert state["exposure"]["max_window_exposure"] == 1
+    assert state["exposure"]["new_token_fraction"] == 1
+    assert state["exposure"]["new_subject_fraction"] == 1
+    assert sum(d["valid_tokens"] for d in state["exposure"]["dataset_exposure"].values()) == state["exposure"]["valid_tokens"]

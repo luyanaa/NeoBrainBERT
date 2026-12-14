@@ -186,6 +186,14 @@ def test_mne_fif_adapter_when_installed(tmp_path):
     assert len(chunks) == 3
     assert chunks[0].session_id.endswith("chunk0000")
     assert chunks[0].signal.shape[0] == 4
+    full = next(sources.iter_mne_records([path], dataset_id="mne-demo"))
+    np.testing.assert_array_equal(np.concatenate([c.signal for c in chunks], axis=1), full.signal)
+    overlap = list(sources.iter_mne_records(
+        [path], dataset_id="mne-demo", start_seconds=0.5, max_seconds=3.0,
+        chunk_seconds=2.0, chunk_overlap_seconds=0.5,
+    ))
+    np.testing.assert_array_equal(overlap[0].signal, full.signal[:, 128:640])
+    np.testing.assert_array_equal(overlap[1].signal, full.signal[:, 512:896])
 
 
 def test_moabb_adapter_contract_when_mne_installed():

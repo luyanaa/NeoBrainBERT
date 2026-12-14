@@ -120,6 +120,10 @@ def download_member(entry, dest, *, timeout=60, reserve_bytes=0, progress=None, 
     archive, info, end = entry["zip_member"]
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
+    # ZIP members restart at their local header. A stale partial or failed
+    # CRC must not occupy a second bundle's worth of space during the retry.
+    part = dest.with_name(dest.name + ".part")
+    part.unlink(missing_ok=True)
     if dest.is_file() and dest.stat().st_size == info.file_size:
         crc = 0
         with dest.open("rb") as file:
@@ -127,9 +131,9 @@ def download_member(entry, dest, *, timeout=60, reserve_bytes=0, progress=None, 
                 crc = zlib.crc32(block, crc)
         if crc == info.CRC:
             return dict(size=info.file_size, bytes_downloaded=0, skipped=True, resumed=False)
+    dest.unlink(missing_ok=True)
     if _disk_free_bytes(dest.parent) < info.file_size + reserve_bytes:
         raise AcquisitionError("insufficient space for uncompressed recording")
-    part = dest.with_name(dest.name + ".part")
     source = archive.fp
     received = 0
     for attempt in range(3):

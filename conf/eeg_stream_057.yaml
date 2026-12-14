@@ -8,7 +8,18 @@ stream:
   staging_dir: data/057/staging
   quota_bytes: 25769803776          # 24 GiB store; allow extra space for hardlink pins
   network_quota_bytes: 8589934592   # campaign transfer reservations, incl. retries
-  raw_quota_bytes: 6442450944
+  # Hysteresis: reclaim at 80% used, stop at 65%; keeps a 15-20% margin.
+  physical_high_watermark: 0.80
+  physical_low_watermark: 0.65
+  # Producer EOF is a data fact: keep training the final snapshot until the
+  # token/step budget or an exposure cap ends the run. For explicit recovery
+  # after fixing a producer error, set stream.recover_terminal=true on resume.
+  eof_policy: train_to_budget
+  # Other policies: stop, fixed_epochs (set eof_epochs), freeze_snapshot.
+  raw_staging_fraction: 0.12       # 12% of the raw filesystem
+  raw_quota_bytes: 6442450944      # and never more than 6 GiB, including partials
+  # raw_high_watermark is in bytes; default 90% of the smaller cap.
+  # A single bundle must fit the hard cap, including all sidecars.
   heartbeat_interval_seconds: 10
   governance:
     dataset_dependencies:
@@ -82,6 +93,7 @@ sources:
     subject_regex: '^sub-(?P<subject>[A-Za-z0-9]+)_'
     reference_type: unknown
     exclude_channels: [Cz]   # reference; keep E1–E128
+    chunk_seconds: 300
     coords: montage
     acquire:
       mode: streaming

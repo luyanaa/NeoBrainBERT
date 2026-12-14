@@ -50,11 +50,13 @@ def test_zip_range_selection_crc_and_directory_pin(tmp_path):
             assert dest.read_bytes() == signal and sum(progress) == end - first
             assert download_member(entry, dest)["skipped"]
             assert ranges == [(directory, len(data)), (first, end)]
-            dest.unlink()
+            dest.write_bytes(bytes(len(signal)))
+            dest.with_name("102.edf.part").write_bytes(b"aborted")
             data[end - 5] ^= 1
             with pytest.raises(AcquisitionError):
                 download_member(entry, dest)
             assert not dest.exists()
+            assert not dest.with_name("102.edf.part").exists()
             data[directory + 3] ^= 1
             with pytest.raises(AcquisitionError, match="SHA-256"):
                 zip_index(cfg)
