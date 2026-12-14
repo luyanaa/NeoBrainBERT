@@ -130,6 +130,17 @@ data:
   max_hours_per_subject: 2.0
   dataset_alpha: 0.6
   subject_alpha: 0.6
+  # Cross-bucket token budget. Measured on the enumerated 057 corpus (64 NMT
+  # EDFs, 19ch; 32 HBN .set, 128ch; ~2384 + 580 projected windows): natural
+  # token mix is 0.358 / 0.642 with 18 + 18 steps, so one pass already
+  # balances the two buckets. Any deliberate rebalance spends repetition,
+  # which max_window_exposure=4 bounds:
+  #   token-equal    {0: 0.50, 3: 0.50}  repeat 1.5 -> cap life 3.0 epochs
+  #   subject-equal  {0: 0.67, 3: 0.33}  repeat 2.0 -> cap life 2.3 epochs
+  # Leave shares unset: corpus-specific constants go stale as the producer
+  # adds sources, and an over-tight share shrinks the plan instead of fixing
+  # the mixture.
+  bucket_token_repeat: 1.0
   drop_last: true
   num_workers: 4
   prefetch_factor: 2

@@ -117,6 +117,15 @@ def test_bucket_budget_composes_with_token_mix():
     assert sampler.last_bucket_token_shares[3] == pytest.approx(0.5, abs=0.05)
 
 
+def test_bucket_budget_natural_shares_keep_one_pass():
+    # Shares equal to the plan's own token masses must reproduce the one-pass
+    # plan exactly; float error must not floor an exact step count away.
+    ds = _bucket_corpus()
+    sampler, batches = _bucket_plan(ds, shares={0: 100 / 132, 3: 32 / 132})
+    assert sum(len(b) for b in batches) == 54
+    assert sampler.last_bucket_token_shares[3] == pytest.approx(32 / 132, abs=1e-6)
+
+
 def test_bucket_token_budget_is_off_by_default():
     ds = _bucket_corpus()
     sampler, batches = _bucket_plan(ds, shares=None)

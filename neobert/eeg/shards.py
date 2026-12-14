@@ -1783,7 +1783,9 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
         )
         tokens = float((cost * avail).sum())
         ideal = shares * tokens / cost
-        quota = np.clip(np.floor(ideal).astype(np.int64), 0, caps)
+        # +1e-9: shares derived from the plan's own token masses land exactly
+        # on a step boundary, and float error must not drop a whole batch.
+        quota = np.clip(np.floor(ideal + 1e-9).astype(np.int64), 0, caps)
         if not quota.any():
             logger.warning(
                 "bucket token budget would emit no batches (%s); keeping the "
