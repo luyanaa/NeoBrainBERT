@@ -208,13 +208,50 @@ def test_sadl_unimplemented_loss_keys_fail_closed(tmp_path):
     out_dir = tmp_path / "run_sadl_reject"
     _build_test_corpus(corpus_dir)
     cfg = _make_cfg(corpus_dir, out_dir, max_steps=1)
-    cfg["objective"]["sadl"] = {"enabled": True, "weight": 0.01}
+    cfg["objective"]["sadl"] = {"bregman": True}
     acc = Accelerator(
         cpu=True,
         mixed_precision="no",
         project_config=ProjectConfiguration(str(out_dir), automatic_checkpoint_naming=True),
     )
     with pytest.raises(ValueError, match="not implemented"):
+        build_trainer(cfg, accelerator=acc)
+
+
+def test_sadl_supply_loss_runs_and_logs(tmp_path):
+    corpus_dir = tmp_path / "corpus"
+    out_dir = tmp_path / "run_sadl_e"
+    _build_test_corpus(corpus_dir)
+    cfg = _make_cfg(corpus_dir, out_dir, max_steps=2)
+    cfg["objective"].update(
+        sigreg_weight=0.05,
+        sadl={"enabled": True, "weight": 0.01, "diagnostics": True},
+    )
+    acc = Accelerator(
+        cpu=True,
+        mixed_precision="no",
+        project_config=ProjectConfiguration(str(out_dir), automatic_checkpoint_naming=True),
+    )
+    trainer = run_pretraining(cfg, accelerator=acc)
+    diag = trainer.last_diagnostics
+    assert 0.0 <= diag["sadl_demand"] <= 1.0
+    assert 0.0 <= diag["sadl_supply"] <= 1.0
+    assert 0.0 < diag["cap_exc_last"] <= 1.0
+    assert torch.isfinite(trainer.last_loss).item()
+
+
+def test_sadl_enabled_without_sigreg_fails_closed(tmp_path):
+    corpus_dir = tmp_path / "corpus"
+    out_dir = tmp_path / "run_sadl_no_sigreg"
+    _build_test_corpus(corpus_dir)
+    cfg = _make_cfg(corpus_dir, out_dir, max_steps=1)
+    cfg["objective"]["sadl"] = {"enabled": True}
+    acc = Accelerator(
+        cpu=True,
+        mixed_precision="no",
+        project_config=ProjectConfiguration(str(out_dir), automatic_checkpoint_naming=True),
+    )
+    with pytest.raises(ValueError, match="sigreg_weight"):
         build_trainer(cfg, accelerator=acc)
 
 

@@ -35,6 +35,8 @@ import torch
 __all__ = [
     "CAPACITY_DIAGNOSTIC_KEYS",
     "excitation_capacity",
+    "regularizer_zero_value",
+    "sadl_excitation_loss",
     "transmission_capacity",
     "regularizer_readout",
     "supply_loss",
@@ -42,6 +44,23 @@ __all__ = [
 ]
 
 _EPS = 1e-8
+
+# Demand readout convention (documented so SADL-E is reproducible):
+#
+#   D(0) = value of the *same* Demand Regularizer on a shape-matched zero
+#          representation.  For TC-SIGReg (Epps-Pulley sketch against N(0,1))
+#          a zero representation has empirical CF exactly 1 at every knot, so
+#          D(0) is the quadrature sum of (1 - exp(-t^2/2))^2 and depends only
+#          on num_knots/t_max/bandwidth - not on batch shape, mask, sample
+#          count or the random slice directions.  :func:`regularizer_zero_value`
+#          evaluates it in fp64, avoiding a per-step forward pass.
+#
+#   F_reg = clip(1 - D(Z)/D(0), 0, 1), and if D(0) <= eps the readout is 0:
+#          a regularizer whose zero-input value is (numerically) zero carries
+#          no scale to normalise against, so it contributes no demand.
+#
+#   q = F_reg ** alpha * F_exc(Z) ** (1 - alpha), alpha = 0.5 reproduces the
+#          paper's sqrt(F_reg * F_exc(Z)); expose alpha only for ablation.
 
 # Keys returned by :func:`capacity_report`; the trainer logs exactly these.
 CAPACITY_DIAGNOSTIC_KEYS = (
@@ -99,8 +118,13 @@ def excitation_capacity(
     centred = x - x.mean(dim=0, keepdim=True)
     cov = centred.transpose(0, 1) @ centred / n
     energy = torch.clamp(x.pow(2).sum() / (n * d), min=eps)
-    spectrum = torch.linalg.eigvalsh(0.5 * (cov + cov.transpose(0, 1)) / energy)
-    numerator = torch.log1p(gamma * spectrum.clamp_min(0.0)).sum()
+    # logdet(I + gamma*Sigma/e) via Cholesky: the shifted matrix is SPD even
+    # when Sigma is rank deficient, and unlike eigvalsh its backward pass has
+    # no 1/(lambda_i - lambda_j) terms that blow up on the repeated zero
+    # eigenvalues of a finite-batch covariance.
+    eye = torch.eye(d, dtype=x.dtype, device=x.device)
+    factor = torch.linalg.cholesky(eye + gamma * cov / energy)
+    numerator = 2.0 * torch.log(torch.diagonal(factor)).sum()
     denominator = m * torch.log1p(torch.tensor(gamma * d / m, dtype=x.dtype, device=x.device))
     return (numerator / denominator).clamp(0.0, 1.0)
 
@@ -180,6 +204,77 @@ def supply_loss(
     """
     ratio = (demand.float() + eps) / (supply.float() + eps)
     return torch.clamp(torch.log(ratio), min=0.0).pow(2)
+
+
+def regularizer_zero_value(
+    *,
+    num_knots: int = 17,
+    t_max: float = 3.0,
+    bandwidth: float = 1.0,
+) -> float:
+    """``D(0)`` for TC-SIGReg: the Epps-Pulley quadrature at a zero input.
+
+    A zero representation has empirical characteristic function exactly one,
+    so the statistic is ``sum_k w_k (1 - exp(-t_k^2/2))^2`` with the same
+    trapezoid/Gaussian weights :func:`~neobert.eeg.heads.sigreg_loss` uses.
+    Accumulated in fp64; independent of batch shape, mask, sample count and
+    slice directions.
+    """
+    if num_knots < 2:
+        raise ValueError("num_knots must be >= 2")
+    if t_max <= 0.0 or bandwidth <= 0.0:
+        raise ValueError("t_max and bandwidth must be positive")
+    knots = torch.linspace(0.0, float(t_max), int(num_knots), dtype=torch.float64)
+    target = torch.exp(-0.5 * knots.pow(2))
+    weights = torch.exp(-0.5 * (knots / float(bandwidth)).pow(2))
+    trap = torch.ones_like(knots)
+    trap[0] = 0.5
+    trap[-1] = 0.5
+    quad = weights * trap * (float(t_max) / float(num_knots - 1))
+    return float(((1.0 - target).pow(2) * quad).sum())
+
+
+def sadl_excitation_loss(
+    source: torch.Tensor,
+    endpoint: torch.Tensor,
+    *,
+    regularizer_value: torch.Tensor,
+    regularizer_zero: float,
+    mode: str = "excitation_only",
+    alpha: float = 0.5,
+    gamma: float = 1.0,
+    rho: float = 1e-3,
+    eps: float = _EPS,
+):
+    """One-sided SADL supply loss on aligned ``(N, D)`` row sets.
+
+    The demand ``q`` is read from the *detached* endpoint and the current
+    Demand Regularizer value; the supply ``k`` keeps the graph through
+    ``source``, so the correction reaches the encoder tap and never the
+    endpoint side.  Returns ``(loss, q, k)`` with ``q`` and ``k`` detached.
+
+    ``mode="excitation_only"`` uses ``F_exc(source)``; ``"excitation_transmission"``
+    takes the weaker of excitation and regularized-CCA transmission to the
+    detached endpoint.
+    """
+    if mode not in ("excitation_only", "excitation_transmission"):
+        raise ValueError(
+            "sadl mode must be 'excitation_only' or 'excitation_transmission'"
+        )
+    if not 0.0 <= alpha <= 1.0:
+        raise ValueError("demand alpha must be in [0, 1]")
+    z = endpoint.detach()
+    q_reg = regularizer_readout(regularizer_value.detach(), torch.as_tensor(
+        regularizer_zero, dtype=torch.float32, device=z.device
+    ), eps=eps)
+    q_exc = excitation_capacity(z, gamma=gamma, eps=eps)
+    demand = q_reg.pow(alpha) * q_exc.pow(1.0 - alpha)
+    supply = excitation_capacity(source, gamma=gamma, eps=eps)
+    if mode == "excitation_transmission":
+        supply = torch.minimum(
+            supply, transmission_capacity(source, z, gamma=gamma, rho=rho, eps=eps)
+        )
+    return supply_loss(demand, supply), demand.detach(), supply.detach()
 
 
 def _masked_center(

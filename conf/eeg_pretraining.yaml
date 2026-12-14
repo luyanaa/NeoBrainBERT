@@ -54,8 +54,19 @@ objective:
   # loss, parameters or schedule change. The one-sided supply loss is a later
   # stage, so extra keys here are rejected rather than silently ignored.
   sadl:
+    # SADL-D: capacity diagnostics (no loss).
     diagnostics: false
-    source_depth: 7       # 3/7/12 taps: F_tr from depth 7 to the endpoint
+    # SADL-E: one-sided supply loss on the source tap. Needs sigreg_weight > 0
+    # because the demand readout divides by the TC-SIGReg zero-input value:
+    # D(0) = sum_k w_k (1 - exp(-t_k^2/2))^2, independent of batch shape,
+    # mask and slice directions. q = F_reg^a * F_exc(Z)^(1-a), a = 0.5.
+    enabled: false
+    weight: 0.01
+    mode: excitation_only   # or excitation_transmission
+    demand_alpha: 0.5
+    gamma: 1.0
+    rho: 1.0e-3
+    source_depth: 7       # 3/7/12 taps: source depth 7, endpoint is the last tap
     max_stat_samples: 1024
 
   momentum: 0.996

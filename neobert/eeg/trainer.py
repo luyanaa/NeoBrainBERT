@@ -370,6 +370,7 @@ class EEGTrainer:
             "jepa_loss",
             "vicreg_loss",
             "sigreg_loss",
+            "sadl_loss",
             "visible_loss",
             "cfm_loss",
             "mae_loss",
@@ -386,6 +387,8 @@ class EEGTrainer:
             "repr_std_min",
             "repr_eff_rank",
             "online_target_cos",
+            "sadl_demand",
+            "sadl_supply",
         ) + CAPACITY_DIAGNOSTIC_KEYS
         all_names = names + diag_names
         values = torch.tensor(
@@ -1134,7 +1137,17 @@ def build_trainer(
     if sadl is not None:
         if not isinstance(sadl, Mapping):
             raise ValueError("objective.sadl must be a mapping")
-        supported = {"diagnostics", "source_depth", "max_stat_samples"}
+        supported = {
+            "diagnostics",
+            "enabled",
+            "weight",
+            "mode",
+            "demand_alpha",
+            "gamma",
+            "rho",
+            "source_depth",
+            "max_stat_samples",
+        }
         unknown = sorted(set(sadl) - supported)
         if unknown:
             raise ValueError(
@@ -1147,6 +1160,18 @@ def build_trainer(
             objective_cfg["sadl_source_depth"] = int(sadl["source_depth"])
         if "max_stat_samples" in sadl:
             objective_cfg["sadl_max_stat_samples"] = int(sadl["max_stat_samples"])
+        if "enabled" in sadl:
+            objective_cfg["sadl_enabled"] = bool(sadl["enabled"])
+        if "weight" in sadl:
+            objective_cfg["sadl_weight"] = float(sadl["weight"])
+        if "mode" in sadl:
+            objective_cfg["sadl_mode"] = str(sadl["mode"])
+        if "demand_alpha" in sadl:
+            objective_cfg["sadl_demand_alpha"] = float(sadl["demand_alpha"])
+        if "gamma" in sadl:
+            objective_cfg["sadl_gamma"] = float(sadl["gamma"])
+        if "rho" in sadl:
+            objective_cfg["sadl_rho"] = float(sadl["rho"])
     objective_cfg.setdefault("hidden_size", model_cfg["hidden_size"])
     objective_cfg.setdefault("patch_len", model_cfg["patch_len"])
     objective = EEGPretrainObjective(model, **objective_cfg)

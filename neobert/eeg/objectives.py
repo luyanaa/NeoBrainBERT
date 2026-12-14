@@ -26,7 +26,12 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from .capacity import CAPACITY_DIAGNOSTIC_KEYS, capacity_report
+from .capacity import (
+    CAPACITY_DIAGNOSTIC_KEYS,
+    capacity_report,
+    regularizer_zero_value,
+    sadl_excitation_loss,
+)
 from .ema import EMATarget
 from .heads import (
     CFMHead,
@@ -311,6 +316,14 @@ class EEGPretrainObjective(nn.Module):
         sadl_diagnostics: bool = False,
         sadl_source_depth: int = 7,
         sadl_max_stat_samples: int = 1024,
+        # SADL-E: one-sided supply loss.  Defaults keep every existing run
+        # byte-identical (weight 0, disabled).
+        sadl_enabled: bool = False,
+        sadl_weight: float = 0.0,
+        sadl_mode: str = "excitation_only",
+        sadl_demand_alpha: float = 0.5,
+        sadl_gamma: float = 1.0,
+        sadl_rho: float = 1e-3,
     ):
         super().__init__()
         if not depths:
@@ -410,6 +423,30 @@ class EEGPretrainObjective(nn.Module):
             raise ValueError("sadl_source_depth must be >= 0")
         if self.sadl_max_stat_samples < 2:
             raise ValueError("sadl_max_stat_samples must be >= 2")
+        self.sadl_enabled = bool(sadl_enabled)
+        self.sadl_weight = float(sadl_weight)
+        self.sadl_mode = str(sadl_mode)
+        self.sadl_demand_alpha = float(sadl_demand_alpha)
+        self.sadl_gamma = float(sadl_gamma)
+        self.sadl_rho = float(sadl_rho)
+        if self.sadl_mode not in ("excitation_only", "excitation_transmission"):
+            raise ValueError(
+                "sadl_mode must be 'excitation_only' or 'excitation_transmission'"
+            )
+        if not 0.0 <= self.sadl_demand_alpha <= 1.0:
+            raise ValueError("sadl_demand_alpha must be in [0, 1]")
+        if self.sadl_weight < 0.0:
+            raise ValueError("sadl_weight must be >= 0")
+        if self.sadl_gamma <= 0.0 or self.sadl_rho <= 0.0:
+            raise ValueError("sadl_gamma and sadl_rho must be positive")
+        if self.sadl_enabled and self.sigreg_weight <= 0.0:
+            # The demand readout divides by the regularizer's zero-input
+            # value; without TC-SIGReg there is no demand to match.
+            raise ValueError(
+                "sadl_enabled requires sigreg_weight > 0 (the demand readout "
+                "normalises by the TC-SIGReg zero-input value)"
+            )
+        self._sadl_zero_cache: Optional[float] = None
         self.dict_weight = float(dict_weight)
         self.dict_start_step = int(dict_start_step)
         self.visible_weight = float(visible_weight)
@@ -620,6 +657,7 @@ class EEGPretrainObjective(nn.Module):
             "jepa": self.jepa_weight,
             "vicreg": self.vicreg_weight,
             "sigreg": self.sigreg_weight,
+            "sadl": self.sadl_weight if self.sadl_enabled else 0.0,
             "visible": self.visible_weight,
             "cfm": self.cfm_weight if self.cfm is not None else 0.0,
             "mae": self.mae_weight if self.decoder is not None else 0.0,
@@ -646,6 +684,9 @@ class EEGPretrainObjective(nn.Module):
             ),
             "sigreg": self._gate(
                 base["sigreg"], self.sigreg_start_step, step
+            ),
+            "sadl": self._gate(
+                base["sadl"], self.sigreg_start_step, step
             ),
             "visible": self._gate(
                 base["visible"], self.jepa_start_step, step
@@ -764,6 +805,74 @@ class EEGPretrainObjective(nn.Module):
         """Mild target-view augmentation (brain2qwerty augmentations.py:15-90)."""
         return self._apply_view_noise(
             tokens, valid, grid, self.target_offset_sd, self.target_noise_sd
+        )
+
+    def _sadl_zero(self) -> float:
+        """``D(0)`` for the configured TC-SIGReg quadrature (cached)."""
+        if self._sadl_zero_cache is None:
+            self._sadl_zero_cache = regularizer_zero_value(
+                num_knots=self.sigreg_num_knots, t_max=self.sigreg_t_max
+            )
+        return self._sadl_zero_cache
+
+    def _sadl_rows(
+        self,
+        tap: torch.Tensor,
+        valid3: torch.Tensor,
+        batch_size: int,
+        num_times: int,
+        channels: int,
+        *,
+        detach: bool,
+    ) -> torch.Tensor:
+        """Valid tokens of one tap as ``(N, D)`` rows, deterministically capped.
+
+        The same mask and stride are used for source and endpoint, so the two
+        row sets stay aligned; the cap bounds the covariance cost instead of
+        pretending gradient accumulation enlarged the sample count.
+        """
+        x = tap.reshape(batch_size, num_times, channels, tap.shape[-1])
+        if detach:
+            x = x.detach()
+        rows = x[valid3]
+        if rows.shape[0] > self.sadl_max_stat_samples:
+            stride = max(1, rows.shape[0] // self.sadl_max_stat_samples)
+            rows = rows[::stride][: self.sadl_max_stat_samples]
+        return rows
+
+    def _sadl_terms(
+        self,
+        taps: Sequence[torch.Tensor],
+        valid3: torch.Tensor,
+        sigreg_value: torch.Tensor,
+        batch_size: int,
+        num_times: int,
+        channels: int,
+    ):
+        """``(loss, demand, supply)`` for the SADL-E stage."""
+        zero = taps[-1].new_zeros(())
+        endpoint = self._sadl_rows(
+            taps[-1], valid3, batch_size, num_times, channels, detach=True
+        )
+        source = self._sadl_rows(
+            taps[self._sadl_source_index()],
+            valid3,
+            batch_size,
+            num_times,
+            channels,
+            detach=False,
+        )
+        if source.shape[0] < 2 or endpoint.shape[0] < 2:
+            return zero, zero.detach(), zero.detach()
+        return sadl_excitation_loss(
+            source,
+            endpoint,
+            regularizer_value=sigreg_value,
+            regularizer_zero=self._sadl_zero(),
+            mode=self.sadl_mode,
+            alpha=self.sadl_demand_alpha,
+            gamma=self.sadl_gamma,
+            rho=self.sadl_rho,
         )
 
     def _sadl_source_index(self) -> int:
@@ -990,6 +1099,19 @@ class EEGPretrainObjective(nn.Module):
                 num_slices=self.sigreg_num_slices,
                 num_knots=self.sigreg_num_knots,
                 t_max=self.sigreg_t_max,
+            )
+
+        sadl_loss_value = zero
+        sadl_demand = zero.detach()
+        sadl_supply = zero.detach()
+        if self.sadl_enabled and self.sadl_weight > 0.0 and bool(valid.any()):
+            sadl_loss_value, sadl_demand, sadl_supply = self._sadl_terms(
+                online_taps,
+                valid.reshape(batch_size, num_times, channels),
+                sigreg,
+                batch_size,
+                num_times,
+                channels,
             )
 
         # EEGPT full-sequence summary alignment: pool the visible channels in
@@ -1290,6 +1412,7 @@ class EEGPretrainObjective(nn.Module):
         weights = self.effective_weights(step)
         total = (
             weights["jepa"] * jepa_loss
+            + weights["sadl"] * sadl_loss_value
             + weights["vicreg"] * vicreg
             + weights["sigreg"] * sigreg
             + weights["visible"] * visible_loss
@@ -1342,6 +1465,9 @@ class EEGPretrainObjective(nn.Module):
             "jepa_loss": jepa_loss,
             "vicreg_loss": vicreg,
             "sigreg_loss": sigreg,
+            "sadl_loss": sadl_loss_value,
+            "sadl_demand": sadl_demand,
+            "sadl_supply": sadl_supply,
             "visible_loss": visible_loss,
             "cfm_loss": cfm_loss,
             "mae_loss": mae_loss,

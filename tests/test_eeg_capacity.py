@@ -9,9 +9,12 @@ from neobert.eeg.capacity import (
     capacity_report,
     excitation_capacity,
     regularizer_readout,
+    regularizer_zero_value,
+    sadl_excitation_loss,
     supply_loss,
     transmission_capacity,
 )
+from neobert.eeg.heads import sigreg_loss
 
 
 def _isotropic_rank_batch(n=8, d=32, m=7, scale=1.0, seed=0):
@@ -147,6 +150,83 @@ def test_regularizer_readout_clips_and_guards_degenerate_zero_point():
     assert float(regularizer_readout(torch.tensor(0.0), torch.tensor(2.0))) == 1.0
     assert float(regularizer_readout(torch.tensor(4.0), torch.tensor(2.0))) == 0.0
     assert float(regularizer_readout(torch.tensor(1.0), torch.tensor(0.0))) == 0.0
+
+
+def test_regularizer_zero_matches_tc_sigreg_on_zero_input():
+    expected = regularizer_zero_value(num_knots=17, t_max=3.0)
+    zeros = torch.zeros(2, 5, 3, 16)
+    mask = torch.ones(2, 5, 3, dtype=torch.bool)
+    # Independent of slice count, batch shape and mask: at zero input the
+    # empirical CF is exactly one, so only the quadrature remains.
+    for slices in (8, 64):
+        value = float(sigreg_loss(zeros, valid=mask, num_slices=slices))
+        assert value == pytest.approx(expected, rel=1e-5)
+    small = torch.zeros(1, 2, 1, 4)
+    assert float(sigreg_loss(small, num_slices=4)) == pytest.approx(expected, rel=1e-5)
+
+
+def test_sadl_demand_is_zero_when_the_endpoint_has_collapsed():
+    generator = torch.Generator().manual_seed(9)
+    d0 = regularizer_zero_value()
+    source = torch.randn(64, 16, generator=generator)
+    collapsed = torch.zeros(64, 16)
+    loss, demand, _ = sadl_excitation_loss(
+        source, collapsed, regularizer_value=torch.tensor(0.0), regularizer_zero=d0
+    )
+    assert float(demand) == 0.0 and float(loss) == 0.0
+
+
+def _supply_poor(n=256, d=16, seed=10):
+    """A representation dominated by a shared component: small F_exc."""
+    generator = torch.Generator().manual_seed(seed)
+    return 10.0 * torch.ones(n, d) + 0.05 * torch.randn(n, d, generator=generator)
+
+
+def test_sadl_demand_rises_as_the_regularizer_approaches_zero():
+    generator = torch.Generator().manual_seed(10)
+    d0 = regularizer_zero_value()
+    endpoint = torch.randn(256, 16, generator=generator)
+    source = _supply_poor()
+    # D -> 0 means the regularizer is satisfied: q_reg -> 1 and demand rises.
+    satisfied_loss, q_satisfied, _ = sadl_excitation_loss(
+        source, endpoint, regularizer_value=torch.tensor(0.1 * d0), regularizer_zero=d0
+    )
+    unsatisfied_loss, q_unsatisfied, _ = sadl_excitation_loss(
+        source, endpoint, regularizer_value=torch.tensor(0.9 * d0), regularizer_zero=d0
+    )
+    assert float(q_satisfied) > float(q_unsatisfied)
+    assert float(satisfied_loss) > float(unsatisfied_loss)
+
+
+def test_sadl_gradient_reaches_the_source_only():
+    generator = torch.Generator().manual_seed(11)
+    d0 = regularizer_zero_value()
+    source = _supply_poor(seed=11).requires_grad_(True)
+    endpoint = torch.randn(256, 16, generator=generator, requires_grad=True)
+    loss, _, _ = sadl_excitation_loss(
+        source, endpoint, regularizer_value=torch.tensor(0.05 * d0), regularizer_zero=d0
+    )
+    assert float(loss) > 0.0
+    loss.backward()
+    # The demand is read from the detached endpoint: no gradient may flow
+    # back into the target/predictor side through this term.
+    assert endpoint.grad is None
+    assert source.grad is not None
+    assert torch.isfinite(source.grad).all() and float(source.grad.abs().sum()) > 0.0
+
+
+def test_sadl_rejects_unknown_mode_and_bad_alpha():
+    x = torch.randn(8, 4)
+    with pytest.raises(ValueError, match="mode"):
+        sadl_excitation_loss(
+            x, x, regularizer_value=torch.tensor(0.0),
+            regularizer_zero=1.0, mode="mincut",
+        )
+    with pytest.raises(ValueError, match="alpha"):
+        sadl_excitation_loss(
+            x, x, regularizer_value=torch.tensor(0.0),
+            regularizer_zero=1.0, alpha=1.5,
+        )
 
 
 def test_capacity_report_hits_source_pair_and_defaults_transmission():
