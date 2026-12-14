@@ -19,6 +19,7 @@ def test_resume_at_budget_boundary_advances_before_next_draw(tmp_path, budget):
     cfg = _make_stream_cfg(cache, out, max_steps=1)
     cfg["stream"].update(cycle_budget=budget, sampling={
         "new_data_fraction": 0.3, "historical_fraction": 0.7,
+        "mix_unit": "valid_tokens",
         "exposure_aware": True, "max_window_exposure": 1,
     })
     cfg["trainer"].update(save_steps=1, eval_interval=0)
@@ -34,6 +35,9 @@ def test_resume_at_budget_boundary_advances_before_next_draw(tmp_path, budget):
     assert after["cycle_start_step"] == 1
     assert after["cycle_start_tokens"] == before["exposure"]["valid_tokens"]
     assert after["exposure"]["max_window_exposure"] == 1
+    mix = after["exposure"]["snapshot_token_mix"]
+    assert mix["valid_tokens"] == after["exposure"]["valid_tokens"] - before["exposure"]["valid_tokens"]
+    assert mix["target"] == .3
     with np.load(out / "exposure_state.npz") as exposure:
         assert exposure["plan_window_counts"].sum() == before["exposure"]["samples"]
 

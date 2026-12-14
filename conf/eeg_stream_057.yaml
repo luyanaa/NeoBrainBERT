@@ -61,6 +61,9 @@ stream:
     max_optimizer_steps: 2000
     max_valid_tokens: 200000000
   sampling:
+    # Target across all ranks and buckets after QC and channel dropout.
+    # A one-sided snapshot uses the available pool; caps always take precedence.
+    mix_unit: valid_tokens
     new_data_fraction: 0.30
     historical_fraction: 0.70
     exposure_aware: true

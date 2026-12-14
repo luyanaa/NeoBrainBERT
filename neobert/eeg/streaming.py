@@ -137,6 +137,11 @@ class StreamConsumer:
         self.window_cap = mix.pop("max_window_exposure", None)
         self.subject_cap = mix.pop("max_subject_exposure", None)
         self.new_fraction = mix.pop("new_data_fraction", None)
+        self.mix_unit = mix.pop("mix_unit", "windows")
+        if self.mix_unit not in ("windows", "valid_tokens"):
+            raise ValueError("mix_unit must be windows or valid_tokens")
+        self._mix_origin = None
+        self._plan_debt = 0.0
         history = mix.pop("historical_fraction", None)
         if history is not None:
             if self.new_fraction is None:
@@ -145,6 +150,8 @@ class StreamConsumer:
                 raise ValueError("new_data_fraction + historical_fraction must equal 1")
         if self.new_fraction is not None and not 0 <= self.new_fraction <= 1:
             raise ValueError("new_data_fraction must be in [0, 1]")
+        if self.mix_unit == "valid_tokens" and self.new_fraction is None:
+            raise ValueError("valid_tokens mixing requires a new or historical fraction")
         if budget or mix:
             raise ValueError(f"unknown cycle_budget/sampling fields: {sorted(budget.keys() | mix.keys())}")
         for limit in (self.window_cap, self.subject_cap, self.max_cycle_steps, self.max_cycle_tokens):
@@ -300,13 +307,28 @@ class StreamConsumer:
                     exposure[baseline] = exposure.get(key, np.empty(0, dtype=np.uint64))
                 elif baseline not in exposure:
                     raise StreamStateError("missing cycle-start sampling histogram")
+        if self.mix_unit == "valid_tokens" and not resuming:
+            if self._mix_origin is None:
+                self._mix_origin = (int(exposure.get("new_tokens", 0)), int(exposure.get("labelled_tokens", 0)))
+            measured = self.token_mix_summary(exposure)
+            self._plan_debt = measured["new_tokens"] - self.new_fraction * measured["valid_tokens"]
         self._sampler.set_sampling(
             generation=self.generation, new_data_fraction=self.new_fraction,
             window_counts=exposure.get("plan_window_counts"),
             subject_counts=exposure.get("plan_subject_counts"),
             max_window_exposure=self.window_cap, max_subject_exposure=self.subject_cap,
             exposure_aware=self.exposure_aware,
+            mix_unit=self.mix_unit, token_debt=self._plan_debt,
         )
+
+    def token_mix_summary(self, exposure):
+        """Actual cross-rank draws since entering this snapshot, not the planned suffix."""
+        if self._mix_origin is None:
+            return None
+        new = int(exposure.get("new_tokens", 0)) - self._mix_origin[0]
+        total = int(exposure.get("labelled_tokens", 0)) - self._mix_origin[1]
+        return {"target": self.new_fraction, "new_tokens": new, "valid_tokens": total,
+                "new_token_fraction": new / total if total else None}
 
     @property
     def loader(self) -> Optional[DataLoader]:
@@ -461,6 +483,7 @@ class StreamConsumer:
                 return False
             previous = self.generation
             self.generation = target
+            self._mix_origin = None
             self.cycle = 0
             self.step_offset = 0
             self._replay_count = 0
@@ -576,6 +599,8 @@ class StreamConsumer:
             # usage accounting, not ephemera.
             "replay_count": int(self._replay_count),
             "final_cycles": self.final_cycles,
+            "mix_origin": self._mix_origin,
+            "plan_token_debt": self._plan_debt,
             "stream_state": str(self.state),
         }
 
@@ -590,6 +615,8 @@ class StreamConsumer:
         self.cycle = int(state.get("cycle", 0))
         self.step_offset = int(state.get("step_offset", 0))
         self._replay_count = int(state.get("replay_count", 0))
+        self._mix_origin = state.get("mix_origin")
+        self._plan_debt = float(state.get("plan_token_debt", 0.0))
         restored_state = str(state.get("stream_state", "training"))
         cache_generation = self.cache.current_generation
         self._set_final_cycles(int(state.get("final_cycles", 0)))
@@ -636,6 +663,7 @@ class StreamConsumer:
             )
             log.warning("%s; restarting cycle at generation %d", message, cache_generation)
             self.generation = cache_generation
+            self._mix_origin = None
             self.cycle = 0
             self._replay_count = 0
             self.final_cycles = 0

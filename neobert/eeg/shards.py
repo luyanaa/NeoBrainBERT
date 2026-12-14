@@ -1399,6 +1399,46 @@ class ShardedEEGDataset(Dataset):
         if self._epoch is not None:
             self._epoch.fill_(value)
 
+    def _augmentation_seed(self, uid, epoch):
+        mixed = (
+            int(self.augment_seed) * 0x9E3779B1
+            + int(epoch) * 0x85EBCA77
+            + self.snapshot_generation * 0xD6E8FEB86659FD93
+            + int(uid) * 0xC2B2AE3D
+        ) & 0xFFFFFFFFFFFFFFFF
+        mixed ^= mixed >> 33
+        return (mixed * 0xFF51AFD7ED558CCD) % (2**63)
+
+    def _valid_token_counts(self, rows, epoch):
+        """Cost the actual valid mask without opening waveform payloads.
+
+        Channel dropout is the first random draw in EEGAugment. Reproduce
+        that CPU draw and its keep-one rule; subsequent jitter and masking
+        cannot change validity. Bound temporary storage independently of N.
+        """
+        dropout = self.augment.channel_dropout if self.augment is not None else 0
+        if dropout and self.augment_seed is None:
+            raise ValueError("valid_tokens sampling with channel dropout requires augment_seed")
+        costs = np.empty(len(rows), dtype=np.int64)
+        generator = torch.Generator() if dropout else None
+        for start in range(0, len(rows), 4096):
+            idx = rows[start:start + 4096]
+            channels = self._n_channels[idx]
+            width = int(channels.max())
+            valid = np.unpackbits(self._valid_mask_packed[idx, :(width + 7) // 8],
+                                  axis=1, count=width, bitorder="little")
+            valid &= np.arange(width) < channels[:, None]
+            if dropout:
+                draws = torch.empty((len(idx), width))
+                for dest, uid in zip(draws, self._window_uid[idx]):
+                    dest.uniform_(generator=generator.manual_seed(self._augmentation_seed(uid, epoch)))
+                kept = (valid & (draws.numpy() >= dropout)).sum(1, dtype=np.int64)
+                np.maximum(kept, valid.any(1), out=kept)
+            else:
+                kept = valid.sum(1, dtype=np.int64)
+            costs[start:start + len(idx)] = kept * len(self._patch_centres)
+        return costs
+
     def __getitem__(self, index: int) -> Dict[str, torch.Tensor]:
         if index < 0:
             index += self._length
@@ -1476,18 +1516,8 @@ class ShardedEEGDataset(Dataset):
         if self.augment is not None:
             generator = None
             if self.augment_seed is not None:
-                # SplitMix-style mix of (seed, epoch, window_uid); cheap and
-                # independent per sample — no shared generator state to
-                # serialise or drift across worker boundaries.
-                mixed = (
-                    int(self.augment_seed) * 0x9E3779B1
-                    + int(self.augment_epoch) * 0x85EBCA77
-                    + self.snapshot_generation * 0xD6E8FEB86659FD93
-                    + sample["window_uid"] * 0xC2B2AE3D
-                ) & 0xFFFFFFFFFFFFFFFF
-                mixed ^= mixed >> 33
-                mixed = (mixed * 0xFF51AFD7ED558CCD) & 0xFFFFFFFFFFFFFFFF
-                generator = torch.Generator().manual_seed(mixed % (2**63))
+                seed = self._augmentation_seed(sample["window_uid"], self.augment_epoch)
+                generator = torch.Generator().manual_seed(seed)
             sample = self.augment(sample, generator=generator)
         return sample
 
@@ -1542,6 +1572,7 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
     - Temperature-scaled dataset balancing (``p_d ∝ N_d^dataset_alpha``).
     - Temperature-scaled **subject** balancing inside each dataset
       (``p_s ∝ N_s^subject_alpha``).
+    - Optional global valid-token mixing after caps, before rank slicing.
     - Exact deterministic mid-epoch resume via ``set_epoch`` + ``set_step_offset``.
 
     Memory: the per-epoch plan stores one int32 index per pooled window plus a
@@ -1622,7 +1653,13 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
 
     def set_sampling(self, *, generation, new_data_fraction=None, window_counts=None,
                      subject_counts=None, max_window_exposure=None, max_subject_exposure=None,
-                     exposure_aware=False):
+                     exposure_aware=False, mix_unit="windows", token_debt=0.0):
+        if mix_unit not in ("windows", "valid_tokens"):
+            raise ValueError("mix_unit must be windows or valid_tokens")
+        if new_data_fraction is not None and not 0 <= new_data_fraction <= 1:
+            raise ValueError("new_data_fraction must be in [0, 1]")
+        self._token_mix = mix_unit == "valid_tokens" and new_data_fraction is not None
+        self._token_debt = token_debt
         self._cached_epoch = None
         self._generation = generation
         self._fraction = new_data_fraction
@@ -1644,7 +1681,7 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
         if self._aware:
             counts = self._counts(self._window_counts, ds._window_uid[pool])
             pool = pool[np.argsort(rng.exponential(size=len(pool)) * (1 + counts))]
-        if self._fraction is not None:
+        if self._fraction is not None and not self._token_mix:
             fresh = ds._shard_generation[ds._shard_slot[pool]] == self._generation
             if fresh.any() and not fresh.all():
                 new, old = pool[fresh], pool[~fresh]
@@ -1771,6 +1808,9 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
                 )
 
             pool = self._mix(rng, pool)
+            if self._token_mix and self._fraction in (0, 1):
+                fresh = ds._shard_generation[ds._shard_slot[pool]] == self._generation
+                pool = pool[fresh if self._fraction == 1 else ~fresh]
             for ids, hist, cap in (
                 (ds._window_uid, self._window_counts, self._window_cap),
                 (subj_arr, self._subject_counts, self._subject_cap),
@@ -1814,7 +1854,14 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
             else np.empty((0, 3), dtype=np.int64)
         )
         order = rng.permutation(batch_meta.shape[0]) if batch_rows else np.empty(0, dtype=np.int64)
-        if self._aware or self._fraction is not None:
+        if self._token_mix and 0 < self._fraction < 1 and batch_rows:
+            from .token_mix import plan_token_batches
+
+            batch_meta, order = plan_token_batches(
+                ds, pools, batch_meta, order, self._generation, epoch, self._fraction,
+                self._token_debt, self.world_size, self.drop_last, rng,
+            )
+        elif self._aware or self._fraction is not None:
             # Shuffle buckets but consume each priority-ordered pool from its start.
             cursor = {int(b): int(i) for b, i in zip(*np.unique(batch_meta[:, 0], return_index=True))}
             for i, b in enumerate(batch_meta[order, 0]):

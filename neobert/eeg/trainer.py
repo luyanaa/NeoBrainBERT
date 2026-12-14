@@ -686,6 +686,9 @@ class EEGTrainer:
             self.stream_consumer.step_offset = self.epoch_step
             self.stream_consumer.cycle = self.epoch
             state["stream_state"] = self.stream_consumer.state_dict()
+            mix = self.stream_consumer.token_mix_summary(self._exposure)
+            if mix is not None:
+                exposure_summary["snapshot_token_mix"] = mix
         checkpoint.publish(self, state)
 
     def _load_state(self) -> Optional[dict]:
