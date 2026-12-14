@@ -57,16 +57,61 @@ def _normalise_aliases(groups: Any) -> dict[str, str]:
     redirect: dict[str, str] = {}
     if groups is None:
         return redirect
+    def root(uid):
+        path = []
+        while uid in redirect:
+            path.append(uid)
+            uid = redirect[uid]
+        for item in path:
+            redirect[item] = uid
+        return uid
+
     if isinstance(groups, Mapping):
-        return {str(k): str(v) for k, v in groups.items()}
+        groups = [(target, alias) for alias, target in groups.items()]
     for group in groups:
-        members = [str(m) for m in group]
-        if len(members) < 2:
-            continue
-        canonical = members[0]
+        if isinstance(group, str):
+            raise ValueError("alias group must be a list of subject IDs")
+        members = list(map(str, group))
         for member in members[1:]:
-            redirect[member] = canonical
-    return redirect
+            first, other = root(members[0]), root(member)
+            if first != other:
+                redirect[other] = first
+    return {key: root(key) for key in redirect}
+
+
+def patient_exclusions(config, section, sources):
+    """A dataset-level holdout never proves cross-release patient disjointness."""
+    from pathlib import Path
+    import os
+
+    rules = dict(config.get("governance") or section.get("governance") or {})
+    deps = rules.get("dataset_dependencies", {})
+    files = rules.get("patient_exclusion_manifests", {})
+    disabled = set(rules.get("disabled_benchmarks", ()))
+    excluded = set()
+    for spec in sources:
+        if not isinstance(spec, Mapping) or not spec.get("enabled", True):
+            continue
+        dataset = str(spec.get("dataset_id", spec.get("name", ""))).lower()
+        required = set(deps.get(dataset, {}).get("requires_patient_exclusion_for", ()))
+        if dataset.startswith(("tuh_tueg", "tueg")):
+            required.update(("tuab", "tuev"))
+        for benchmark in sorted(required - disabled):
+            if benchmark not in files:
+                raise ValueError(f"{dataset} requires {benchmark} patient exclusion manifest "
+                                 "or explicit governance.disabled_benchmarks")
+            path = Path(os.path.expandvars(str(files[benchmark]))).expanduser()
+            patients = {line.strip() for line in path.read_text().splitlines()
+                        if line.strip() and not line.lstrip().startswith("#")}
+            if not patients:
+                raise ValueError(f"empty {benchmark} patient exclusion manifest")
+            for uid in patients:
+                patient = uid.split(":", 1)[-1]
+                if not patient or ":" in patient:
+                    raise ValueError(f"invalid {benchmark} patient identifier")
+                excluded.add(f"{dataset}:{patient}")
+                excluded.add(f"{benchmark}:{patient}")
+    return excluded
 
 
 @dataclass
@@ -93,8 +138,11 @@ class CorpusGovernancePolicy:
 
     def __post_init__(self) -> None:
         self.datasets = frozenset(expand_heldout(self.heldout_datasets))
-        self.subjects = frozenset(str(s) for s in self.heldout_subject_ids)
         self.aliases = _normalise_aliases(self.subject_alias_groups)
+        heldout = {str(s) for s in self.heldout_subject_ids}
+        heldout.update(target for key, target in self.aliases.items()
+                       if key.partition(":")[2] in heldout or key.partition(":")[0] in self.datasets)
+        self.subjects = frozenset(heldout | {self.aliases.get(uid, uid) for uid in heldout})
         self.val_fraction = float(self.val_fraction or 0.0)
 
     def canonical_subject(self, record: Any) -> str:

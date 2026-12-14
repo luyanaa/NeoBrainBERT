@@ -195,32 +195,80 @@ class _MemmapLRU:
 
 
 class IdAllocator:
-    """Thread-safe monotone counter pair shared by concurrent writers.
+    """Shared campaign IDs; a recording owns a contiguous range of window UIDs.
 
-    The streaming producer runs validation and training writers concurrently;
-    both must allocate recording ids and window uids from one globally unique
-    space.  Counters are integers that only increase; persistence is the
-    producer's job (snapshot after each allocation round).
+    SQLite stores the ordered source-window offsets compactly rather than a
+    row per window. A restarted writer can thus recover the exact same range
+    before the generation's commit, without relying on the JSON high-water mark.
     """
 
-    def __init__(self, recording_id: int = 0, window_uid: int = 0) -> None:
+    def __init__(self, recording_id: int = 0, window_uid: int = 0, *, db=None) -> None:
         import threading
 
         self._lock = threading.Lock()
         self._recording_id = int(recording_id)
         self._window_uid = int(window_uid)
+        self._db = db
+        self.identities = {"dataset": {}, "subject": {}}
+        if db is not None:
+            with db:
+                db.execute("""CREATE TABLE IF NOT EXISTS identities (
+                    kind TEXT, uid TEXT, idx INTEGER NOT NULL,
+                    PRIMARY KEY(kind, uid), UNIQUE(kind, idx))""")
+                db.execute("""CREATE TABLE IF NOT EXISTS id_cursor (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton=1), rec INTEGER, win INTEGER)""")
+                db.execute("""CREATE TABLE IF NOT EXISTS recording_ranges (
+                    source_key TEXT PRIMARY KEY, dataset_idx INTEGER, subject_idx INTEGER,
+                    recording_id INTEGER UNIQUE, first_uid INTEGER, offsets BLOB NOT NULL)""")
+                db.execute("""INSERT INTO id_cursor VALUES(1, ?, ?)
+                    ON CONFLICT(singleton) DO UPDATE SET rec=max(rec, excluded.rec),
+                    win=max(win, excluded.win)""", (recording_id, window_uid))
+                self._recording_id, self._window_uid = db.execute("SELECT rec,win FROM id_cursor").fetchone()
+                for kind, uid, idx in db.execute("SELECT kind,uid,idx FROM identities"):
+                    self.identities[kind][uid] = idx
 
-    def alloc_recording_id(self) -> int:
-        with self._lock:
-            value = self._recording_id
-            self._recording_id += 1
-            return value
+    def _index(self, kind, uid):
+        mapping = self.identities[kind]
+        if uid not in mapping:
+            if self._db is None:
+                mapping[uid] = len(mapping)
+            else:
+                self._db.execute("""INSERT OR IGNORE INTO identities
+                    SELECT ?,?,coalesce(max(idx)+1,0) FROM identities WHERE kind=?""",
+                    (kind, uid, kind))
+                mapping[uid] = self._db.execute(
+                    "SELECT idx FROM identities WHERE kind=? AND uid=?", (kind, uid)
+                ).fetchone()[0]
+        return mapping[uid]
 
-    def alloc_window_uid(self) -> int:
-        with self._lock:
-            value = self._window_uid
-            self._window_uid += 1
-            return value
+    def reserve(self, dataset, subject, windows, *, source_key=None, offsets=None):
+        """Allocate a range or recover a previously interrupted reservation."""
+        import contextlib
+        with self._lock, (self._db if self._db is not None else contextlib.nullcontext()):
+            ds, sub = self._index("dataset", dataset), self._index("subject", subject)
+            if self._db is not None:
+                if source_key:
+                    import sqlite3
+                    encoded = np.asarray(offsets, dtype="<u4").tobytes()
+                    old = self._db.execute(
+                        "SELECT dataset_idx,subject_idx,recording_id,first_uid,offsets "
+                        "FROM recording_ranges WHERE source_key=?", (source_key,)
+                    ).fetchone()
+                    if old:
+                        if (ds, sub, encoded) != (old[0], old[1], old[4]):
+                            raise sqlite3.IntegrityError("recording identity or selected window offsets changed")
+                        return old[:4]
+                self._recording_id, self._window_uid = self._db.execute(
+                    "UPDATE id_cursor SET rec=rec+1, win=win+? RETURNING rec,win", (windows,)
+                ).fetchone()
+                if source_key:
+                    self._db.execute("INSERT INTO recording_ranges VALUES(?,?,?,?,?,?)",
+                                     (source_key, ds, sub, self._recording_id - 1,
+                                      self._window_uid - windows, encoded))
+            else:
+                self._recording_id += 1
+                self._window_uid += windows
+            return ds, sub, self._recording_id - 1, self._window_uid - windows
 
     def snapshot(self) -> Tuple[int, int]:
         """Next unallocated (recording_id, window_uid)."""
@@ -331,8 +379,7 @@ class ShardWriter:
 
         self._shard_index_rows: List[Dict[str, Any]] = []
         self._recordings: List[Dict[str, Any]] = []
-        self._dataset_to_idx: Dict[str, int] = {}
-        self._subject_to_idx: Dict[str, int] = {}
+        self._indices = id_allocator or IdAllocator()
         self._train_subjects: set[str] = set()
         self._val_subjects: set[str] = set()
         # Ids must be globally unique across generations for the rolling cache
@@ -581,6 +628,7 @@ class ShardWriter:
         canonical_subject_id: Optional[str] = None,
         qc_result: Optional[WindowQCResult] = None,
         device: str = "eeg",
+        source_key: Optional[str] = None,
     ) -> int:
         """Preprocess (if needed) and append all QC-passing windows of one record.
 
@@ -682,10 +730,10 @@ class ShardWriter:
         bucket = channel_bucket_id(n_channels)
         split_id = SPLIT_TO_ID[split]
         key = (split_id, bucket)
-        dataset_idx = self._dataset_to_idx.setdefault(ds_lower, len(self._dataset_to_idx))
-        subject_idx = self._subject_to_idx.setdefault(canon_subj, len(self._subject_to_idx))
+        dataset_idx, subject_idx, rec, uid = self._indices.reserve(
+            ds_lower, canon_subj, len(passing), source_key=source_key, offsets=passing)
         if self._id_allocator is not None:
-            recording_id = self._id_allocator.alloc_recording_id()
+            recording_id = rec
         else:
             recording_id = self._next_recording_id
             self._next_recording_id += 1
@@ -761,11 +809,7 @@ class ShardWriter:
             row_extra = {"block_id": block_id} if compressed else {}
             self._pending_rows[key].append(
                 {
-                    "window_uid": (
-                        self._id_allocator.alloc_window_uid()
-                        if self._id_allocator is not None
-                        else self._next_window_uid
-                    ),
+                    "window_uid": uid if self._id_allocator is not None else self._next_window_uid,
                     "recording_id": recording_id,
                     "dataset_id": ds_lower,
                     "dataset_index": dataset_idx,
@@ -786,6 +830,7 @@ class ShardWriter:
                 }
             )
             self._n_windows_in_shard[key] += 1
+            uid += 1
             if self._id_allocator is None:
                 self._next_window_uid += 1
             self._window_counts[ID_TO_SPLIT[split_id]] += 1
@@ -1067,7 +1112,7 @@ class ShardedEEGDataset(Dataset):
         if clamp is not None and clamp <= 0:
             raise ValueError("clamp must be positive")
 
-        self.root_dir = Path(root_dir)
+        self.root_dir = Path(root_dir).resolve()
         self.split = split
         self.patch_samples = int(patch_samples)
         self.patch_stride = int(patch_stride)
@@ -1081,7 +1126,7 @@ class ShardedEEGDataset(Dataset):
         # counts, resume points and ordering, while still re-randomising per
         # epoch.  The sampler's set_epoch propagates into augment_epoch.
         self.augment_seed = augment_seed
-        self.augment_epoch = 0
+        self._epoch = torch.zeros((), dtype=torch.int64).share_memory_() if augment_seed is not None else None
         self.generation = generation
 
         if verify:
@@ -1092,6 +1137,10 @@ class ShardedEEGDataset(Dataset):
             )
 
         fmt = self.meta["manifest_format"]
+        self.snapshot_generation = int(self.meta.get("generation", 0))
+        identity = self.meta.get("identity_registry", {})
+        if not identity and self.snapshot_generation > 0 and self.root_dir.name.startswith("view_gen"):
+            raise ValueError("legacy cumulative view has no identity registry; republish before training")
         self.sfreq = float(self.meta["target_sfreq"])
         self.window_samples = int(self.meta["window_samples"])
         if self.window_samples < self.patch_samples:
@@ -1120,6 +1169,7 @@ class ShardedEEGDataset(Dataset):
         self._subject_index = np.empty(n_total, dtype=np.int32)
         self._window_uid = np.empty(n_total, dtype=np.int64)
         self._shard_slot = np.empty(n_total, dtype=np.int32)
+        self._shard_generation = np.array([row["generation"] for row in shard_entries], dtype=np.int32)
         self._block_id = np.zeros(n_total, dtype=np.int32)
         self._valid_mask_packed = np.zeros((n_total, _MASK_BYTES), dtype=np.uint8)
         self._window_index = np.empty(n_total, dtype=np.int32)
@@ -1143,20 +1193,28 @@ class ShardedEEGDataset(Dataset):
             shard_path = self.root_dir / str(shard["shard_relpath"])
             if shardcodec.probe_compressed(shard_path):
                 self._shard_headers[slot] = shardcodec.read_compressed_header(shard_path)
+                if self._shard_headers[slot]["n_windows"] != len(rows):
+                    raise ValueError("compressed shard window count mismatch")
             for row in rows:
                 i = pos
                 self._byte_offset[i] = int(row["byte_offset"])
                 if slot in self._shard_headers:
                     self._block_id[i] = int(row.get("block_id", -1))
                 n_ch = int(row["n_channels"])
+                if slot in self._shard_headers:
+                    entries = self._shard_headers[slot]["entries"]
+                    block = int(self._block_id[i])
+                    if not 0 <= block < len(entries) or not 0 <= int(row["byte_offset"]) <= (
+                            entries[block][2] - 2 * n_ch * int(row["window_samples"])):
+                        raise ValueError("manifest window outside compressed block")
                 self._window_index[i] = int(row.get("window_index", -1))
                 self._n_channels[i] = n_ch
                 self._window_samples_col[i] = int(row["window_samples"])
                 self._channel_bucket[i] = int(row["channel_bucket"])
                 self._reference_type[i] = int(row["reference_type"])
                 self._recording_id[i] = int(row["recording_id"])
-                self._dataset_index[i] = int(row["dataset_index"])
-                self._subject_index[i] = int(row["subject_index"])
+                self._dataset_index[i] = identity["dataset"][row["dataset_id"]] if identity else int(row["dataset_index"])
+                self._subject_index[i] = identity["subject"][row["canonical_subject_id"]] if identity else int(row["subject_index"])
                 self._window_uid[i] = int(row["window_uid"])
                 self._shard_slot[i] = slot
                 packed = bytes.fromhex(row["valid_mask_hex"])
@@ -1332,6 +1390,15 @@ class ShardedEEGDataset(Dataset):
             arr = shardcodec.delta_decode(arr)
         return arr
 
+    @property
+    def augment_epoch(self):
+        return 0 if self._epoch is None else int(self._epoch.item())
+
+    @augment_epoch.setter
+    def augment_epoch(self, value):
+        if self._epoch is not None:
+            self._epoch.fill_(value)
+
     def __getitem__(self, index: int) -> Dict[str, torch.Tensor]:
         if index < 0:
             index += self._length
@@ -1411,6 +1478,7 @@ class ShardedEEGDataset(Dataset):
                 mixed = (
                     int(self.augment_seed) * 0x9E3779B1
                     + int(self.augment_epoch) * 0x85EBCA77
+                    + self.snapshot_generation * 0xD6E8FEB86659FD93
                     + sample["window_uid"] * 0xC2B2AE3D
                 ) & 0xFFFFFFFFFFFFFFFF
                 mixed ^= mixed >> 33
@@ -1546,6 +1614,43 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
         self._pools: Dict[int, np.ndarray] = {}
         self._batch_meta = np.empty((0, 3), dtype=np.int64)
         self._batch_order = np.empty(0, dtype=np.int64)
+        self.set_sampling(generation=getattr(dataset, "snapshot_generation", 0))
+
+    def set_sampling(self, *, generation, new_data_fraction=None, window_counts=None,
+                     subject_counts=None, max_window_exposure=None, max_subject_exposure=None,
+                     exposure_aware=False):
+        self._cached_epoch = None
+        self._generation = generation
+        self._fraction = new_data_fraction
+        self._aware = exposure_aware
+        self._window_counts, self._subject_counts = window_counts, subject_counts
+        self._window_cap, self._subject_cap = max_window_exposure, max_subject_exposure
+
+    @staticmethod
+    def _counts(hist, ids):
+        result = np.zeros(len(ids), dtype=np.int64)
+        if hist is not None:
+            valid = ids < len(hist)
+            result[valid] = hist[ids[valid]]
+        return result
+
+    def _mix(self, rng, pool):
+        ds = self.dataset
+        rng.shuffle(pool)
+        if self._aware:
+            counts = self._counts(self._window_counts, ds._window_uid[pool])
+            pool = pool[np.argsort(rng.exponential(size=len(pool)) * (1 + counts))]
+        if self._fraction is not None:
+            fresh = ds._shard_generation[ds._shard_slot[pool]] == self._generation
+            if fresh.any() and not fresh.all():
+                new, old = pool[fresh], pool[~fresh]
+                # Interleave without replacement. Preserve exposure priority within
+                # either stratum; fill from the other once a stratum is depleted.
+                n = np.arange(1, len(pool) + 1)
+                take = np.clip(np.rint(n * self._fraction).astype(int), n - len(old), len(new))
+                choose = np.diff(take, prepend=0).astype(bool)
+                pool[choose], pool[~choose] = new, old
+        return pool
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
@@ -1565,7 +1670,7 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
         if self._cached_epoch == epoch:
             return
 
-        rng = np.random.default_rng(self.seed + epoch * 1_000_003)
+        rng = np.random.default_rng(self.seed + epoch * 1_000_003 + self._generation * 1_000_033)
         ds = self.dataset
         n = len(ds)
         bucket_arr = ds._channel_bucket.astype(np.int64)
@@ -1580,13 +1685,19 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
         else:
             base_indices = np.arange(n, dtype=np.int64)
 
-        # Group rows by (bucket, subject_index).  Canonical subject ids embed
-        # the dataset id, so subject_index already separates datasets; the
-        # dataset of each group is recovered from any of its rows.
+        if self._window_cap:
+            base_indices = base_indices[self._counts(
+                self._window_counts, ds._window_uid[base_indices]) < self._window_cap]
+        if self._subject_cap:
+            base_indices = base_indices[self._counts(
+                self._subject_counts, subj_arr[base_indices]) < self._subject_cap]
+        # Canonical aliases may cross datasets and buckets. Apply subject caps
+        # globally, but retain each row's dataset for temperature balancing.
         n_subj = max(int(ds._n_subjects), 1)
-        grouped: Dict[Tuple[int, int], np.ndarray] = {}
+        n_ds = max(int(ds._n_datasets), 1)
+        grouped: Dict[Tuple[int, int, int], np.ndarray] = {}
         if base_indices.shape[0]:
-            keys = bucket_arr[base_indices] * n_subj + subj_arr[base_indices]
+            keys = (bucket_arr[base_indices] * n_ds + ds_arr[base_indices]) * n_subj + subj_arr[base_indices]
             order = np.argsort(keys, kind="stable")
             sorted_keys = keys[order]
             sorted_rows = base_indices[order]
@@ -1594,7 +1705,7 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
                 sorted_keys, return_index=True, return_counts=True
             )
             for u, f, c in zip(uniq, first, counts):
-                bucket = int(u // n_subj)
+                bucket = int(u // n_subj // n_ds)
                 idxs = sorted_rows[f : f + c].astype(np.int64)
                 grouped[(bucket, int(ds_arr[idxs[0]]), int(subj_arr[idxs[0]]))] = idxs
 
@@ -1634,6 +1745,7 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
         #    lazy batch metas: contiguous chunks of the shuffled pool.
         pools: Dict[int, np.ndarray] = {}
         batch_rows: List[Tuple[int, int, int]] = []
+        used = {}
         for bucket in sorted(bucket_ds_indices):
             ds_map = bucket_ds_indices[bucket]
             ds_keys = sorted(ds_map)
@@ -1654,7 +1766,27 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
                     rng, [ds_map[d] for d in ds_keys], targets
                 )
 
-            rng.shuffle(pool)
+            pool = self._mix(rng, pool)
+            for ids, hist, cap in (
+                (ds._window_uid, self._window_counts, self._window_cap),
+                (subj_arr, self._subject_counts, self._subject_cap),
+                (subj_arr, None, self.max_windows_per_subject),
+            ):
+                if not cap or not len(pool):
+                    continue
+                # Limit repeats introduced by both temperature resamplers.
+                values = ids[pool]
+                order = np.argsort(values, kind="stable")
+                distinct, first, counts = np.unique(values[order], return_index=True, return_counts=True)
+                remaining = cap - self._counts(hist, distinct)
+                if ids is subj_arr:
+                    remaining -= np.array([used.get(s, 0) for s in distinct], dtype=np.int64)
+                keep = np.empty(len(pool), dtype=bool)
+                keep[order] = np.arange(len(pool)) < np.repeat(first + remaining, counts)
+                pool = pool[keep]
+            if self._subject_cap or self.max_windows_per_subject:
+                for s, count in zip(*np.unique(subj_arr[pool], return_counts=True)):
+                    used[s] = used.get(s, 0) + count
             pool = pool.astype(np.int32, copy=False)
             pools[bucket] = pool
             bs = self.bucket_batch_sizes[bucket]
@@ -1678,6 +1810,12 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
             else np.empty((0, 3), dtype=np.int64)
         )
         order = rng.permutation(batch_meta.shape[0]) if batch_rows else np.empty(0, dtype=np.int64)
+        if self._aware or self._fraction is not None:
+            # Shuffle buckets but consume each priority-ordered pool from its start.
+            cursor = {int(b): int(i) for b, i in zip(*np.unique(batch_meta[:, 0], return_index=True))}
+            for i, b in enumerate(batch_meta[order, 0]):
+                order[i] = cursor[b]
+                cursor[b] += 1
 
         self._pools = pools
         self._batch_meta = batch_meta

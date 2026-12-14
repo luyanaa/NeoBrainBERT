@@ -296,11 +296,13 @@ def test_subject_budget_survives_mid_generation_crash(tmp_path):
     pending_before = cache.db.execute(
         "SELECT COALESCE(SUM(windows), 0) FROM pending_subject_usage"
     ).fetchone()[0]
-    committed_before = cache.db.execute(
-        "SELECT COALESCE(SUM(windows), 0) FROM committed_subject_usage"
-    ).fetchone()[0]
+    # Exhausting the validation pass now seals its own transaction, even
+    # below target. It is the only usage that can survive this train crash.
+    committed_before = dict(cache.db.execute("SELECT subject, windows FROM committed_subject_usage"))
+    val_subjects = set(cache._load_metadata(-1)[1])
     cache.close()
-    assert committed_before == 0, "committed usage appeared before any generation finalized"
+    assert val_subjects and set(committed_before) == val_subjects
+    assert all(count == 12 for count in committed_before.values())
     # Either pending usage exists (budget charges landed) or no budgeted
     # subject had been ingested yet; the restart behavior is what matters.
 
@@ -406,14 +408,9 @@ def test_infra_error_is_fatal_despite_continue_on_error(tmp_path):
     assert state["calls"] >= 3, "infra error never raised — swallowed by ingest?"
 
     cache = ShardCache(tmp_path / "cache", quota_bytes=512 * 1024**2)
-    committed = cache.db.execute(
-        "SELECT COUNT(*) FROM committed_recordings"
-    ).fetchone()[0]
+    committed = list(cache.db.execute("SELECT generation, status FROM committed_recordings"))
     cache.close()
-    assert committed == 0, (
-        f"{committed} keys committed although the generation never completed — "
-        "exactly-once violated"
-    )
+    assert committed == [(-1, "SUCCESS")], "only the independently sealed validation record is durable"
 
 def test_alias_canonical_id_propagates_to_writer_and_budget(tmp_path):
     """P0-4r: subject_alias_groups must collapse identities end-to-end —

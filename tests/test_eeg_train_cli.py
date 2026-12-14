@@ -84,3 +84,23 @@ def test_locked_config_parses_and_is_complete():
     assert cfg["masking"]["span_prob"] == 1.0
     assert cfg["masking"]["channel_consistent"] is True
     assert cfg["objective"]["sigreg_weight"] == 0.05
+
+
+def test_057_pilot_advances_using_cli_budget_override(tmp_path):
+    import json
+    from .test_eeg_streaming import _make_stream_cfg, _produce
+
+    _produce(tmp_path, n_subjects=8, gen_hours=1 / 50)
+    out = tmp_path / "run"
+    cfg = _make_stream_cfg(tmp_path / "cache", out, max_steps=2)
+    del cfg["stream"]
+    recipe = tmp_path / "recipe.yaml"
+    recipe.write_text(yaml.safe_dump(cfg))
+    eeg_train.main([
+        "--config", str(recipe), "--stream-config", str(ROOT / "conf" / "eeg_stream_057.yaml"),
+        "--set", f"stream.cache_dir={tmp_path / 'cache'}",
+        "--set", "stream.cycle_budget.max_optimizer_steps=1",
+    ])
+    state = json.loads((out / "trainer_state.json").read_text())
+    assert state["stream_state"]["generation"] == 1
+    assert state["cycle_start_step"] == 1

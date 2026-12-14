@@ -22,9 +22,9 @@ Data collection is per-rank and cheap:
   ``subject_index`` (same contiguity argument);
 - scalar counters (tokens, samples, padded tokens) are ints.
 
-At a merge point (cycle end / checkpoint / stop check), ranks gather their
-histograms onto the deciding rank, which sums them into the authoritative
-cumulative exposure record.  Histogram merges are exact integer addition —
+At a merge point (cycle end / checkpoint / stop check), all ranks reduce
+bounded integer chunks into identical cumulative exposure records.
+Histogram merges are exact integer addition —
 no sketches, no estimation: exposure accounting is an audit record, and an
 approximate audit is no audit.
 """
@@ -55,7 +55,7 @@ class ExposureTracker:
         tracker.observe(window_uids_tensor, subject_ids_tensor, valid_tokens)
         ...
         fragment = tracker.fragment()          # this rank, since last reset
-        merged = merge_fragments([fragment, ...], base=prior_state)
+        merged = merge_fragments(prior_state, [fragment])
     """
 
     window_counts: np.ndarray = field(
@@ -67,6 +67,8 @@ class ExposureTracker:
     valid_tokens: int = 0
     padded_tokens: int = 0
     samples: int = 0
+    _window_end: int = field(default=0, init=False)
+    _subject_end: int = field(default=0, init=False)
 
     def observe(
         self,
@@ -78,6 +80,7 @@ class ExposureTracker:
         uids = np.asarray(window_uids, dtype=np.int64).reshape(-1)
         if uids.size:
             need = int(uids.max()) + 1
+            self._window_end = max(self._window_end, need)
             if need > self.window_counts.shape[0]:
                 self.window_counts = _grow(self.window_counts, max(need, self.window_counts.shape[0] * 2))
             # bincount with clip: uids are unique per window, so counts can
@@ -88,6 +91,7 @@ class ExposureTracker:
             sids = sids[sids >= 0]
             if sids.size:
                 need = int(sids.max()) + 1
+                self._subject_end = max(self._subject_end, need)
                 if need > self.subject_counts.shape[0]:
                     self.subject_counts = _grow(self.subject_counts, max(need, self.subject_counts.shape[0] * 2))
                 np.add.at(self.subject_counts, sids, 1)
@@ -98,18 +102,53 @@ class ExposureTracker:
     def fragment(self) -> Dict[str, Any]:
         """The since-last-reset fragment; resets the per-rank accumulators."""
         frag = {
-            "window_counts": self.window_counts.copy(),
-            "subject_counts": self.subject_counts.copy(),
+            "window_counts": self.window_counts[:self._window_end].copy(),
+            "subject_counts": self.subject_counts[:self._subject_end].copy(),
             "valid_tokens": self.valid_tokens,
             "padded_tokens": self.padded_tokens,
             "samples": self.samples,
         }
-        self.window_counts[:] = 0
-        self.subject_counts[:] = 0
+        self.window_counts[:self._window_end] = 0
+        self.subject_counts[:self._subject_end] = 0
+        self._window_end = self._subject_end = 0
         self.valid_tokens = 0
         self.padded_tokens = 0
         self.samples = 0
         return frag
+
+
+def reduce_fragment(fragment: Dict[str, Any], device: Any) -> None:
+    """Sum one delta, not the cumulative record. Gloo/NCCL support signed int64."""
+    import torch
+    import torch.distributed as dist
+
+    histograms = ("window_counts", "subject_counts")
+    scalars = ("valid_tokens", "padded_tokens", "samples")
+    ends = torch.tensor([len(fragment[k]) for k in histograms], device=device)
+    dist.all_reduce(ends, op=dist.ReduceOp.MAX)
+    totals = torch.tensor([fragment[k] for k in scalars], device=device, dtype=torch.int64)
+    dist.all_reduce(totals)
+    fragment.update(zip(scalars, totals.tolist()))
+    wait = torch.tensor(fragment["data_wait_seconds"], device=device, dtype=torch.float64)
+    dist.all_reduce(wait)
+    fragment["data_wait_seconds"] = wait.item()
+
+    lengths = ends.tolist()
+    scratch = torch.empty(min(max(lengths), 1 << 20), device=device, dtype=torch.int64)
+    for key, length in zip(histograms, lengths):
+        local = fragment[key]
+        summed = np.empty(length, dtype=np.uint64)
+        for start in range(0, length, 1 << 20):
+            block = scratch[:length - start]
+            values = local[start:start + block.numel()]
+            block[:len(values)].copy_(torch.from_numpy(values))
+            block[len(values):].zero_()
+            dist.all_reduce(block)
+            summed[start:start + block.numel()] = block.cpu().numpy()
+        fragment[key] = summed
+
+
+_PLAN_KEYS = ("plan_window_counts", "plan_subject_counts")
 
 
 def merge_fragments(base: Dict[str, Any], fragments: list) -> Dict[str, Any]:
@@ -144,6 +183,7 @@ def merge_fragments(base: Dict[str, Any], fragments: list) -> Dict[str, Any]:
         samples += int(frag["samples"])
         wait += float(frag.get("data_wait_seconds", 0.0))
     return {
+        **{key: base[key] for key in _PLAN_KEYS if key in base},
         "window_counts": wc,
         "subject_counts": sc,
         "valid_tokens": valid,
@@ -157,14 +197,13 @@ def summarize(exposure: Dict[str, Any]) -> Dict[str, Any]:
     """Scalar summary for logs, ledgers, and stop-condition checks."""
     wc = np.asarray(exposure.get("window_counts", []), dtype=np.uint64)
     sc = np.asarray(exposure.get("subject_counts", []), dtype=np.uint64)
-    seen_w = wc[wc > 0]
     return {
         "valid_tokens": int(exposure.get("valid_tokens", 0)),
         "padded_tokens": int(exposure.get("padded_tokens", 0)),
         "samples": int(exposure.get("samples", 0)),
-        "unique_windows_seen": int(seen_w.size),
-        "unique_subjects_seen": int((sc > 0).sum()),
-        "max_window_exposure": int(seen_w.max()) if seen_w.size else 0,
+        "unique_windows_seen": int(np.count_nonzero(wc)),
+        "unique_subjects_seen": int(np.count_nonzero(sc)),
+        "max_window_exposure": int(wc.max()) if wc.size else 0,
         "max_subject_exposure": int(sc.max()) if sc.size else 0,
         "data_wait_seconds": float(exposure.get("data_wait_seconds", 0.0)),
     }
@@ -180,16 +219,18 @@ def save_sidecar(exposure: Dict[str, Any], path: Path) -> None:
         padded_tokens=np.int64(exposure.get("padded_tokens", 0)),
         samples=np.int64(exposure.get("samples", 0)),
         data_wait_seconds=np.float64(exposure.get("data_wait_seconds", 0.0)),
+        **{key: exposure[key] for key in _PLAN_KEYS if key in exposure},
     )
 
 
 def load_sidecar(path: Path) -> Dict[str, Any]:
-    data = np.load(str(path))
-    return {
-        "window_counts": data["window_counts"],
-        "subject_counts": data["subject_counts"],
-        "valid_tokens": int(data["valid_tokens"]),
-        "padded_tokens": int(data["padded_tokens"]),
-        "samples": int(data["samples"]),
-        "data_wait_seconds": float(data.get("data_wait_seconds", 0.0)),
-    }
+    with np.load(str(path)) as data:
+        return {
+            "window_counts": data["window_counts"],
+            "subject_counts": data["subject_counts"],
+            "valid_tokens": int(data["valid_tokens"]),
+            "padded_tokens": int(data["padded_tokens"]),
+            "samples": int(data["samples"]),
+            "data_wait_seconds": float(data.get("data_wait_seconds", 0.0)),
+            **{key: data[key] for key in _PLAN_KEYS if key in data},
+        }

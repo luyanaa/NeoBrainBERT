@@ -34,6 +34,10 @@ phase.
 
 from __future__ import annotations
 
+import http.client
+import re
+from dataclasses import dataclass
+from contextlib import contextmanager
 import hashlib
 import json
 import logging
@@ -54,7 +58,14 @@ DEFAULT_TIMEOUT = 60.0
 MAX_RETRIES = 4
 
 
-class AcquisitionError(RuntimeError):
+from .cache import InfraError
+
+
+class AcquisitionError(InfraError):
+    """A remote artifact could not be fetched or verified."""
+
+
+class CorruptRecording(AcquisitionError):
     """A remote artifact could not be fetched or verified.
 
     Infrastructure-class: never swallow as data quality — a half-mirror
@@ -124,6 +135,9 @@ def download_file(
     md5: Optional[str] = None,
     timeout: float = DEFAULT_TIMEOUT,
     reserve_bytes: int = 256 * 1024 * 1024,
+    progress=None,
+    reserve=None,
+    max_size=None,
 ) -> Dict[str, Any]:
     """Download ``url`` to ``dest`` with resume and integrity verification.
 
@@ -146,81 +160,100 @@ def download_file(
             return False
         if md5 and _md5_file(path) != md5.lower():
             return False
-        # Every available check passed.  Verification strength depends on
-        # what the index offers: checksum > size > existence (callers should
-        # backfill size from prior acquisition state when the index has none,
-        # so a truncated unknown-size download is still detected on re-run).
-        return True
+        return bool(sha256 or md5 or expected_size is not None)
 
-    for corruption_retry in range(2):
-        if _verify_existing(dest):
-            return {
-                "bytes_downloaded": 0,
-                "resumed": False,
-                "size": dest.stat().st_size,
-                "skipped": True,
-            }
-        if dest.exists() and expected_size is not None and dest.stat().st_size > expected_size:
-            # Longer than the artifact can possibly be: never resume garbage.
+    part = dest.with_name(dest.name + ".part")
+    validator = part.with_name(part.name + ".etag")
+    if any(p.is_symlink() for p in (dest, part, validator)):
+        raise AcquisitionError("symlink in download target")
+    if _verify_existing(dest):
+        return dict(size=dest.stat().st_size, bytes_downloaded=0, resumed=False, skipped=True)
+    # Recover pre-.part mirrors only if the assembled object has a trusted hash.
+    if dest.exists():
+        if expected_size and dest.stat().st_size < expected_size and (md5 or sha256) and not part.exists():
+            os.replace(dest, part)
+        else:
             dest.unlink()
-
-        already = dest.stat().st_size if dest.exists() else 0
-        if expected_size is not None and already == expected_size:
-            # Size is right but the checksum failed: refetch from zero —
-            # a partial-tail resume cannot fix a corrupt middle.
-            dest.unlink()
-            already = 0
-
-        headers = {}
-        if already:
-            headers["Range"] = f"bytes={already}-"
-        req = urllib.request.Request(url, headers=headers)
-        downloaded = 0
-        free = _disk_free_bytes(dest.parent)
-        if expected_size is not None and expected_size - already > free - reserve_bytes:
-            raise AcquisitionError(
-                f"insufficient disk for {url}: need {expected_size - already}, "
-                f"have {free - reserve_bytes} above reserve"
-            )
-        with _urlopen(req, timeout) as response:
-            # A 200 to a Range request means the server ignored the range —
-            # restart from zero rather than append a second copy.
-            status = getattr(response, "status", 200)
-            mode = "ab" if (already and status == 206) else "wb"
-            if already and status != 206:
-                already = 0
-            with open(dest, mode) as handle:
-                while True:
-                    block = response.read(_CHUNK)
-                    if not block:
-                        break
-                    handle.write(block)
-                    downloaded += len(block)
-        total = already + downloaded
-
-        ok = expected_size is None or total == expected_size
-        checksum_ok = True
-        if ok and sha256:
-            checksum_ok = _sha256_file(dest) == sha256.lower()
-        if ok and checksum_ok and md5:
-            checksum_ok = _md5_file(dest) == md5.lower()
-        if ok and checksum_ok:
-            return {
-                "bytes_downloaded": downloaded,
-                "resumed": bool(already),
-                "size": total,
-                "skipped": False,
-            }
-        # Verification failed: a partial download resumes next pass; a
-        # corrupt full download is deleted so the retry starts clean.
-        if expected_size is not None and total == expected_size and not checksum_ok:
-            dest.unlink(missing_ok=True)
-        if corruption_retry == 1:
-            raise AcquisitionError(
-                f"integrity check failed for {url} after refetch "
-                f"(size {total}, expected {expected_size})"
-            )
-    raise AcquisitionError(f"unreachable download state for {url}")
+    downloaded = 0
+    for attempt in range(MAX_RETRIES):
+        etag = validator.read_text() if validator.exists() else None
+        offset = part.stat().st_size if part.exists() else 0
+        if not (etag or md5 or sha256) or (expected_size is not None and offset >= expected_size):
+            offset = 0
+        headers = {"Accept-Encoding": "identity"}
+        if offset:
+            headers["Range"] = f"bytes={offset}-"
+            if etag:
+                headers["If-Range"] = etag
+        try:
+            with _urlopen(urllib.request.Request(url, headers=headers), timeout) as response:
+                length = response.headers.get("Content-Length")
+                length = int(length) if length is not None else None
+                tag = response.headers.get("ETag", "")
+                if response.status == 206:
+                    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
+                    if not offset or not match:
+                        raise AcquisitionError("invalid HTTP Content-Range")
+                    start, end, total = map(int, match.groups())
+                    if (start != offset or end < start or end + 1 != total
+                            or length not in (None, total - start) or (etag and tag and etag != tag)):
+                        raise AcquisitionError("inconsistent Content-Range or ETag")
+                    length = total - start
+                elif response.status == 200:
+                    offset = 0
+                else:
+                    raise AcquisitionError(f"unexpected HTTP status {response.status}")
+                if length is None and expected_size is None and not (sha256 or md5 or response.chunked):
+                    raise AcquisitionError("unframed response has no verifiable size")
+                if length is not None:
+                    if length < 0 or expected_size not in (None, offset + length):
+                        raise AcquisitionError("HTTP size disagrees with index")
+                    if max_size is not None and offset + length > max_size:
+                        raise AcquisitionError("raw quota exceeded")
+                    if length > _disk_free_bytes(dest.parent) - reserve_bytes:
+                        raise AcquisitionError("insufficient disk for download")
+                    if reserve:
+                        reserve(length)
+                # Truncate before writing a new validator so old bytes can never
+                # be attributed to a new release on restart.
+                with part.open("ab" if offset else "wb") as handle:
+                    if not offset:
+                        validator.unlink(missing_ok=True)
+                    if tag and not tag.startswith("W/"):
+                        validator.write_text(tag)
+                    while True:
+                        if length is None and reserve:
+                            reserve(_CHUNK)
+                        block = response.read(_CHUNK)
+                        if not block:
+                            break
+                        downloaded += len(block)
+                        if progress:
+                            progress(len(block))
+                        if max_size is not None and handle.tell() + len(block) > max_size:
+                            raise AcquisitionError("raw quota exceeded")
+                        if length is None and _disk_free_bytes(dest.parent) < reserve_bytes + len(block):
+                            raise AcquisitionError("insufficient disk for download")
+                        handle.write(block)
+                    if length is not None and handle.tell() != offset + length:
+                        raise http.client.IncompleteRead(b"")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+        except (http.client.IncompleteRead, TimeoutError, ConnectionError) as error:
+            if attempt + 1 == MAX_RETRIES:
+                raise AcquisitionError("interrupted HTTP transfer") from error
+            time.sleep(2 ** attempt)
+            continue
+        if (expected_size is not None or sha256 or md5) and not _verify_existing(part):
+            part.unlink()
+            if attempt:
+                raise CorruptRecording(f"integrity check failed for {url} after refetch")
+            continue
+        size = part.stat().st_size
+        os.replace(part, dest)
+        validator.unlink(missing_ok=True)
+        return dict(size=size, bytes_downloaded=downloaded, resumed=bool(offset), skipped=False)
+    raise AcquisitionError("download retries exhausted")
 
 
 # ----------------------------------------------------------------------
@@ -356,7 +389,7 @@ def openneuro_index(
             md5 = etag if etag and "-" not in etag else None
             entries.append({
                 "relpath": rel,
-                "url": f"https://{bucket}.s3.amazonaws.com/{urllib.parse.quote(key)}",
+                "url": f"https://s3.amazonaws.com/{bucket}/{urllib.parse.quote(key)}",
                 "size": int(obj["Size"]),
                 "md5": md5,
             })
@@ -450,17 +483,7 @@ def sync_mirror(
 # spec-facing entry point
 
 
-def acquire_source_files(spec: Any) -> List[Path]:
-    """Run the acquisition step for one source spec; return mirrored paths.
-
-    Spec keys (acquisition section):
-      acquire.kind: physionet | zenodo | openneuro
-      acquire.mirror_dir: local mirror root (required)
-      physionet: acquire.project_path, acquire.records_file, acquire.base_url
-      zenodo:    acquire.record_id
-      openneuro: acquire.dataset_id, acquire.prefix, acquire.bucket
-      common:    acquire.suffixes, acquire.max_files, acquire.timeout
-    """
+def _index(spec, *, reserve=None):
     def _get(key: str, default: Any = None) -> Any:
         if isinstance(spec, Mapping):
             return spec.get(key, default)
@@ -475,6 +498,8 @@ def acquire_source_files(spec: Any) -> List[Path]:
         raise AcquisitionError("acquire.mirror_dir is required")
     timeout = float(acq.get("timeout", DEFAULT_TIMEOUT))
     suffixes = acq.get("suffixes")
+    if acq.get("mode") == "streaming" and suffixes:
+        suffixes = list(suffixes) + [".vmrk", ".eeg", ".fdt"]
 
     if kind == "physionet":
         entries = physionet_index(
@@ -500,8 +525,24 @@ def acquire_source_files(spec: Any) -> List[Path]:
             bucket=str(acq.get("bucket", "openneuro.org")),
             timeout=timeout,
         )
+    elif kind == "http_zip":
+        from .remote_zip import zip_index
+        if reserve:
+            reserve(int(acq["directory_bytes"]))
+        entries = zip_index(acq)
     else:
         raise AcquisitionError(f"unknown acquire.kind {kind!r}")
+    return entries
+
+
+def acquire_source_files(spec: Any) -> List[Path]:
+    """Offline mirror adapter; producers use enumerate_recordings instead."""
+    entries = _index(spec)
+    if any("zip_member" in e for e in entries):
+        raise AcquisitionError("http_zip requires recording streaming, not a mirror")
+    acq = spec["acquire"] if isinstance(spec, Mapping) else spec.acquire
+    mirror = acq["mirror_dir"]
+    timeout = float(acq.get("timeout", DEFAULT_TIMEOUT))
 
     result = sync_mirror(
         entries,
@@ -512,7 +553,7 @@ def acquire_source_files(spec: Any) -> List[Path]:
     )
     log.info(
         "acquired %s: %d files (%d fetched this run, %.1f GiB downloaded total)",
-        _get("name", kind),
+        acq["kind"],
         result["files"],
         result["fetched"],
         result["download_bytes_total"] / 1024**3,
@@ -521,3 +562,86 @@ def acquire_source_files(spec: Any) -> List[Path]:
         (Path(result["mirror_dir"]) / str(e["relpath"]))
         for e in (list(entries)[: acq.get("max_files")] if acq.get("max_files") else entries)
     )
+
+
+@dataclass(frozen=True)
+class RecordingBundle:
+    dataset_id: str
+    subject_id: str
+    source_key: str
+    root: Path
+    entries: tuple
+    settings: dict
+
+    @property
+    def primary(self):
+        return self.root / Path(self.entries[0]["relpath"]).name
+
+
+def enumerate_recordings(spec, *, reserve=None):
+    """Index only. Keep primary and same-stem sidecars together before applying limits."""
+    from .sources import _subject_from_path
+    acq = dict(spec["acquire"])
+    dataset = str(spec.get("dataset_id") or spec["name"]).lower()
+    entries = _index(spec, reserve=reserve)
+    remote = {}
+    for entry in entries:
+        rel = entry["relpath"]
+        if Path(rel).is_absolute() or ".." in Path(rel).parts or "\\" in rel or rel.lower() in remote:
+            raise AcquisitionError(f"unsafe or duplicate recording path: {rel}")
+        remote[rel.lower()] = entry
+    allowed = tuple(acq.get("suffixes") or (".edf", ".bdf", ".vhdr", ".set", ".fif"))
+    primaries = [k for k in remote if k.endswith(allowed) and not k.endswith((".vmrk", ".eeg", ".fdt"))]
+    if not primaries:
+        raise AcquisitionError(f"no matching recording for {dataset}")
+    seed = str(acq.get("selection_seed", ""))
+    if seed:
+        primaries.sort(key=lambda k: hashlib.sha256((seed + k).encode()).digest())
+    selected = 0
+    subjects = acq.get("subjects")
+    if subjects is not None:
+        subjects = set(map(str, subjects))
+    for rel in primaries:
+        if acq.get("max_files") is not None and selected >= acq["max_files"]:
+            break
+        primary = remote[rel]
+        subject = _subject_from_path(Path(primary["relpath"]), spec.get("subject_regex"), spec.get("subject_id"))
+        if subjects is not None and subject not in subjects:
+            continue
+        members = [primary]
+        for suffix in {".vhdr": [".vmrk", ".eeg"], ".set": [".fdt"]}.get(Path(rel).suffix, ()):
+            companion = remote.get(str(Path(rel).with_suffix(suffix)))
+            if companion:
+                members.append(companion)
+            elif suffix != ".fdt":
+                raise AcquisitionError(f"missing {suffix} sidecar for {rel}")
+        uid = hashlib.sha256(json.dumps([dataset, primary["url"], primary["relpath"]]).encode()).hexdigest()
+        root = Path(acq["mirror_dir"]).expanduser().resolve() / ".bundles" / uid
+        if root.is_symlink() or root.parent.is_symlink():
+            raise AcquisitionError("symlink in managed bundle path")
+        selected += 1
+        yield RecordingBundle(dataset, subject, "remote:" + uid, root, tuple(members), acq)
+    if not selected:
+        raise AcquisitionError(f"no recordings selected for {dataset}")
+
+
+@contextmanager
+def acquire_recording(bundle, *, reserve=None, progress=None, reserve_bytes=0, max_size=None):
+    """Only the producer can release managed files, after SQLite commits the recording."""
+    from .remote_zip import download_member
+    for e in bundle.entries:
+        dst = bundle.root / Path(e["relpath"]).name
+        if dst.is_symlink() or dst.with_name(dst.name + ".part").is_symlink():
+            raise AcquisitionError("unsafe bundle destination")
+        common = dict(timeout=float(bundle.settings.get("timeout", DEFAULT_TIMEOUT)),
+                      reserve_bytes=reserve_bytes, progress=progress, reserve=reserve)
+        if "zip_member" in e:
+            if max_size is not None and e["size"] > max_size:
+                raise AcquisitionError("raw quota exceeded")
+            result = download_member(e, dst, **common)
+        else:
+            result = download_file(e["url"], dst, expected_size=e.get("size"),
+                                   sha256=e.get("sha256"), md5=e.get("md5"), max_size=max_size, **common)
+        if max_size is not None:
+            max_size -= result["size"]
+    yield bundle.primary

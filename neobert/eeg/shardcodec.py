@@ -163,6 +163,10 @@ def unpack_footer(buf: bytes) -> dict:
     )
     if magic != MAGIC:
         raise ValueError("not a compressed shard footer")
+    if version not in (1, VERSION) or codec_id not in CODEC_NAMES:
+        raise ValueError(f"unsupported shard version or codec: {version}/{codec_id}")
+    if flags & ~(FLAG_DELTA if version == 1 else FLAG_DELTA | FLAG_SHUFFLE):
+        raise ValueError("unsupported compressed shard flags")
     # v1 files predate the bitfield: their byte was a plain delta boolean,
     # which coincides exactly with FLAG_DELTA — so both versions decode the
     # same way and v1 stays readable without a migration.
@@ -203,8 +207,20 @@ def read_compressed_header(path) -> dict:
             raise ValueError("file too small for a compressed shard footer")
         handle.seek(size - FOOTER_SIZE)
         footer = unpack_footer(handle.read(FOOTER_SIZE))
+        if (not footer["n_blocks"]
+                or footer["index_length"] != footer["n_blocks"] * INDEX_ENTRY_SIZE
+                or footer["index_offset"] + footer["index_length"] != size - FOOTER_SIZE):
+            raise ValueError("corrupt compressed shard index bounds")
         handle.seek(footer["index_offset"])
         entries = unpack_index(handle.read(footer["index_length"]))
+    offset = windows = 0
+    for start, compressed, raw, count in entries:
+        if start != offset or not compressed or not count or raw % 2 or raw < 2 * count:
+            raise ValueError("corrupt compressed block dimensions or offset")
+        offset += compressed
+        windows += count
+    if offset != footer["index_offset"] or windows != footer["n_windows"]:
+        raise ValueError("compressed block index disagrees with footer")
     footer["entries"] = entries
     return footer
 

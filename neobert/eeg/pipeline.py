@@ -333,6 +333,8 @@ def run_pretraining(
             quota_bytes=int(stream_cfg["quota_bytes"]),
             verify_hashes=bool(stream_cfg.get("verify_hashes", True)),
             install_mode=str(stream_cfg.get("install_mode", "copy")),
+            append_only=bool(stream_cfg.get("append_only", False)),
+            disk_reserve_bytes=int(stream_cfg.get("disk_reserve_bytes", 256 * 1024**2)),
         )
         stream_consumer = StreamConsumer(
             cache,
@@ -345,15 +347,21 @@ def run_pretraining(
             manages_cache=accelerator.is_main_process,
             startup_timeout=float(stream_cfg.get("startup_timeout_seconds", 600.0)),
             starvation=stream_cfg.get("starvation"),
+            cycle_budget=stream_cfg.get("cycle_budget"),
+            sampling=stream_cfg.get("sampling"),
         )
-        train_loader = stream_consumer.open()
+        stream_consumer.open()
         val_loader = build_val_loader(
             data_cfg,
-            cache.root_dir / "view",
+            stream_consumer.dataset.root_dir,
             world_size=accelerator.num_processes,
             rank=accelerator.process_index,
             seed=seed,
         )
+        if val_loader is not None:
+            # Validation payloads are pinned in the store. Do not pin the
+            # initial train snapshot for the lifetime of the validation loader.
+            val_loader.dataset.root_dir = cache.store_dir
     else:
         train_loader, val_loader = build_pretrain_dataloaders(
             data_cfg,
@@ -369,5 +377,8 @@ def run_pretraining(
         initial_state_hook=initial_state_hook,
         stream_consumer=stream_consumer,
     )
-    eeg_trainer.fit(train_loader, val_dataloader=val_loader)
+    eeg_trainer.fit(
+        stream_consumer.loader if stream_consumer is not None else train_loader,
+        val_dataloader=val_loader,
+    )
     return eeg_trainer

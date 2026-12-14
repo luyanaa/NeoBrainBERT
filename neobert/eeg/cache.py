@@ -25,6 +25,18 @@ Companion to the two-level ``layer2_v2`` shard format in
   ``recordings`` / ``splits.json`` / ``build_meta.json``) that passes
   :func:`verify_shard_corpus` including ``deep=True``, because hardlinks share
   the verified inodes.
+- **Consumer leases** (:meth:`ShardCache.lease_view`): a lease is a kernel-held
+  flock pin on one published generation view.  While any lease is alive the
+  cache never evicts a shard that leased view references and never rotates that
+  generation's directory away, so a sampling cycle keeps the snapshot it opened
+  *across advances*.  Leases die with their process, so they cannot pin data
+  past a crash.  Eviction accounting is inode-deduplicated: hardlinks are
+  counted once, and a shard whose unlink would free nothing is never chosen as
+  a victim (that is how hardlink pinning stops driving over-eviction).
+- **Append-only mode** (``append_only=True``): admission never evicts, so a
+  cache grows monotonically instead of rolling.  Only safe when quota is
+  provably larger than the whole campaign; the publication/lease machinery is
+  unchanged.
 
 Generation metadata contract: the producer registers per-generation metadata
 with :meth:`ShardCache.register_metadata` — the recordings rows and canonical
@@ -38,15 +50,22 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
+import logging
 import os
+from functools import wraps
 from pathlib import Path
 import shutil
 import sqlite3
+import tempfile
 import time
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+
+log = logging.getLogger(__name__)
 
 from .shards import (
+    IdAllocator,
     ID_TO_SPLIT,
     LAYER2_VERSION,
     SPLIT_TO_ID,
@@ -56,15 +75,88 @@ from .shards import (
 
 __all__ = [
     "ShardCache",
+    "ViewLease",
     "InfraError",
     "CachePressureError",
     "AdmissionResult",
     "GenerationStarvationError",
+    "preprocess_fingerprint",
     "VAL_METADATA_GENERATION",
 ]
 
 VAL_METADATA_GENERATION = -1
-_SCHEMA_VERSION = "1"
+# v2: registered generation config carries `preprocess_fingerprint`, published
+# build_meta mirrors it, and eviction accounts for live consumer leases (P1)
+# instead of trusting hardlink pinning.
+_SCHEMA_VERSION = "2"
+
+# Preprocessing facts that change the bytes stored in a shard.  Everything the
+# cache itself writes into build_meta is corpus bookkeeping, not
+# preprocessing, so a fingerprint over these keys identifies *which signal
+# pipeline* produced these windows regardless of which generation or view
+# holds them.
+_FINGERPRINT_KEYS = (
+    "target_sfreq",
+    "window_seconds",
+    "window_samples",
+    "window_stride_seconds",
+    "window_stride_samples",
+    "max_abs_uv",
+    "min_std_uv",
+    "max_constant_frac",
+    "min_valid_channel_frac",
+    "min_valid_channels",
+    "allow_sparse",
+    "bandpass",
+    "highpass_before_resample",
+    "notch_freqs",
+    "notch_q",
+    "filter_order",
+    "unit_scale",
+)
+
+
+def _canonical_config_value(value: Any) -> Any:
+    if isinstance(value, (tuple, list)):
+        return [_canonical_config_value(v) for v in value]
+    if isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return round(float(value), 9)
+    if value is None:
+        return None
+    return str(value)
+
+
+def preprocess_fingerprint(config: Mapping[str, Any]) -> str:
+    """Canonical SHA-256 over the preprocessing-defining keys of a config.
+
+    Accepts a full ``stream.preprocess`` mapping (unknown keys are ignored;
+    ``window_samples``/``window_stride_samples`` are derived when missing) or
+    the reduced config the producer registers per generation.  Two configs
+    that produce byte-identical windows fingerprint identically, so generation
+    metadata, a published view's ``build_meta`` and a checkpoint can be
+    reconciled without knowing which writer emitted them.
+    """
+    cfg = dict(config or {})
+    norm: Dict[str, Any] = {}
+    for key in _FINGERPRINT_KEYS:
+        if key in cfg and cfg[key] is not None:
+            norm[key] = _canonical_config_value(cfg[key])
+    if "window_samples" not in norm and "window_seconds" in norm and "target_sfreq" in norm:
+        norm["window_samples"] = int(
+            round(float(norm["target_sfreq"]) * float(norm["window_seconds"]))
+        )
+    if "window_stride_samples" not in norm and "target_sfreq" in norm:
+        stride = norm.get("window_stride_seconds", norm.get("window_seconds"))
+        if stride is not None:
+            norm["window_stride_samples"] = int(
+                round(float(norm["target_sfreq"]) * float(stride))
+            )
+    payload = json.dumps(norm, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 class InfraError(RuntimeError):
@@ -82,6 +174,32 @@ class GenerationStarvationError(RuntimeError):
     generation beyond the current one exists at cycle end — the producer fell
     behind.  With the default replay-padding policy the consumer re-samples
     the current generation instead of raising."""
+
+
+class ViewLease:
+    """A kernel-held shared lock; process exit releases it even after SIGKILL."""
+
+    def __init__(self, path):
+        self.path = path
+        self._file = (path / "build_meta.json").open("rb")
+        fcntl.flock(self._file, fcntl.LOCK_SH)
+
+    def close(self):
+        self._file.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
+def _serialized(method):
+    @wraps(method)
+    def locked(self, *args, **kwargs):
+        with self._mutation_locked():
+            return method(self, *args, **kwargs)
+    return locked
 
 
 class AdmissionResult:
@@ -137,6 +255,7 @@ class ShardCache:
         verify_hashes: bool = True,
         install_mode: str = "copy",
         disk_reserve_bytes: int = 256 * 1024 * 1024,
+        append_only: bool = False,
     ) -> None:
         if quota_bytes < 1:
             raise ValueError("quota_bytes must be positive")
@@ -144,6 +263,7 @@ class ShardCache:
             raise ValueError("install_mode must be 'copy', 'link' or 'auto'")
         self.root_dir = Path(root_dir)
         self.quota_bytes = int(quota_bytes)
+        self.append_only = append_only
         self.verify_hashes = bool(verify_hashes)
         # 'link' installs payloads by hardlink instead of copying: zero extra
         # space and instant admission on the same volume.  'auto' tries the
@@ -199,7 +319,6 @@ class ShardCache:
             )
         # Reconcile state after a crash: rows marked resident whose files are
         # gone (or vice versa) are re-verified structurally, never trusted.
-        self._reconcile()
         # Publication reconciliation (P0-6) runs under the mutation lock:
         # replay unfinished journal rows (complete or roll back interrupted
         # advances) and reconcile the symlink/db divergence of a crash in the
@@ -207,7 +326,10 @@ class ShardCache:
         # the one-generation grace a lagging reader needs.  This must run
         # locked because another process may be mid-advance right now.
         self._mutation_lock = open(self.root_dir / "mutation.lock", "a+b")
+        self.db.execute("INSERT OR IGNORE INTO cache_meta VALUES ('campaign_id', lower(hex(randomblob(16))))")
+        self.db.commit()
         with self._mutation_locked():
+            self._reconcile()
             self._reconcile_publication()
 
     # ------------------------------------------------------------------
@@ -354,6 +476,38 @@ class ShardCache:
         finally:
             fcntl.flock(self._mutation_lock.fileno(), fcntl.LOCK_UN)
 
+    @_serialized
+    def lease_view(self):
+        return ViewLease((self.root_dir / "view").resolve(strict=True))
+
+    @staticmethod
+    def _reap(path):
+        # No new lease can start while the mutation lock is held.
+        try:
+            with (path / "build_meta.json").open("rb") as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                shutil.rmtree(path)
+        except BlockingIOError:
+            return
+        except FileNotFoundError:
+            shutil.rmtree(path, ignore_errors=True)
+
+    def physical_bytes(self):
+        """Bytes allocated to the store and all views, counting hardlinks once."""
+        seen = set()
+        total = 0
+        for root in (self.store_dir, *self.root_dir.glob("view_gen*")):
+            for path in root.rglob("*"):
+                try:
+                    st = path.stat()
+                except FileNotFoundError:
+                    continue
+                key = st.st_dev, st.st_ino
+                if key not in seen:
+                    total += st.st_blocks * 512
+                    seen.add(key)
+        return total
+
     def _symlink_generation(self) -> Optional[int]:
         """Generation the ``view`` symlink currently points at, or None."""
         link = self.root_dir / "view"
@@ -391,7 +545,7 @@ class ShardCache:
 
         # Crash debris first: a .tmp view directory can only exist here if its
         # builder died — a live builder holds this very lock while building.
-        for leftover in self.root_dir.glob("*.tmp"):
+        for leftover in self.root_dir.glob("view_gen*.tmp"):
             if leftover.is_dir():
                 shutil.rmtree(leftover, ignore_errors=True)
             else:
@@ -414,7 +568,7 @@ class ShardCache:
                 and stale_gen != current - 1
                 and stale_gen != link_gen
             ):
-                shutil.rmtree(stale, ignore_errors=True)
+                self._reap(stale)
 
     def _publish_generation(self, generation: int) -> Path:
         """The publication state machine; caller must hold the mutation lock.
@@ -505,18 +659,14 @@ class ShardCache:
         # current view and its immediate predecessor — a lagging
         # non-managing rank observed through the symlink may still be
         # mid-cycle on the previous generation — and drop anything older.
-        # Safety property: dropped views are >= 2 generations behind, which
-        # no in-flight cycle may reference (cycles never span two advances),
-        # and memmaps/open files pin inodes anyway, so only lazy per-read
-        # opens (compressed shards) could notice — exactly the case the
-        # one-generation grace covers.
+        # Live leases extend that grace for arbitrarily slow consumers.
         for stale in sorted(self.root_dir.glob("view_gen*")):
             try:
                 stale_gen = int(stale.name[len("view_gen"):])
             except ValueError:
                 continue
             if stale_gen < generation - 1 and stale.is_dir() and not stale.is_symlink():
-                shutil.rmtree(stale, ignore_errors=True)
+                self._reap(stale)
 
         self._evict_to_quota()
         return self.root_dir / "view"
@@ -613,11 +763,9 @@ class ShardCache:
         hardlink their members' inodes, so unlinked-but-linked shards remain
         readable to in-flight cycles until their view rotates away — eviction
         never corrupts a published snapshot, it only shrinks what FUTURE
-        snapshots contain.  Caveat: pinned inodes delay physical reclamation
-        by up to the two-generation view grace, so under a tight physical
-        disk the loop may over-evict (retention shrinks, correctness holds);
-        consumer leases (P1) are the precise fix.  When even the irreducible
-        working set — validation + active generation + unpublished prefetch —
+        snapshots contain. Under physical pressure, skip inodes pinned by
+        any view: unlinking the store entry cannot recover their space.
+        When even the irreducible working set (validation, active and prefetch)
         exceeds the quota, :class:`CachePressureError` is the correct
         fail-loud outcome.
         Ties break toward larger shards (fewer evictions for the same space).
@@ -653,7 +801,8 @@ class ShardCache:
             # leftovers).  Not yet part of the corpus: dropping it never
             # shrinks training data.  Farthest-from-current first, larger
             # shards first (the row ordering above).
-            debris = []
+            if over_disk > 0:
+                rows = [r for r in rows if (self.store_dir / r[0]).stat().st_nlink == 1]
             for rel, split, gen, _size, _mrel in rows:
                 if (
                     split != SPLIT_TO_ID["val"]
@@ -678,7 +827,7 @@ class ShardCache:
             # ACTIVE generation (it must still enter future snapshots — this
             # is what makes a too-small quota fail loud instead of training
             # on an ever-shrinking sliver).
-            if victim is None:
+            if victim is None and not self.append_only:
                 active = self.current_generation
                 rolling = sorted(
                     (
@@ -717,6 +866,7 @@ class ShardCache:
     # ------------------------------------------------------------------
     # admission
 
+    @_serialized
     def admit(
         self,
         shard_index_row: Mapping[str, Any],
@@ -829,6 +979,7 @@ class ShardCache:
             rel, already_present=False, hash_performed=hash_performed, evicted=evicted
         )
 
+    @_serialized
     def register_metadata(
         self,
         generation: int,
@@ -861,6 +1012,11 @@ class ShardCache:
         rolls keys, metadata AND usage back together, so re-ingesting the
         generation re-charges its usage exactly once (P0-1).
         """
+        config = dict(config)
+        fp = config.setdefault("preprocess_fingerprint", preprocess_fingerprint(config))
+        prior = self.db.execute("SELECT config_json FROM metadata LIMIT 1").fetchone()
+        if prior and json.loads(prior[0]).get("preprocess_fingerprint", fp) != fp:
+            raise InfraError("preprocess fingerprint mismatch across generations")
         self.db.execute(
             "INSERT OR REPLACE INTO metadata (generation, recordings_json, subjects_json, config_json, shards_json)"
             " VALUES (?, ?, ?, ?, ?)",
@@ -1006,6 +1162,7 @@ class ShardCache:
         }
         return all(rel in resident for rel in expected)
 
+    @_serialized
     def retire_generation(self, generation: int) -> List[str]:
         """Forcibly evict every resident train shard of ``generation``.
 
@@ -1182,6 +1339,16 @@ class ShardCache:
             raise ValueError(f"no train metadata found for generation {generation}")
 
         recordings_rows = [recordings[k] for k in sorted(recordings)]
+        # Older caches and standalone imports may have writer-local indices.
+        # Resolve them once per recording, never by assigning IDs in view order.
+        registry = IdAllocator(db=self.db)
+        identity = {"dataset": {}, "subject": {}}
+        with self.db:
+            for rec in recordings_rows:
+                for kind, field in (("dataset", "dataset_id"), ("subject", "canonical_subject_id")):
+                    uid = rec[field]
+                    idx = registry._index(kind, uid)
+                    rec[kind + "_index"] = identity[kind][uid] = idx
         counts_windows = sum(int(row["n_rows"]) for row in rows)
         by_split: Dict[str, int] = {}
         by_bucket: Dict[str, int] = {}
@@ -1230,6 +1397,9 @@ class ShardCache:
             "recordings_sha256": _sha256_file(recordings_path),
             "splits_sha256": _sha256_file(splits_path),
             "generation": generation,
+            "campaign_id": self.db.execute("SELECT value FROM cache_meta WHERE key='campaign_id'").fetchone()[0],
+            "identity_registry": identity,
+            "preprocess_fingerprint": config.get("preprocess_fingerprint"),
             "counts": {
                 "recordings": len(recordings_rows),
                 "windows": counts_windows,
@@ -1244,7 +1414,10 @@ class ShardCache:
 
         # Install the completed build atomically: rename over any stale
         # unpublished view_gen<N> from an earlier crashed attempt.
-        shutil.rmtree(final, ignore_errors=True)
+        if final.exists():
+            self._reap(final)
+            if final.exists():
+                raise InfraError("cannot replace a leased snapshot")
         os.rename(target, final)
 
         # Atomic swap: `view` is a symlink; os.replace on a symlink is atomic.

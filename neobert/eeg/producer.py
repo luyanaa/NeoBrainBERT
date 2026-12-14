@@ -60,6 +60,8 @@ Step-5 stream keys:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 import fcntl
 import json
 import logging
@@ -74,6 +76,8 @@ import zlib
 
 import numpy as np
 from .cache import CachePressureError, InfraError, ShardCache, VAL_METADATA_GENERATION
+from .acquire import AcquisitionError, CorruptRecording, RecordingBundle, enumerate_recordings
+from .acquisition_session import AcquisitionSession
 from .ingest import (
     _as_list,
     _get,
@@ -81,6 +85,7 @@ from .ingest import (
     ingest_records,
     COMMITTABLE_STATUSES,
     STATUS_POLICY_EXCLUDED,
+    STATUS_QC_REJECTED,
 )
 from .preprocess import PreprocessConfig
 from .shards import IdAllocator, ShardWriter
@@ -173,6 +178,7 @@ class Producer:
             # payloads exist exactly once on disk.
             install_mode=str(_get(stream, "install_mode", "auto")),
             disk_reserve_bytes=int(_get(stream, "disk_reserve_bytes", 256 * 1024 * 1024)),
+            append_only=bool(_get(stream, "append_only", False)),
         )
 
         # Exactly one producer per cache.  flock is kernel-held: it dies with
@@ -243,6 +249,8 @@ class Producer:
                 line = line.strip()
                 if line and not line.startswith("#"):
                     heldout_ids.add(line)
+        from .governance import patient_exclusions
+        heldout_ids.update(patient_exclusions(config, stream, _get(config, "sources", [])))
         self.policy = CorpusGovernancePolicy(
             heldout_datasets=_get(stream, "heldout_datasets"),
             heldout_subject_ids=heldout_ids,
@@ -316,6 +324,7 @@ class Producer:
         ]
         if not self._specs:
             raise ValueError("config must contain a non-empty 'sources' list")
+        self.acquisition = AcquisitionSession(self)
 
     # ------------------------------------------------------------------
     # state persistence
@@ -346,7 +355,15 @@ class Producer:
 
     def _round_robin_records(self) -> Iterator[tuple[Any, Any]]:
         """Yield ``(spec, record)`` interleaving sources fairly."""
-        iterators = [(spec, iter(_iter_source(spec))) for spec in self._specs]
+        def records(spec):
+            if (_get(spec, "acquire") or {}).get("mode") == "streaming":
+                name = id(spec)
+                if name not in self._indexes:
+                    self.acquisition.mark("indexing")
+                    self._indexes[name] = list(enumerate_recordings(spec, reserve=self.acquisition.reserve))
+                return iter(self._indexes[name])
+            return iter(_iter_source(spec))
+        iterators = [(spec, records(spec)) for spec in self._specs]
         active = list(iterators)
         while active:
             for entry in list(active):
@@ -355,11 +372,69 @@ class Producer:
                     yield spec, next(it)
                 except StopIteration:
                     active.remove(entry)
-                except Exception as error:
-                    active.remove(entry)
-                    if not self.continue_on_error:
-                        raise
-                    log.warning("source %r failed: %s", _get(spec, "name", "?"), error)
+                # A failed source iterator cannot resume: it is not EOF.
+
+    def _ready_records(self, defer_train, state):
+        """Single-flight raw prefetch: never fetch a bundle policy will drop.
+
+        A prefetched bundle that is already on disk MUST be emitted before
+        any later record is skipped: the raw-quota ledger charges it, and a
+        dropped bundle would leak both the file and its admission slot.
+        """
+        pending = None
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="raw-fetch") as pool:
+            for spec, record in self._round_robin_records():
+                future = None
+                if isinstance(record, RecordingBundle):
+                    val = self.policy.is_val(record)
+                    subject = self.policy.canonical_subject(record)
+                    cap = self.subject_budget_windows_by_dataset.get(
+                        record.dataset_id, self.subject_budget_windows
+                    )
+                    skip = (
+                        self.policy.is_heldout(record)
+                        or (defer_train and not val)
+                        or (val and state["val_done"])
+                        or cap and self._subject_usage.get(subject, 0) >= cap
+                        or self.cache.db.execute(
+                            "SELECT 1 FROM committed_recordings WHERE recording_key=?",
+                            (record.source_key,),
+                        ).fetchone() is not None
+                    )
+                    if pending and (
+                        skip or self.policy.canonical_subject(pending[1]) == subject
+                    ):
+                        yield pending
+                        pending = None
+                    if skip:
+                        continue
+                    future = pool.submit(self.acquisition.prefetch, record)
+                if pending:
+                    yield pending
+                pending = (spec, record, future)
+                if defer_train or future is None or not state["val_done"]:
+                    yield pending
+                    pending = None
+            if pending:
+                yield pending
+
+    def _decode(self, spec, bundle, future):
+        try:
+            primary = future.result()
+        except ValueError as exc:
+            raise AcquisitionError(f"invalid transport metadata: {exc}") from exc
+        self.acquisition.mark("decoding", current_recording_uid=bundle.source_key)
+        local = dict(spec, paths=[primary], subject_id=bundle.subject_id, recursive=False)
+        local.pop("acquire")
+        local.pop("subject_regex", None)
+        records = iter(_iter_source(local))
+        record = next(records, None)
+        if record is None or next(records, None) is not None:
+            raise AcquisitionError("streaming bundles require one complete recording per primary file")
+        if record.subject_id != bundle.subject_id or record.dataset_id.lower() != bundle.dataset_id:
+            raise AcquisitionError("recording identity changed after admission")
+        record.source_key = bundle.source_key
+        return record
 
     def _ingest_one(self, record: Any, spec: Any, writer: ShardWriter, forced_split: Optional[str]) -> Dict[str, Any]:
         """Run one record through the standard gates into ``writer``.
@@ -378,7 +453,7 @@ class Producer:
         if forced_split is not None:
             eff_spec = dict(spec) if isinstance(spec, Mapping) else {"name": str(spec)}
             eff_spec = dict(eff_spec)
-            eff_spec["split"] = forced_split
+            eff_spec.update(split=forced_split, split_by_subject=False)
         report = ingest_records(
             [record],
             writer,
@@ -417,6 +492,7 @@ class Producer:
             row_generation = int(row["generation"])
             is_train = int(row.get("split", 0)) == 0  # SPLIT_TO_ID["train"] == 0
             while is_train and row_generation - max(self.cache.current_generation, -1) > self.max_prefetch_ahead:
+                self.acquisition.mark("backpressure", pending_generation=row_generation)
                 if not hasattr(admit, "_gate_logged"):
                     log.info(
                         "backpressure: generation %d shard waits at consumer generation %d",
@@ -430,6 +506,7 @@ class Producer:
                     self.cache.admit(row, payload_src, manifest_src)
                     break
                 except CachePressureError as pressure_error:
+                    self.acquisition.mark("cache_pressure", pending_generation=row_generation)
                     # Pressure here means eviction could not free enough:
                     # debris is gone and rolling eviction only spares the
                     # irreducible working set (validation + active generation
@@ -552,6 +629,7 @@ class Producer:
     def _open_writer(self, generation: int, staging_name: str, state: Dict[str, Any], admit: bool = True) -> ShardWriter:
         if getattr(self, "_allocator", None) is None:
             self._allocator = IdAllocator(
+                db=self.cache.db,
                 recording_id=state["next_recording_id"],
                 window_uid=state["next_window_uid"],
             )
@@ -650,6 +728,7 @@ class Producer:
             recordings_rows=writer.recordings_rows,
             subjects=sorted(writer.val_subjects if split == "val" else writer.train_subjects),
             config={
+                **asdict(self.preprocess),
                 "target_sfreq": meta["target_sfreq"],
                 "window_seconds": meta["window_seconds"],
                 "window_samples": meta["window_samples"],
@@ -661,12 +740,30 @@ class Producer:
             record_reasons=record_reasons,
             usage_writer_tag="val" if split == "val" else f"train:{generation}",
         )
+        self.acquisition.release_committed()
         # Every payload of this writer is either admitted (cache-owned, the
         # staging copy already unlinked at admission) or dropped.  Remove the
         # staging subdir so disk accounting stays exact.
         shutil.rmtree(writer.root_dir, ignore_errors=True)
 
     def run(self) -> int:
+        state = self._load_state()
+        if state.get("imported_snapshot"):
+            raise ProducerError("imported finite snapshot cannot be extended by a live producer")
+        state.update(finished=False, heartbeat_at=time.time())
+        state.pop("error", None)
+        self._save_state(state)
+        self._indexes = {}
+        with self.acquisition.running():
+            try:
+                return self._run()
+            except Exception as error:
+                state = self._load_state()
+                state.update(finished=False, error=f"{type(error).__name__}: {error}", heartbeat_at=time.time())
+                self._save_state(state)
+                raise
+
+    def _run(self) -> int:
         """Run the streaming campaign.  Returns the number of generations produced.
 
         Single-pass architecture: the validation writer and the current
@@ -723,6 +820,7 @@ class Producer:
         # One shared id space across val/train writers of this process;
         # seeded from persisted counters so restarts stay globally unique.
         self._allocator = IdAllocator(
+            db=self.cache.db,
             recording_id=state["next_recording_id"],
             window_uid=state["next_window_uid"],
         )
@@ -741,6 +839,7 @@ class Producer:
             log.info("validation writer open (target %.3f h)", self.val_target_hours)
 
         generation = int(state["next_generation"])
+        self.acquisition.mark("processing", pending_generation=generation)
         train_writer = self._open_writer(generation, f"gen{generation}", state)
         train_windows = 0
         gen_keys: List[str] = []
@@ -841,6 +940,7 @@ class Producer:
                     )
 
             generation += 1
+            self.acquisition.mark("processing", pending_generation=generation)
             state["next_generation"] = generation
             self._save_state(state)
             train_writer = self._open_writer(
@@ -858,12 +958,13 @@ class Producer:
             nonlocal val_windows, train_windows
             positions: Dict[str, int] = {}
             seen = 0
-            for spec, record in self._round_robin_records():
+            for spec, record, future in self._ready_records(defer_train, state):
                 seen += 1
                 spec_name = str(_get(spec, "name", _get(spec, "dataset_id", "source")))
                 position = positions.get(spec_name, 0)
                 positions[spec_name] = position + 1
                 key = getattr(record, "source_key", None) or f"{spec_name}:{position}"
+                self.acquisition.mark("processing", current_recording_uid=key, pending_generation=generation)
 
                 # Exactly-once (P0-2): the key is committed atomically with
                 # the generation that consumed the record, so a restart skips
@@ -888,6 +989,20 @@ class Producer:
                     # here — never written, never counted as train or val.
                     continue
 
+                if future is not None:
+                    try:
+                        record = self._decode(spec, record, future)
+                    except (CorruptRecording, ValueError) as exc:
+                        if not self.continue_on_error:
+                            raise
+                        self.cache.db.execute(
+                            "INSERT OR IGNORE INTO committed_recordings(recording_key,generation,committed_at,status,reason) VALUES(?,?,?,?,?)",
+                            (key, -1 if self.policy.is_val(record) else generation,
+                             time.time(), STATUS_QC_REJECTED, str(exc)[:500]))
+                        self.cache.db.commit()
+                        self.acquisition.release_committed()
+                        log.warning("quarantined %s: %s", key, exc)
+                        continue
                 if self.policy.is_val(record):
                     if val_writer is not None:
                         outcome = self._ingest_one(record, spec, val_writer, forced_split="val")
@@ -947,8 +1062,9 @@ class Producer:
             pass1_seen = 0
             if validation_first and not state["val_done"]:
                 pass1_seen = run_pass(defer_train=True)
+                finish_validation()
             pass2_seen = run_pass(defer_train=False)
-            if validation_first and pass1_seen > 0 and pass2_seen == 0:
+            if validation_first and pass1_seen > 0 and pass2_seen == 0 and not self._indexes:
                 raise ProducerError(
                     "validation-first training pass saw zero records although "
                     "the validation pass saw some: a source is not re-iterable. "
@@ -982,6 +1098,12 @@ class Producer:
             self._save_state(state)
         else:
             _close_unfinalized(train_writer)
+            if gen_keys:
+                with self.cache.db:
+                    self.cache.db.executemany(
+                        "INSERT OR IGNORE INTO committed_recordings(recording_key,generation,committed_at,status,reason) VALUES(?,?,?,?,?)",
+                        [(k, generation, time.time(), gen_statuses[k], gen_reasons[k]) for k in gen_keys])
+                self.acquisition.release_committed()
         # EOF signal (P0-5): consumers waiting on the next generation can
         # distinguish "producer is merely slow" from "the corpus is finite
         # and done" — replay-padding past this point double-counts data the

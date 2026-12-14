@@ -608,6 +608,7 @@ def ingest_records(
                 reference_type=record.reference_type,
                 coords=record.coords,
                 canonical_subject_id=canonical,
+                source_key=getattr(record, "source_key", None),
             )
         except Exception as error:
             if _is_infra_error(error):
@@ -697,6 +698,8 @@ def build_corpus(
             line = line.strip()
             if line and not line.startswith("#"):
                 heldout_subject_ids.add(line)
+    from .governance import patient_exclusions
+    heldout_subject_ids.update(patient_exclusions(config, corpus, sources))
     heldout_subjects = frozenset(heldout_subject_ids)
     # TUH/TUEV are patient-level corpora: ingesting them for pretraining without
     # an explicit held-out patient list leaks evaluation patients into training.
@@ -786,7 +789,7 @@ def build_corpus(
                 report["errors"].append(
                     {"source": name, "error": f"{type(error).__name__}: {error}"}
                 )
-                if not bool(_get(corpus, "continue_on_error", False)):
+                if _is_infra_error(error) or not bool(_get(corpus, "continue_on_error", False)):
                     raise
         meta = writer.finalize()
         report["meta"] = meta

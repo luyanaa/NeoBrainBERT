@@ -59,6 +59,7 @@ class _FilesHandler(BaseHTTPRequestHandler):
                 return
             body = body[start:]
             self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{start + len(body) - 1}/{start + len(body)}")
         else:
             self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
@@ -280,3 +281,129 @@ def test_unknown_acquire_kind():
             "name": "x",
             "acquire": {"kind": "carrier_pigeon", "mirror_dir": "/tmp/x"},
         })
+
+
+def test_unknown_size_interrupted_and_bad_range(tmp_path, http_server, monkeypatch):
+    from neobert.eeg import acquire
+    import io
+
+    base, remote = http_server
+    (remote / "a.edf").write_bytes(b"whole object")
+    dest = tmp_path / "a.edf"
+    dest.write_bytes(b"wh")
+    download_file(base + "/a.edf", dest)
+    assert dest.read_bytes() == b"whole object"
+    dest.unlink()
+    part = tmp_path / "a.edf.part"
+    part.write_bytes(b"whole")
+    (tmp_path / "a.edf.part.etag").write_text('"v1"')
+    def fake(req, timeout):
+        assert req.get_header("If-range") == '"v1"'
+        response = io.BytesIO(b" object")
+        response.status = 206
+        response.headers = {"Content-Range": "bytes 4-10/11", "ETag": '"v1"'}
+        return response
+    monkeypatch.setattr(acquire, "_urlopen", fake)
+    with pytest.raises(AcquisitionError, match="Content-Range"):
+        download_file(base + "/a.edf", dest)
+    assert not dest.exists() and part.read_bytes() == b"whole"
+
+
+def test_bundle_sidecars_before_file_limit(http_server, tmp_path):
+    from neobert.eeg.acquire import enumerate_recordings, acquire_recording
+
+    base, remote = http_server
+    names = ["a.vhdr", "a.vmrk", "a.eeg", "b.set", "b.fdt", "c.set"]
+    _physionet_layout(remote, {n: n.encode() for n in names})
+    spec = {"name": "test", "acquire": {"kind": "physionet", "project_path": "proj/1.0",
+            "mode": "streaming", "mirror_dir": str(tmp_path / "raw"), "base_url": base,
+            "max_files": 2, "suffixes": [".vhdr", ".set"]}}
+    bundles = list(enumerate_recordings(spec))
+    assert [b.subject_id for b in bundles] == ["a", "b"]
+    assert not (tmp_path / "raw").exists()
+    for b, expected in zip(bundles, [names[:3], names[3:5]]):
+        with acquire_recording(b) as primary:
+            assert sorted(f.name for f in primary.parent.iterdir()) == sorted(expected)
+    spec["acquire"].update(subjects=["c"], max_files=1)
+    standalone, = enumerate_recordings(spec)
+    assert standalone.subject_id == "c" and len(standalone.entries) == 1
+
+
+def test_recording_ledger_admission_release_and_network_failure(tmp_path, http_server):
+    import mne
+    from .test_eeg_streaming import _producer_config
+    from neobert.eeg.producer import Producer
+    from neobert.eeg.governance import stable_val_assignment
+
+    base, remote = http_server
+    subject = next(str(i) for i in range(100) if not stable_val_assignment(f"pilot:{i}", 0.1))
+    data = np.random.default_rng(7).normal(0, 1e-5, (8, 3000))
+    info = mne.create_info(["Fp1", "Fp2", "C3", "C4", "O1", "O2", "F3", "F4"], 256, "eeg")
+    path = tmp_path / "sample_raw.fif"
+    mne.io.RawArray(data, info).save(path)
+    _physionet_layout(remote, {f"{subject}_raw.fif": path.read_bytes(), "999_raw.fif": b"bad"})
+    cfg = _producer_config(tmp_path)
+    cfg["stream"].update(heldout_subject_ids=["pilot:999"], network_quota_bytes=1, continue_on_error=True)
+    cfg["stream"]["constraints"] = {"min_channels": 8}
+    # Policy admission precedes download; 999 is in the index but held out.
+    cfg["sources"] = [{"name": "pilot", "subject_regex": r"^(\d+)_", "acquire": {
+        "kind": "physionet", "base_url": base, "project_path": "proj/1.0", "mode": "streaming",
+        "suffixes": [".fif"], "mirror_dir": str(tmp_path / "raw")}}]
+    with Producer(cfg) as producer, pytest.raises(AcquisitionError, match="quota"):
+        producer.run()
+    state = tmp_path / "cache" / "producer_state.json"
+    assert not json.loads(state.read_text())["finished"]
+    cfg["stream"]["network_quota_bytes"] = path.stat().st_size
+    with Producer(cfg) as producer:
+        assert producer.run() == 1
+        assert producer.cache.db.execute("SELECT received,released FROM acquisitions").fetchall() == [(path.stat().st_size, 1)]
+        assert not list((tmp_path / "raw").rglob("*.fif"))
+    with Producer(cfg) as producer:
+        assert producer.run() == 0
+        assert json.loads(state.read_text())["finished"]
+    cfg["sources"][0]["acquire"]["project_path"] = "missing"
+    with Producer(cfg) as producer, pytest.raises(AcquisitionError, match="404"):
+        producer.run()
+    assert not json.loads(state.read_text())["finished"]
+
+
+def test_prefetched_bundle_survives_later_skip(tmp_path, http_server):
+    """A bundle fetched for the next slot must not be dropped when the
+    following record is already committed: dropping it leaks raw quota."""
+    import mne
+    from neobert.eeg.acquire import enumerate_recordings
+    from neobert.eeg.cache import ShardCache
+    from neobert.eeg.producer import Producer
+    from neobert.eeg.governance import stable_val_assignment
+
+    base, remote = http_server
+    data = np.random.default_rng(3).normal(0, 1e-5, (8, 2048))
+    info = mne.create_info(["Fp1", "Fp2", "C3", "C4", "O1", "O2", "F3", "F4"], 256, "eeg")
+    raw = tmp_path / "raw.fif"
+    mne.io.RawArray(data, info).save(raw)
+    _physionet_layout(remote, {"0001_raw.fif": raw.read_bytes(), "0002_raw.fif": raw.read_bytes()})
+    spec = {"name": "pilot", "subject_regex": r"^(\d+)_",
+            "dataset_id": "pilot", "acquire": {
+                "kind": "physionet", "base_url": base, "project_path": "proj/1.0",
+                "mode": "streaming", "suffixes": [".fif"],
+                "mirror_dir": str(tmp_path / "raw")}}
+    bundles = list(enumerate_recordings(spec))
+    assert [b.subject_id for b in bundles] == ["0001", "0002"]
+    cfg = {"sources": [spec], "stream": {
+        "cache_dir": str(tmp_path / "cache"), "staging_dir": str(tmp_path / "staging"),
+        "quota_bytes": 64 * 1024**2, "val_fraction": 0.1, "max_prefetch_ahead": 2,
+        "backpressure_poll_seconds": 0.01, "manifest_format": "jsonl",
+        "constraints": {"min_channels": 8}, "heldout_subject_ids": [],
+    }}
+    # Skip the second bundle exactly as a restart would: its key is committed.
+    with ShardCache(tmp_path / "cache", quota_bytes=cfg["stream"]["quota_bytes"]) as cache:
+        cache.db.execute("INSERT INTO committed_recordings VALUES (?,?,?,?,?)",
+                         (bundles[1].source_key, 0, 0.0, "SUCCESS", None))
+        cache.db.commit()
+    with Producer(cfg) as producer:
+        assert producer.run() >= 1
+        committed = producer.cache.committed_recording_keys()
+        assert bundles[0].source_key in committed
+        # The ingested bundle's raw files (and partials) were released; the
+        # skipped one was never downloaded at all.
+        assert not [p for p in (tmp_path / "raw").rglob("*") if p.is_file()]

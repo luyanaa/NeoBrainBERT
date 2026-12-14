@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import time
 from collections.abc import Mapping
 from typing import Any, Callable, Dict, Optional
@@ -30,7 +29,8 @@ from .masking import EEGMasker, MaskSchedule
 from .model import EEGModelConfig, EEGNeoBERT, LUNAEGNeoBERT
 from .objectives import EEGBatch, EEGPretrainObjective
 from .cache import GenerationStarvationError
-from .exposure import ExposureTracker, load_sidecar, merge_fragments, save_sidecar, summarize
+from .exposure import ExposureTracker, load_sidecar, merge_fragments, summarize
+from . import checkpoint
 from .streaming import StreamEOF
 
 __all__ = ["EEGTrainer", "build_trainer", "trainer"]
@@ -61,13 +61,14 @@ def config_fingerprint(cfg: Any) -> str:
             return repr(value)
 
     sections: Dict[str, Any] = {"seed": None}
-    for key in ("data", "model", "stream"):
+    for key in ("data", "model", "stream", "objective", "masking", "schedule", "governance"):
         try:
             sections[key] = _plain(dict(_get(cfg, key)))
         except (KeyError, AttributeError, TypeError):
             sections[key] = None
     try:
         sections["seed"] = int(dict(_get(cfg, "trainer")).get("seed", 0))
+        sections["accumulation"] = int(dict(_get(cfg, "trainer")).get("gradient_accumulation_steps", 1))
     except (KeyError, AttributeError, TypeError):
         pass
     blob = json.dumps(sections, sort_keys=True, separators=(",", ":"))
@@ -524,35 +525,17 @@ class EEGTrainer:
             yield batch
             start = time.perf_counter()
 
-    def _exposure_sidecar_path(self) -> str:
-        return os.path.join(self.output_dir, "exposure_state.npz")
-
     def _merge_exposure(self) -> Dict[str, Any]:
-        """Gather per-rank fragments and merge into the cumulative record.
-
-        Runs on every rank (gather_object is collective); the result is
-        identical everywhere, so stop decisions from it cannot diverge.
-        """
-        from accelerate.utils import gather_object
-        import numpy as np
+        """Merge integer histograms on every rank without pickling rank replicas."""
+        from .exposure import reduce_fragment
 
         frag = self._exposure_tracker.fragment()
         frag["data_wait_seconds"] = self._data_wait_seconds
         self._data_wait_seconds = 0.0
-        # Shrink arrays before the gather: uint32 tails of untouched ids
-        # serialise as pure zeros, but for tens of millions of windows even
-        # zeros cost gather bandwidth.  Trimming to the highest touched id
-        # keeps the merge exact — untouched ids read as zero either way.
-        wc = frag["window_counts"]
-        sc = frag["subject_counts"]
-        nonzero_w = np.nonzero(wc)[0]
-        nonzero_s = np.nonzero(sc)[0]
-        frag["window_counts"] = wc[: nonzero_w[-1] + 1] if nonzero_w.size else wc[:0]
-        frag["subject_counts"] = sc[: nonzero_s[-1] + 1] if nonzero_s.size else sc[:0]
+        self._exposure_window_sum = 0
         if self.accelerator.num_processes > 1:
-            fragments = gather_object(frag)
-        else:
-            fragments = [frag]
+            reduce_fragment(frag, self.accelerator.device)
+        fragments = [frag]
         self._exposure = merge_fragments(self._exposure, fragments)
         return summarize(self._exposure)
 
@@ -574,19 +557,22 @@ class EEGTrainer:
             )
         return None
 
-    def _check_exposure_stops(self) -> None:
+    def _check_exposure_stops(self) -> bool:
         """Cheap scalar token-budget check + periodic full merge.
 
         Called after every optimizer step.  The full histogram merge only
         happens every ``exposure_check_interval`` steps or at merge points
         (cycle end, checkpoint save), so per-step cost is an int compare.
         """
+        consumer = self.stream_consumer
+        token_limit = consumer.max_cycle_tokens if consumer is not None else None
         if not (
-            self.exposure_max_valid_tokens
+            token_limit
+            or self.exposure_max_valid_tokens
             or self.exposure_max_subject_exposure
             or self.exposure_max_window_exposure
         ):
-            return
+            return False
         base_tokens = int(self._exposure.get("valid_tokens", 0))
         if self.accelerator.num_processes > 1:
             import torch as _torch
@@ -598,6 +584,9 @@ class EEGTrainer:
         else:
             pending = self._exposure_window_sum
         total_tokens = base_tokens + pending
+        cycle_due = bool(
+            token_limit and total_tokens - self._cycle_state["cycle_start_tokens"] >= token_limit
+        )
         scalar_due = (
             self.exposure_max_valid_tokens
             and total_tokens >= self.exposure_max_valid_tokens
@@ -607,13 +596,13 @@ class EEGTrainer:
         ) and self._exposure_since_check >= self.exposure_check_interval
         self._exposure_since_check += 1
         if not (scalar_due or histogram_due):
-            return
+            return cycle_due
         summary = self._merge_exposure()
         self._exposure_window_sum = 0
         self._exposure_since_check = 0
         reason = self._exposure_stop_reason(summary)
         if reason is None:
-            return
+            return cycle_due
         # Exposure budget is a terminal stop, not a crash: checkpoint on
         # every rank first, then leave the loop cleanly like EOF does.
         self._save_state()
@@ -624,6 +613,7 @@ class EEGTrainer:
         # fit() exits after its epilogue.  Checkpoint is already saved, on
         # every rank — the exposure record survives the halt.
         self._exposure_stop_reason_text = reason
+        return True
 
     def _stream_cycle_end(self) -> bool:
         """Advance the streaming consumer one cycle; True if the loader changed.
@@ -640,16 +630,7 @@ class EEGTrainer:
         stateful stream is that the exposure record survives the halt.
         """
         consumer = self.stream_consumer
-        decision: Optional[dict] = None
-        if self.accelerator.num_processes > 1:
-            if self.accelerator.is_main_process:
-                decision = consumer.decide_cycle_end(self.global_step)
-            obj = [decision]
-            from accelerate.utils import broadcast_object_list
-            broadcast_object_list(obj, from_process=0)
-            decision = obj[0]
-        else:
-            decision = consumer.decide_cycle_end(self.global_step)
+        decision = consumer.synchronized_decision(self.global_step)
         changed = consumer.apply_cycle_decision(decision, self.global_step)
 
         if decision["action"] in ("eof", "stop", "error"):
@@ -671,10 +652,22 @@ class EEGTrainer:
             )
         return changed
 
-    def _rng_path(self) -> str:
-        return os.path.join(
-            self.output_dir,
-            f"mask_rng_rank{self.accelerator.process_index}.pt",
+    def _begin_cycle(self, state: Optional[dict] = None) -> bool:
+        """Freeze the plan inputs until the next boundary, even across saves."""
+        consumer = self.stream_consumer
+        tokens = int(self._exposure.get("valid_tokens", 0))
+        if state and state.get("stream_state", {}).get("generation") != consumer.generation:
+            state = None
+        self._cycle_state = {
+            "cycle_start_step": (state or {}).get("cycle_start_step", self.global_step),
+            "cycle_start_tokens": (state or {}).get("cycle_start_tokens", tokens),
+        }
+        consumer.configure_sampling(self._exposure, resuming=state is not None)
+        return bool(
+            (consumer.max_cycle_steps and
+             self.global_step - self._cycle_state["cycle_start_step"] >= consumer.max_cycle_steps)
+            or (consumer.max_cycle_tokens and
+                tokens - self._cycle_state["cycle_start_tokens"] >= consumer.max_cycle_tokens)
         )
 
     def _save_state(self) -> None:
@@ -682,63 +675,34 @@ class EEGTrainer:
         # record BEFORE anything reads it — the checkpoint must carry exact
         # exposure, and the merge is collective so every rank participates.
         exposure_summary = self._merge_exposure()
-        self._exposure_window_sum = 0
-        self.accelerator.save_state()
-        torch.save(self.generator.get_state().cpu(), self._rng_path())
-        if self.accelerator.is_main_process:
-            state = {
-                "step": self.global_step,
-                "micro_step": self.micro_step,
-                "epoch": self.epoch,
-                "epoch_step": self.epoch_step,
-                "mask_ratio": self.last_ratios[0],
-                "channel_ratio": self.last_ratios[1],
-                "ema_momentum": self.last_momentum,
-            }
-            if self.config_fingerprint is not None:
-                state["config_fingerprint"] = self.config_fingerprint
-            if self.stream_consumer is not None:
-                # The within-cycle coordinate lives in epoch_step; persist it
-                # into the consumer so state_dict is self-contained.
-                self.stream_consumer.step_offset = self.epoch_step
-                self.stream_consumer.cycle = self.epoch
-                state["stream_state"] = self.stream_consumer.state_dict()
-                self.stream_consumer.checkpoint_row(self.global_step)
-            state["exposure"] = exposure_summary
-            with open(
-                os.path.join(self.output_dir, "trainer_state.json"), "w"
-            ) as handle:
-                json.dump(state, handle)
-            # Exact histograms are too large for json; the sidecar is the
-            # audit-grade artifact and the resume source.
-            save_sidecar(self._exposure, self._exposure_sidecar_path())
+        state = dict(step=self.global_step, micro_step=self.micro_step, epoch=self.epoch,
+                     epoch_step=self.epoch_step, mask_ratio=self.last_ratios[0],
+                     channel_ratio=self.last_ratios[1], ema_momentum=self.last_momentum,
+                     config_fingerprint=self.config_fingerprint, exposure=exposure_summary)
+        state.update(getattr(self, "_cycle_state", {}))
+        if self.stream_consumer is not None:
+            self.stream_consumer.step_offset = self.epoch_step
+            self.stream_consumer.cycle = self.epoch
+            state["stream_state"] = self.stream_consumer.state_dict()
+        checkpoint.publish(self, state)
 
     def _load_state(self) -> Optional[dict]:
-        path = os.path.join(self.output_dir, "trainer_state.json")
-        checkpoint_dir = os.path.join(self.output_dir, "checkpoints")
-        if not os.path.exists(path) or not os.path.isdir(checkpoint_dir):
+        root = checkpoint.resolve(self)
+        if root is None:
             return None
-        self.accelerator.load_state()
-        if getattr(
-            self.accelerator.project_configuration,
-            "automatic_checkpoint_naming",
-            False,
-        ):
-            existing = []
-            for entry in os.listdir(checkpoint_dir):
-                match = re.fullmatch(r"checkpoint_(\d+)", entry)
-                if match:
-                    existing.append(int(match.group(1)))
-            if existing:
-                self.accelerator.project_configuration.iteration = max(existing) + 1
-        rng_path = self._rng_path()
-        if os.path.exists(rng_path):
-            rng_state = torch.load(
-                rng_path, map_location="cpu", weights_only=True
-            )
-            self.generator.set_state(rng_state)
-        with open(path) as handle:
-            state = json.load(handle)
+        state = json.loads((root / "trainer_state.json").read_text())
+        saved = dict(state["contract"])
+        current = checkpoint.contract(self, verify=True)
+        if (self.stream_consumer is not None and saved.get("campaign")
+                and saved["campaign"] == current.get("campaign")
+                and current["generation"] > saved["generation"]):
+            # The consumer enforces explicit generation-jump policy. Comparing
+            # different snapshots for equality would disable that policy.
+            for key in ("membership", "generation"):
+                saved.pop(key)
+                current.pop(key)
+        if current != saved and not self.resume_ignore_fingerprint:
+            raise StreamFingerprintError("checkpoint corpus or distributed geometry fingerprint mismatch")
         saved_fp = state.get("config_fingerprint")
         if (
             self.config_fingerprint is not None
@@ -754,9 +718,10 @@ class EEGTrainer:
                 "fresh output_dir or deliberately override with "
                 "trainer.resume_ignore_fingerprint."
             )
-        sidecar = self._exposure_sidecar_path()
-        if os.path.exists(sidecar):
-            self._exposure = load_sidecar(sidecar)
+        self._exposure = load_sidecar(str(root / "exposure_state.npz"))
+        self.accelerator.load_state(input_dir=str(root))
+        rng_path = root / f"mask_rng_rank{self.accelerator.process_index}.pt"
+        self.generator.set_state(torch.load(rng_path, map_location="cpu", weights_only=True))
         self.global_step = int(state.get("step", 0))
         self.micro_step = int(state.get("micro_step", 0))
         self.epoch = int(state.get("epoch", 0))
@@ -813,6 +778,8 @@ class EEGTrainer:
         resumed_loader = None
         resumed_bucket = False
         streaming = self.stream_consumer is not None
+        self._train_dataset = None if streaming else getattr(dataloader, "dataset", None)
+        state = None
         if self.resume:
             state = self._load_state()
             if state is not None:
@@ -847,12 +814,17 @@ class EEGTrainer:
                                 dataloader, skip
                             )
 
+        cycle_due = streaming and self._begin_cycle(state)
+        terminal = streaming and self.stream_consumer.state in ("eof", "error", "stop")
+        if terminal and self.stream_consumer.state != "eof":
+            raise GenerationStarvationError("checkpoint records a terminal stream failure")
         self.objective.train()
         self._interval_start = time.perf_counter()
         self.accelerator.wait_for_everyone()
 
         first_pass = True
-        while self.global_step < self.max_steps and self._exposure_stop_reason_text is None:
+        while (not terminal and self.global_step < self.max_steps
+               and self._exposure_stop_reason_text is None):
             progressed = False
             step_before_pass = self.global_step
             if is_bucket_sampler and not streaming and not (first_pass and resumed_bucket):
@@ -864,7 +836,7 @@ class EEGTrainer:
                 else dataloader
             )
             first_pass = False
-            for batch in self._timed_iter(active_loader):
+            for batch in (() if cycle_due else self._timed_iter(active_loader)):
                 if self._exposure_stop_reason_text is not None:
                     # Exposure stop requested mid-pass: the checkpoint is
                     # already saved; unwind both loops without further work.
@@ -880,10 +852,9 @@ class EEGTrainer:
                     raw_sids = None
                 batch = self._prepare_batch(batch)
                 self._interval_samples += int(batch.patches.shape[0])
-                self._interval_tokens += int(batch.valid.sum().item())
+                valid_now = int(batch.valid.sum().item())
+                self._interval_tokens += valid_now
                 if raw_uids is not None:
-                    import numpy as _np
-                    valid_now = int(batch.valid.sum().item())
                     total_now = int(batch.valid.numel())
                     self._exposure_tracker.observe(
                         raw_uids.detach().cpu().numpy(),
@@ -948,7 +919,13 @@ class EEGTrainer:
                                 compute_diagnostics=need_diag,
                             )
                     self.last_loss = out["loss"].detach()
-                    if bool(torch.isfinite(self.last_loss)):
+                    finite = torch.isfinite(self.last_loss)
+                    if self.accelerator.num_processes > 1:
+                        # DDP backward itself is collective: skip on all ranks or none.
+                        finite = self.accelerator.reduce(
+                            finite.long(), reduction="sum"
+                        ) == self.accelerator.num_processes
+                    if bool(finite):
                         self.accelerator.backward(out["loss"])
                     elif self.verbose and self.accelerator.is_main_process:
                         print(
@@ -966,7 +943,7 @@ class EEGTrainer:
                     if synced:
                         grad_norm = self._clip_gradients()
                         nonfinite = (
-                            not bool(torch.isfinite(self.last_loss))
+                            not bool(finite)
                             or (
                                 grad_norm is not None
                                 and not bool(torch.isfinite(grad_norm))
@@ -1034,14 +1011,17 @@ class EEGTrainer:
                         and self.global_step % self.eval_interval == 0
                     ):
                         self.evaluate(val_dataloader)
-                    if self.save_steps and self.global_step % self.save_steps == 0:
+                    cycle_due = self._check_exposure_stops()
+                    if not self._exposure_stop_reason_text and self.save_steps and self.global_step % self.save_steps == 0:
                         self._save_state()
-                    self._check_exposure_stops()
-                if self.global_step >= self.max_steps:
+                    if streaming and self.stream_consumer.max_cycle_steps:
+                        elapsed = self.global_step - self._cycle_state["cycle_start_step"]
+                        cycle_due |= elapsed >= self.stream_consumer.max_cycle_steps
+                if cycle_due or self.global_step >= self.max_steps:
                     break
-            if not progressed:
+            if not progressed and not streaming:
                 break
-            if self.global_step == step_before_pass:
+            if self.global_step == step_before_pass and not streaming:
                 # The loader ended mid-accumulation and no optimizer step was
                 # taken; stop instead of looping over the same remainder.
                 break
@@ -1049,8 +1029,11 @@ class EEGTrainer:
                 self.global_step < self.max_steps
                 and self._exposure_stop_reason_text is None
             ):
-                self.epoch_step = 0
+                # Keep the consumed offset until the transition succeeds: a
+                # terminal checkpoint belongs to the old generation.
                 if streaming:
+                    self._merge_exposure()
+                    self.stream_consumer.exhausted = not progressed and not self.epoch_step
                     # End of a sampling cycle over the current generation.
                     # Rank 0 decides, every rank applies the same transition
                     # (P0-5).  StreamEOF arrives after the final checkpoint:
@@ -1058,21 +1041,24 @@ class EEGTrainer:
                     try:
                         changed = self._stream_cycle_end()
                     except StreamEOF:
+                        terminal = True
                         break
                     self.epoch = self.stream_consumer.cycle
+                    self.epoch_step = self.stream_consumer.step_offset
+                    cycle_due = self._begin_cycle()
                     if changed:
                         dataloader = self.stream_consumer.loader
                         bucket_sampler = getattr(dataloader, "batch_sampler", None)
                         is_bucket_sampler = bool(
                             getattr(bucket_sampler, "is_distributed_bucket_sampler", False)
                         )
-                        # num_workers=0 only: prepared loaders do not exist on
-                        # the bucket-sampler path, so rebinding is safe.
+                        self._train_dataset = None
                 else:
+                    self.epoch_step = 0
                     self.epoch += 1
 
         if (
-            self.save_steps
+            not terminal and not self._exposure_stop_reason_text and self.save_steps
             and self.global_step > 0
             and self.global_step % self.save_steps != 0
         ):

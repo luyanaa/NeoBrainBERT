@@ -55,6 +55,10 @@ def _validate(cfg: Dict[str, Any]) -> None:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("conf/eeg_pretraining.yaml"))
+    parser.add_argument(
+        "--stream-config", type=Path,
+        help="use the producer YAML's stream section (before --set overrides)",
+    )
     parser.add_argument("--max-steps", type=int, default=None)
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument(
@@ -67,6 +71,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     if not isinstance(cfg, dict):
         raise SystemExit(f"[error] {args.config} did not parse to a mapping")
+    if args.stream_config is not None:
+        campaign = yaml.safe_load(args.stream_config.read_text(encoding="utf-8"))
+        if not isinstance(campaign, dict) or not isinstance(campaign.get("stream"), dict):
+            raise SystemExit("[error] --stream-config requires a stream mapping")
+        cfg["stream"] = campaign["stream"]
     for item in args.set:
         _apply_override(cfg, item)
     if args.max_steps is not None:

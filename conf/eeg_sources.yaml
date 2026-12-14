@@ -1,9 +1,7 @@
 # Layer-1 EEG corpus specification (first batch).
 #
-# This file is a manifest of *where the data is* and *what policy applies*,
-# not a downloader.  Point each `paths` entry at a local mirror or a mounted
-# cluster filesystem.  The source adapters are lazy: only the libraries needed
-# by an enabled source are imported.
+# Local paths and optional remote acquisition. For a quota-limited producer,
+# use conf/eeg_stream_057.yaml instead of building a full offline mirror.
 #
 # First-batch priority follows EEG-Datasets.md Section F:
 #   * native >=19 channels and >=200 Hz for primary pretraining;
@@ -15,7 +13,7 @@
 #   .venv/bin/python -m neobert.eeg.ingest --config conf/eeg_sources.yaml
 #
 # Then train:
-#   .venv/bin/python train.py +experiment=eeg_pretraining
+#   .venv/bin/python -m neobert.eeg.train --config conf/eeg_pretraining.yaml
 #
 # The corpus root is deliberately separate from `conf/eeg_pretraining.yaml`'s
 # default so that a partially built corpus is never picked up by accident.
@@ -113,6 +111,7 @@ sources:
   # TUH EEG Corpus (TUEG): clinical EDFs, 19+ channels, 250/256 Hz.
   # Ingest in file shards so a failed EDF cannot poison the whole build.
   - name: tuh_tueg
+    enabled: false  # enable only with TUAB and TUEV patient exclusions
     kind: mne
     dataset_id: tuh_tueg
     paths:

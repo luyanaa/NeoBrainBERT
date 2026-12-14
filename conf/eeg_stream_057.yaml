@@ -1,0 +1,105 @@
+# Two processes, same cwd and filesystem, no full raw mirror:
+# python -m neobert.eeg.producer --config conf/eeg_stream_057.yaml
+# python -m neobert.eeg.train --stream-config conf/eeg_stream_057.yaml --set trainer.output_dir=logs/057
+# Pilot only. Respect upstream terms and cite HBN doi:10.18112/openneuro.ds005505.v1.0.1
+# and NMT doi:10.5281/zenodo.10909103. Increase limits only after inspecting coverage.
+stream:
+  cache_dir: data/057/cache
+  staging_dir: data/057/staging
+  quota_bytes: 25769803776          # 24 GiB store; allow extra space for hardlink pins
+  network_quota_bytes: 8589934592   # campaign transfer reservations, incl. retries
+  raw_quota_bytes: 6442450944
+  heartbeat_interval_seconds: 10
+  governance:
+    dataset_dependencies:
+      tuh_tueg:
+        requires_patient_exclusion_for: [tuab, tuev]
+    # patient_exclusion_manifests: {tuab: /secure/tuab.txt, tuev: /secure/tuev.txt}
+  disk_reserve_bytes: 10737418240   # leave 10 GiB for checkpoints and other writers
+  generation_max_bytes: 536870912
+  max_shard_bytes: 134217728
+  generation_target_hours: 2
+  val_target_hours: 0.25
+  max_prefetch_ahead: 1
+  backpressure_poll_seconds: 2
+  startup_timeout_seconds: 3600
+  validation_first: true
+  val_fraction: 0.05
+  subject_budget_hours: 2
+  skip_heldout: true
+  continue_on_error: false
+  manifest_format: parquet
+  compression: zstd
+  compression_delta: true
+  compression_shuffle: false
+  preprocess:
+    target_sfreq: 256.0
+    window_seconds: 15.0
+    window_stride_seconds: 15.0
+  constraints:
+    min_channels: 19
+    min_sfreq: 200.0
+    min_record_seconds: 15.0
+  starvation:
+    policy: wait
+    poll_seconds: 5
+    producer_heartbeat_timeout: 120
+    progress_timeout_seconds: 3600
+    max_wait_seconds: 7200
+  cycle_budget:
+    max_optimizer_steps: 2000
+    max_valid_tokens: 200000000
+  sampling:
+    new_data_fraction: 0.30
+    historical_fraction: 0.70
+    exposure_aware: true
+    max_window_exposure: 4
+
+sources:
+  # Only train/ EDF entries. Central directory including ZIP64 EOCD pinned
+  # independently of per-member CRC; HTTP 200 in place of 206 is rejected.
+  - name: nmt
+    dataset_id: nmt
+    kind: mne
+    subject_regex: '^(?P<subject>[0-9]+)$'
+    reference_type: average
+    exclude_channels: [A1, A2]
+    acquire:
+      mode: streaming
+      kind: http_zip
+      url: 'https://zenodo.org/records/10909103/files/NMT.zip?download=1'
+      archive_size: 13415695628
+      directory_bytes: 441745
+      directory_sha256: 839351b6d565fa44582e9c69d650267a6941d71e5ce77c87489c9b6434d3f9a9
+      member_pattern: 'nmt_scalp_eeg_dataset/(normal|abnormal)/train/[0-9]+\.edf'
+      suffixes: [.edf]
+      mirror_dir: data/057/raw/nmt
+      selection_seed: 57
+      max_files: 64
+  - name: hbn_r1
+    dataset_id: hbn
+    kind: mne
+    subject_regex: '^sub-(?P<subject>[A-Za-z0-9]+)_'
+    reference_type: unknown
+    exclude_channels: [Cz]   # reference; keep E1–E128
+    coords: montage
+    acquire:
+      mode: streaming
+      kind: openneuro
+      dataset_id: ds005505
+      mirror_dir: data/057/raw/hbn-r1
+      suffixes: [.set]
+      selection_seed: 57
+      max_files: 32
+  # TUH is not a public HTTPS mirror. Mount the approved v2.0.2 release and
+  # configure TUAB/TUEV patient exclusions before enabling this source.
+  - name: tuh_tueg
+    dataset_id: tuh_tueg
+    enabled: false
+    kind: mne
+    paths: [/data/eeg/tuh/tueg]
+    suffixes: [.edf]
+    subject_regex: '^(?P<subject>[^_]+)_s'
+    reference_type: average
+    max_files: 64
+

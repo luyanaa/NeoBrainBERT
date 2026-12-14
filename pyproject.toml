@@ -45,4 +45,7 @@ eeg = [
     "moabb>=1.1",
     "mat73>=0.6",
     "zstandard>=0.23",
+    "boto3>=1.28",
+    "pyarrow>=14",
+    "PyYAML>=6",
 ]

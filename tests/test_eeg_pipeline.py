@@ -283,6 +283,8 @@ def _fake_bucket_dataset(spec):
     dataset._subject_index = np.asarray(subj_idx, dtype=np.int32)
     dataset._dataset_index = np.asarray(ds_idx, dtype=np.int32)
     dataset._n_subjects = len(subject_map)
+    dataset._n_datasets = len(dataset_map)
+    dataset._window_uid = np.arange(len(rows))
     return dataset, index_subject
 
 
