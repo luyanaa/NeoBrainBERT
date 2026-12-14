@@ -70,6 +70,10 @@ stream:
     new_data_fraction: 0.30
     historical_fraction: 0.70
     exposure_aware: true
+    # 24 h corpus at 4 passes = 24.1 M valid tokens ~ 8 GPU-min at 51 k tok/s
+    # (8xS4000 conservative). Reaching the 200 M cycle budget would need 33
+    # passes over the same windows, so the cap is not the lever - corpus size
+    # is. Keep 4; raise only for a deliberate overfitting/soak run.
     max_window_exposure: 4
 
 sources:
@@ -92,7 +96,9 @@ sources:
       suffixes: [.edf]
       mirror_dir: data/057/raw/nmt
       selection_seed: 57
-      max_files: 64
+      # 24 h target: 124 x 9.3 min ~= 19.3 h (NMT has 2,417 recordings upstream;
+      # 64 measured at 37.25 windows/file). HBN adds 62 x 4.5 min ~= 4.7 h.
+      max_files: 124
   - name: hbn_r1
     dataset_id: hbn
     kind: mne
@@ -108,7 +114,9 @@ sources:
       mirror_dir: data/057/raw/hbn-r1
       suffixes: [.set]
       selection_seed: 57
-      max_files: 32
+      # 24 h target: 62 x 18.1 windows ~= 4.7 h; 1342 files / 136 subjects /
+      # 110.7 GB are selectable, so this is 5% of the available pool.
+      max_files: 62
   # TUH is not a public HTTPS mirror. Mount the approved v2.0.2 release and
   # configure TUAB/TUEV patient exclusions before enabling this source.
   - name: tuh_tueg
