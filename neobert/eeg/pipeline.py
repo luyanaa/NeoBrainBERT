@@ -185,7 +185,9 @@ def build_pretrain_dataloaders(
         clamp=cfg.clamp,
         asinh=cfg.asinh,
         augment=cfg.build_augment(),
-        augment_seed=cfg.augment_seed,
+        # Same fallback as run_pretraining: per-sample augmentation and the
+        # valid-token costing behind dataset_alpha both need a stable seed.
+        augment_seed=seed if cfg.augment_seed is None else cfg.augment_seed,
         verify=False,
     )
     train_sampler = DistributedChannelBucketSampler(

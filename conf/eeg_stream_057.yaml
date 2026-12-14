@@ -11,11 +11,14 @@ stream:
   # Hysteresis: reclaim at 80% used, stop at 65%; keeps a 15-20% margin.
   physical_high_watermark: 0.80
   physical_low_watermark: 0.65
-  # Producer EOF is a data fact: keep training the final snapshot until the
-  # token/step budget or an exposure cap ends the run. For explicit recovery
-  # after fixing a producer error, set stream.recover_terminal=true on resume.
-  eof_policy: train_to_budget
-  # Other policies: stop, fixed_epochs (set eof_epochs), freeze_snapshot.
+  # Producer EOF stops cleanly after the final checkpoint. Replaying a
+  # saturated snapshot cannot honour the 30% new-data fraction (measured
+  # 17.8% once the last cohort hit max_window_exposure), so extra cycles only
+  # burn GPU on repeats. For explicit recovery after fixing a producer error,
+  # set stream.recover_terminal=true on resume.
+  eof_policy: stop
+  # Other policies: train_to_budget, fixed_epochs (set eof_epochs),
+  # freeze_snapshot.
   raw_staging_fraction: 0.12       # 12% of the raw filesystem
   raw_quota_bytes: 6442450944      # and never more than 6 GiB, including partials
   # raw_high_watermark is in bytes; default 90% of the smaller cap.

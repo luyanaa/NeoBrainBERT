@@ -54,6 +54,38 @@ def test_global_token_prefix_and_replay_across_ranks(separate):
     assert (fresh, total) == (180, 600)  # 20 x 9 fresh, 140 x 3 historical
 
 
+def _dataset_token_mass(ds, alpha):
+    sampler = DistributedChannelBucketSampler(
+        ds, bucket_batch_sizes={0: 1000}, world_size=1, rank=0,
+        dataset_alpha=alpha, subject_alpha=1, seed=5, drop_last=False,
+    )
+    rows = np.concatenate([np.asarray(batch) for batch in sampler])
+    per_ds = [
+        float(ds._valid_token_counts(rows[ds._dataset_index[rows] == d], 0).sum())
+        for d in (0, 1)
+    ]
+    return rows, np.asarray(per_ds)
+
+
+def test_dataset_alpha_weights_valid_token_mass():
+    # 140 sparse (3-token) windows versus 100 dense (9-token) windows sharing
+    # one bucket: counting windows would give the dense corpus the same GPU
+    # mass as the sparse one, costing it ~3x its natural token share.
+    ds = _corpus(separate=False)
+
+    rows, mass = _dataset_token_mass(ds, 0.0)
+    assert mass[0] == pytest.approx(mass[1], rel=0.02)
+    assert len(rows) == 240
+
+    rows, mass = _dataset_token_mass(ds, 1.0)
+    assert len(rows) == len(set(rows.tolist())) == 240
+    assert mass[1] / mass.sum() == pytest.approx(900 / 1320, rel=1e-6)
+
+    rows, mass = _dataset_token_mass(ds, 0.5)
+    share = mass[1] / mass.sum()
+    assert 0.5 < share < 900 / 1320
+
+
 def test_short_cycles_use_observed_debt_instead_of_restarting_with_old():
     ds = _corpus()
     fresh = total = 0

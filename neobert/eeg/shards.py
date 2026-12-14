@@ -1540,6 +1540,30 @@ def _temperature_targets(
     return targets
 
 
+def _token_temperature_targets(
+    mass: np.ndarray, cost: np.ndarray, alpha: float, total: int
+) -> np.ndarray:
+    """Window targets per dataset so its token mass follows ``mass ** alpha``.
+
+    A dataset delivers ``windows * cost`` tokens, ``cost`` being the mean valid
+    tokens per window, so the window weight is ``mass ** alpha / cost``.
+
+    ``alpha == 1`` reduces to one draw per pooled window (``mass / cost`` is the
+    pool size), which is why the caller keeps the exact no-resampling fast path
+    for that case.  ``alpha == 0`` equalises **tokens** across datasets rather
+    than windows, so a small dense corpus and a large sparse one carry the same
+    training mass.  Datasets with no deliverable tokens keep the floor of one
+    window and are otherwise ignored.
+    """
+    weights = np.zeros(len(mass), dtype=np.float64)
+    usable = (mass > 0.0) & (cost > 0.0)
+    weights[usable] = np.power(mass[usable], float(alpha)) / cost[usable]
+    if not weights.any():
+        weights = np.ones(len(mass), dtype=np.float64)
+    targets = np.rint(weights / weights.sum() * total).astype(np.int64)
+    return np.maximum(1, targets)
+
+
 def _draw_from_chunks(
     rng: np.random.Generator, chunks: Sequence[np.ndarray], targets: np.ndarray
 ) -> np.ndarray:
@@ -1569,7 +1593,11 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
     AllReduce stragglers and minimizing padding overhead. Also applies:
 
     - Per-subject window cap per epoch (``max_windows_per_subject``).
-    - Temperature-scaled dataset balancing (``p_d ∝ N_d^dataset_alpha``).
+    - Temperature-scaled dataset balancing over post-augmentation valid
+      tokens (``p_d ∝ T_d^dataset_alpha``). Balance is per channel bucket,
+      and a bucket spans a wide montage range (B3 is 65-128 channels), so
+      corpora sharing a bucket can differ several-fold in tokens per window;
+      counting windows would equalise windows instead of token mass.
     - Temperature-scaled **subject** balancing inside each dataset
       (``p_s ∝ N_s^subject_alpha``).
     - Optional global valid-token mixing after caps, before rank slicing.
@@ -1800,8 +1828,18 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
             if len(ds_keys) == 1 or math.isclose(self.dataset_alpha, 1.0):
                 pool = np.concatenate([ds_map[d] for d in ds_keys], axis=0)
             else:
-                targets = _temperature_targets(
-                    raw_counts, self.dataset_alpha, total_bucket, floor_one=True
+                # Cost each dataset in the unit the objective balances:
+                # post-augmentation valid tokens. A bucket spans a wide
+                # montage range, so window counts would give its sparsest
+                # corpus the same GPU mass as its densest one.
+                masses = np.empty(len(ds_keys), dtype=np.float64)
+                costs = np.empty(len(ds_keys), dtype=np.float64)
+                for i, d in enumerate(ds_keys):
+                    rows_d = ds_map[d]
+                    masses[i] = float(ds._valid_token_counts(rows_d, epoch).sum())
+                    costs[i] = masses[i] / max(int(rows_d.shape[0]), 1)
+                targets = _token_temperature_targets(
+                    masses, costs, self.dataset_alpha, total_bucket
                 )
                 pool = _draw_from_chunks(
                     rng, [ds_map[d] for d in ds_keys], targets
