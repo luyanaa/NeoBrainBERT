@@ -50,6 +50,7 @@ from __future__ import annotations
 from collections import OrderedDict, defaultdict
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -97,6 +98,8 @@ except ImportError:  # pragma: no cover - optional fallback
     pa = None
     pq = None
     _HAS_PYARROW = False
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "SPLIT_TO_ID",
@@ -1600,6 +1603,11 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
       counting windows would equalise windows instead of token mass.
     - Temperature-scaled **subject** balancing inside each dataset
       (``p_s ∝ N_s^subject_alpha``).
+    - Optional per-bucket token budget (``bucket_token_shares``): each
+      channel bucket supplies ``share * tokens / tokens_per_batch`` steps,
+      so cross-bucket token mass follows the configured mixture instead of
+      pool sizes.  ``bucket_token_repeat`` bounds how far a bucket whose
+      share exceeds its one-pass supply may recycle its own batches.
     - Optional global valid-token mixing after caps, before rank slicing.
     - Exact deterministic mid-epoch resume via ``set_epoch`` + ``set_step_offset``.
 
@@ -1630,6 +1638,8 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
         max_windows_per_subject: Optional[int] = 1440,
         dataset_alpha: float = 0.6,
         subject_alpha: float = 1.0,
+        bucket_token_shares: Optional[Mapping[int, float]] = None,
+        bucket_token_repeat: float = 1.0,
         drop_last: bool = True,
         allowed_buckets: Optional[Sequence[int]] = None,
     ) -> None:
@@ -1641,6 +1651,17 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
             raise ValueError("dataset_alpha must be >= 0")
         if subject_alpha < 0.0:
             raise ValueError("subject_alpha must be >= 0")
+        if bucket_token_repeat < 1.0:
+            raise ValueError("bucket_token_repeat must be >= 1.0")
+        if bucket_token_shares is not None:
+            shares = {int(b): float(v) for b, v in dict(bucket_token_shares).items()}
+            if any(b not in (0, 1, 2, 3) for b in shares):
+                raise ValueError("bucket_token_shares keys must be bucket ids 0..3")
+            if any(not math.isfinite(v) or v < 0.0 for v in shares.values()):
+                raise ValueError("bucket_token_shares values must be finite and >= 0")
+            if sum(shares.values()) <= 0.0:
+                raise ValueError("bucket_token_shares must have a positive total")
+            bucket_token_shares = shares
 
         self.dataset = dataset
         if isinstance(bucket_batch_sizes, int):
@@ -1664,6 +1685,12 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
         )
         self.dataset_alpha = float(dataset_alpha)
         self.subject_alpha = float(subject_alpha)
+        self.bucket_token_shares = (
+            None if bucket_token_shares is None else dict(bucket_token_shares)
+        )
+        self.bucket_token_repeat = float(bucket_token_repeat)
+        # Realised per-bucket valid-token shares of the last built plan.
+        self.last_bucket_token_shares: Optional[Dict[int, float]] = None
         self.drop_last = bool(drop_last)
         self.allowed_buckets = (
             None if allowed_buckets is None else frozenset(int(b) for b in allowed_buckets)
@@ -1720,6 +1747,73 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
                 choose = np.diff(take, prepend=0).astype(bool)
                 pool[choose], pool[~choose] = new, old
         return pool
+
+    def _apply_bucket_token_budget(self, pools, batch_rows, epoch):
+        """Select per-bucket batches to honour ``bucket_token_shares``.
+
+        Steps per bucket are ``share * total_tokens / tokens_per_step``,
+        clipped to that bucket's one-pass batch count times
+        ``bucket_token_repeat``.  A bucket whose target needs more data than
+        it holds is reported rather than silently skewing the mixture: raise
+        ``bucket_token_repeat`` to top it up by recycling its batches, which
+        the exposure tracker counts like any other draw.
+        """
+        by_bucket: Dict[int, List[Tuple[int, int, int]]] = defaultdict(list)
+        for row in batch_rows:
+            by_bucket[int(row[0])].append(row)
+        keys = sorted(by_bucket)
+        avail = np.array([len(by_bucket[b]) for b in keys], dtype=np.int64)
+        cost = np.empty(len(keys), dtype=np.float64)
+        for i, b in enumerate(keys):
+            mean_window = float(
+                self.dataset._valid_token_counts(pools[b], epoch).mean()
+            )
+            cost[i] = mean_window * self.bucket_batch_sizes[b] * self.world_size
+        shares = np.array(
+            [float(self.bucket_token_shares.get(b, 0.0)) for b in keys],
+            dtype=np.float64,
+        )
+        if not np.isfinite(cost).all() or not np.isfinite(shares).all():
+            return batch_rows
+        if shares.sum() <= 0.0 or cost.min() <= 0.0:
+            return batch_rows
+        shares = shares / shares.sum()
+        caps = np.maximum(
+            avail, np.ceil(avail * self.bucket_token_repeat).astype(np.int64)
+        )
+        tokens = float((cost * avail).sum())
+        ideal = shares * tokens / cost
+        quota = np.clip(np.floor(ideal).astype(np.int64), 0, caps)
+        if not quota.any():
+            logger.warning(
+                "bucket token budget would emit no batches (%s); keeping the "
+                "one-pass plan",
+                {int(b): round(float(s), 4) for b, s in zip(keys, shares)},
+            )
+            return batch_rows
+        realized = quota * cost
+        total = float(realized.sum())
+        self.last_bucket_token_shares = {
+            int(b): (float(t) / total if total > 0 else 0.0)
+            for b, t in zip(keys, realized)
+        }
+        unmet = {
+            int(b): float(ideal[i] - quota[i])
+            for i, b in enumerate(keys)
+            if ideal[i] - quota[i] >= 1.0
+        }
+        if unmet:
+            logger.warning(
+                "bucket token shares clipped by supply (repeat=%.2f): %s "
+                "batches short; raise bucket_token_repeat to top up",
+                self.bucket_token_repeat,
+                unmet,
+            )
+        selected: List[Tuple[int, int, int]] = []
+        for b, k in zip(keys, quota):
+            rows = by_bucket[b]
+            selected.extend(rows[i % len(rows)] for i in range(int(k)))
+        return selected
 
     def set_epoch(self, epoch: int) -> None:
         self.epoch = int(epoch)
@@ -1884,6 +1978,12 @@ class DistributedChannelBucketSampler(Sampler[List[int]]):
                     batch_rows.append(
                         (bucket, start, start + per_rank * self.world_size)
                     )
+
+        if self.bucket_token_shares is not None and batch_rows:
+            # Cross-bucket token budget (P1): decide which batches exist
+            # before ordering, so the 30% new-data prefix and the exposure
+            # priority below still apply to the selected set.
+            batch_rows = self._apply_bucket_token_budget(pools, batch_rows, epoch)
 
         # 3. Synchronized global batch shuffle across buckets (same order on all ranks).
         batch_meta = (

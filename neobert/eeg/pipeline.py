@@ -14,6 +14,7 @@ ZeRO-2, DDP, MPS, or CPU:
 from __future__ import annotations
 
 import json
+import math
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -67,6 +68,15 @@ class EEGDataConfig:
     max_hours_per_subject: Optional[float] = None
     dataset_alpha: float = 0.6
     subject_alpha: float = 1.0
+    # Per-channel-bucket share of the epoch's valid tokens.  Unset keeps the
+    # historical scheduler, where each bucket contributes one pass of batches
+    # so token shares follow pool sizes rather than an explicit mixture.
+    # Keys are bucket ids 0..3; buckets absent from a snapshot are renormalised
+    # away, so a rolling generation that loses a bucket does not fail the run.
+    bucket_token_shares: Optional[Dict[int, float]] = None
+    # Multiplier on a bucket's one-pass batch count when its target share
+    # needs more data than the bucket holds. 1.0 never recycles a batch.
+    bucket_token_repeat: float = 1.0
     allowed_buckets: Optional[Tuple[int, ...]] = None
     drop_last: bool = True
     num_workers: int = 4
@@ -102,6 +112,19 @@ class EEGDataConfig:
             raise ValueError("max_hours_per_subject must be positive or None")
         if self.subject_alpha < 0.0:
             raise ValueError("subject_alpha must be >= 0")
+        if self.bucket_token_shares is not None:
+            shares = {
+                int(k): float(v) for k, v in dict(self.bucket_token_shares).items()
+            }
+            if any(k not in (0, 1, 2, 3) for k in shares):
+                raise ValueError("bucket_token_shares keys must be bucket ids 0..3")
+            if any(not math.isfinite(v) or v < 0.0 for v in shares.values()):
+                raise ValueError("bucket_token_shares values must be finite and >= 0")
+            if sum(shares.values()) <= 0.0:
+                raise ValueError("bucket_token_shares must have a positive total")
+            self.bucket_token_shares = shares
+        if self.bucket_token_repeat < 1.0:
+            raise ValueError("bucket_token_repeat must be >= 1.0")
         if self.num_workers < 0:
             raise ValueError("num_workers must be >= 0")
 
@@ -199,6 +222,8 @@ def build_pretrain_dataloaders(
         max_windows_per_subject=_resolve_subject_cap(cfg, train_dataset),
         dataset_alpha=cfg.dataset_alpha,
         subject_alpha=cfg.subject_alpha,
+        bucket_token_shares=cfg.bucket_token_shares,
+        bucket_token_repeat=cfg.bucket_token_repeat,
         drop_last=cfg.drop_last,
         allowed_buckets=cfg.allowed_buckets,
     )

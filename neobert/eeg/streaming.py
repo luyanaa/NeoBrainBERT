@@ -241,6 +241,8 @@ class StreamConsumer:
             max_windows_per_subject=_resolve_subject_cap(cfg, dataset),
             dataset_alpha=cfg.dataset_alpha,
             subject_alpha=cfg.subject_alpha,
+            bucket_token_shares=cfg.bucket_token_shares,
+            bucket_token_repeat=cfg.bucket_token_repeat,
             drop_last=cfg.drop_last,
             allowed_buckets=cfg.allowed_buckets,
         )
