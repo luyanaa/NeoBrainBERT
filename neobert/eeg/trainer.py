@@ -25,6 +25,7 @@ from accelerate import Accelerator
 from accelerate.utils import DistributedType, ProjectConfiguration
 
 from ..scheduler import get_scheduler
+from .capacity import CAPACITY_DIAGNOSTIC_KEYS
 from .masking import EEGMasker, MaskSchedule
 from .model import EEGModelConfig, EEGNeoBERT, LUNAEGNeoBERT
 from .objectives import EEGBatch, EEGPretrainObjective
@@ -385,7 +386,7 @@ class EEGTrainer:
             "repr_std_min",
             "repr_eff_rank",
             "online_target_cos",
-        )
+        ) + CAPACITY_DIAGNOSTIC_KEYS
         all_names = names + diag_names
         values = torch.tensor(
             [
@@ -1126,6 +1127,26 @@ def build_trainer(
         initial_state_hook(model)
 
     objective_cfg = _as_dict(_get(cfg, "objective"))
+    # SADL config is nested for readability; only the diagnostic stage is
+    # implemented, so anything else fails closed instead of silently doing
+    # nothing while a run believes a loss is active.
+    sadl = objective_cfg.pop("sadl", None)
+    if sadl is not None:
+        if not isinstance(sadl, Mapping):
+            raise ValueError("objective.sadl must be a mapping")
+        supported = {"diagnostics", "source_depth", "max_stat_samples"}
+        unknown = sorted(set(sadl) - supported)
+        if unknown:
+            raise ValueError(
+                f"objective.sadl keys {unknown} are not implemented; only "
+                f"{sorted(supported)} (diagnostics) are wired"
+            )
+        if "diagnostics" in sadl:
+            objective_cfg["sadl_diagnostics"] = bool(sadl["diagnostics"])
+        if "source_depth" in sadl:
+            objective_cfg["sadl_source_depth"] = int(sadl["source_depth"])
+        if "max_stat_samples" in sadl:
+            objective_cfg["sadl_max_stat_samples"] = int(sadl["max_stat_samples"])
     objective_cfg.setdefault("hidden_size", model_cfg["hidden_size"])
     objective_cfg.setdefault("patch_len", model_cfg["patch_len"])
     objective = EEGPretrainObjective(model, **objective_cfg)

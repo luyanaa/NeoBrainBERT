@@ -183,6 +183,41 @@ def test_bucketed_multi_epoch_and_exact_mid_epoch_resume(tmp_path):
     assert tr2.epoch >= 1
 
 
+def test_sadl_capacity_diagnostics_are_logged(tmp_path):
+    corpus_dir = tmp_path / "corpus"
+    out_dir = tmp_path / "run_sadl"
+    _build_test_corpus(corpus_dir)
+    cfg = _make_cfg(corpus_dir, out_dir, max_steps=2)
+    cfg["objective"]["sadl"] = {"diagnostics": True}
+    acc = Accelerator(
+        cpu=True,
+        mixed_precision="no",
+        project_config=ProjectConfiguration(str(out_dir), automatic_checkpoint_naming=True),
+    )
+    trainer = run_pretraining(cfg, accelerator=acc)
+    diag = trainer.last_diagnostics
+    assert 0.0 < diag["cap_exc_last"] <= 1.0
+    assert 0.0 <= diag["cap_exc_temporal"] <= 1.0
+    assert 0.0 <= diag["cap_exc_spatial"] <= 1.0
+    assert 0.0 <= diag["cap_energy_temporal"] <= 1.0
+    assert 0.0 <= diag["cap_transmission"] <= 1.0
+
+
+def test_sadl_unimplemented_loss_keys_fail_closed(tmp_path):
+    corpus_dir = tmp_path / "corpus"
+    out_dir = tmp_path / "run_sadl_reject"
+    _build_test_corpus(corpus_dir)
+    cfg = _make_cfg(corpus_dir, out_dir, max_steps=1)
+    cfg["objective"]["sadl"] = {"enabled": True, "weight": 0.01}
+    acc = Accelerator(
+        cpu=True,
+        mixed_precision="no",
+        project_config=ProjectConfiguration(str(out_dir), automatic_checkpoint_naming=True),
+    )
+    with pytest.raises(ValueError, match="not implemented"):
+        build_trainer(cfg, accelerator=acc)
+
+
 def test_bucket_sampler_skips_accelerate_double_sharding_under_deepspeed(
     tmp_path, monkeypatch
 ):

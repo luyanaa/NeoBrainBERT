@@ -26,6 +26,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .capacity import CAPACITY_DIAGNOSTIC_KEYS, capacity_report
 from .ema import EMATarget
 from .heads import (
     CFMHead,
@@ -305,6 +306,11 @@ class EEGPretrainObjective(nn.Module):
         dict_dilations: Sequence[int] = (1, 2, 4),
         # Compute detached anti-collapse diagnostics (std, effective rank, cos).
         compute_diagnostics: bool = True,
+        # SADL-D (arXiv:2611.21596): supply-capacity diagnostics on the encoder
+        # taps.  Diagnostics only - no loss, parameters or schedule change.
+        sadl_diagnostics: bool = False,
+        sadl_source_depth: int = 7,
+        sadl_max_stat_samples: int = 1024,
     ):
         super().__init__()
         if not depths:
@@ -397,6 +403,13 @@ class EEGPretrainObjective(nn.Module):
         self.sigreg_num_knots = int(sigreg_num_knots)
         self.sigreg_t_max = float(sigreg_t_max)
         self.sigreg_start_step = int(sigreg_start_step)
+        self.sadl_diagnostics = bool(sadl_diagnostics)
+        self.sadl_source_depth = int(sadl_source_depth)
+        self.sadl_max_stat_samples = int(sadl_max_stat_samples)
+        if self.sadl_source_depth < 0:
+            raise ValueError("sadl_source_depth must be >= 0")
+        if self.sadl_max_stat_samples < 2:
+            raise ValueError("sadl_max_stat_samples must be >= 2")
         self.dict_weight = float(dict_weight)
         self.dict_start_step = int(dict_start_step)
         self.visible_weight = float(visible_weight)
@@ -752,6 +765,14 @@ class EEGPretrainObjective(nn.Module):
         return self._apply_view_noise(
             tokens, valid, grid, self.target_offset_sd, self.target_noise_sd
         )
+
+    def _sadl_source_index(self) -> int:
+        """Tap index for the SADL supply side: the configured depth if it is
+        one of the objective taps, else the second-to-last tap (depth 7 for the
+        default 3/7/12 layout)."""
+        if self.sadl_source_depth in self.depths:
+            return self.depths.index(self.sadl_source_depth)
+        return max(0, len(self.depths) - 2)
 
     def _check_taps(
         self, states: Tuple[torch.Tensor, ...], batch: int, tokens: int, name: str
@@ -1292,6 +1313,21 @@ class EEGPretrainObjective(nn.Module):
             diag = representation_diagnostics(
                 online_taps[-1], target_taps[-1], valid=valid
             )
+            if self.sadl_diagnostics:
+                # Taps are (B, T*C, D); centring over time or channels needs
+                # the factorized layout back.
+                shaped = tuple(
+                    tap.reshape(batch_size, num_times, channels, tap.shape[-1])
+                    for tap in online_taps
+                )
+                diag.update(
+                    capacity_report(
+                        shaped,
+                        valid.reshape(batch_size, num_times, channels),
+                        source_index=self._sadl_source_index(),
+                        max_samples=self.sadl_max_stat_samples,
+                    )
+                )
         else:
             z_diag = zero.detach()
             diag = {
@@ -1317,6 +1353,7 @@ class EEGPretrainObjective(nn.Module):
             "stimulus_loss": stimulus_loss_value,
             "contrastive_loss": contrastive_loss,
             "subject_loss": subject_loss,
+            **{name: diag.get(name, zero.detach()) for name in CAPACITY_DIAGNOSTIC_KEYS},
             "repr_std_mean": diag["repr_std_mean"],
             "repr_std_min": diag["repr_std_min"],
             "repr_eff_rank": diag["repr_eff_rank"],

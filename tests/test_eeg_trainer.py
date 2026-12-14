@@ -412,12 +412,14 @@ def test_trainer_logs_jepa_collapse_diagnostics(tmp_path):
 
     trainer.fit(make_loader([make_batch()]))
 
-    assert set(trainer.last_diagnostics) == {
+    # The diagnostic log grows with research stages (SADL capacity keys are
+    # zero unless enabled); require the core keys instead of pinning the set.
+    assert {
         "repr_std_mean",
         "repr_std_min",
         "repr_eff_rank",
         "online_target_cos",
-    }
+    } <= set(trainer.last_diagnostics)
     assert trainer.last_diagnostics["repr_std_mean"] >= 0.0
     assert trainer.last_diagnostics["repr_eff_rank"] >= 0.0
     assert -1.01 <= trainer.last_diagnostics["online_target_cos"] <= 1.01

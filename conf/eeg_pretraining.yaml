@@ -48,6 +48,16 @@ objective:
   sigreg_temporally_centered: true
   jepa_loss_type: smooth_l1
 
+  # SADL-D diagnostics (SADL, arXiv:2611.21596): encoder supply capacity -
+  # global/temporal/spatial excitation, the temporal and spatial energy
+  # fractions, and the depth -> endpoint transmission. Diagnostics only: no
+  # loss, parameters or schedule change. The one-sided supply loss is a later
+  # stage, so extra keys here are rejected rather than silently ignored.
+  sadl:
+    diagnostics: false
+    source_depth: 7       # 3/7/12 taps: F_tr from depth 7 to the endpoint
+    max_stat_samples: 1024
+
   momentum: 0.996
   final_momentum: 0.9999
   momentum_schedule: cosine
