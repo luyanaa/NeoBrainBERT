@@ -717,6 +717,7 @@ def sigreg_loss(
     num_knots: int = 17,
     t_max: float = 3.0,
     bandwidth: float = 1.0,
+    generator: Optional[torch.Generator] = None,
 ) -> torch.Tensor:
     """Sketched Isotropic Gaussian Regularizer (LeJEPA / LeWM Epps-Pulley test).
 
@@ -763,9 +764,12 @@ def sigreg_loss(
         return x.sum() * 0.0
 
     dim = x.shape[-1]
-    directions = torch.randn(dim, num_slices, device=x.device, dtype=torch.float32)
+    directions = torch.randn(
+        dim, num_slices, device=x.device, dtype=torch.float32, generator=generator
+    )
     directions = F.normalize(directions, dim=0)
-    proj = x @ directions  # (N, M)
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        proj = x @ directions  # (N, M)
 
     knots = torch.linspace(0.0, float(t_max), int(num_knots), device=x.device)
     target_cf = torch.exp(-0.5 * knots.pow(2))

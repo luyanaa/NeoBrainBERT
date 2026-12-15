@@ -388,7 +388,10 @@ class EEGTrainer:
             "repr_eff_rank",
             "online_target_cos",
             "sadl_demand",
+            "sadl_raw_demand",
+            "sadl_calibrated_demand",
             "sadl_supply",
+            "sadl_active_fraction",
         ) + CAPACITY_DIAGNOSTIC_KEYS
         all_names = names + diag_names
         values = torch.tensor(
@@ -1130,9 +1133,7 @@ def build_trainer(
         initial_state_hook(model)
 
     objective_cfg = _as_dict(_get(cfg, "objective"))
-    # SADL config is nested for readability; only the diagnostic stage is
-    # implemented, so anything else fails closed instead of silently doing
-    # nothing while a run believes a loss is active.
+    # Reject unsupported experiments instead of silently running a baseline.
     sadl = objective_cfg.pop("sadl", None)
     if sadl is not None:
         if not isinstance(sadl, Mapping):
@@ -1143,35 +1144,24 @@ def build_trainer(
             "weight",
             "mode",
             "demand_alpha",
+            "demand_discount",
+            "start_step",
+            "warmup_steps",
             "gamma",
             "rho",
             "source_depth",
+            "endpoint_depth",
+            "space",
+            "seed",
             "max_stat_samples",
         }
         unknown = sorted(set(sadl) - supported)
         if unknown:
             raise ValueError(
                 f"objective.sadl keys {unknown} are not implemented; only "
-                f"{sorted(supported)} (diagnostics) are wired"
+                f"{sorted(supported)} are wired"
             )
-        if "diagnostics" in sadl:
-            objective_cfg["sadl_diagnostics"] = bool(sadl["diagnostics"])
-        if "source_depth" in sadl:
-            objective_cfg["sadl_source_depth"] = int(sadl["source_depth"])
-        if "max_stat_samples" in sadl:
-            objective_cfg["sadl_max_stat_samples"] = int(sadl["max_stat_samples"])
-        if "enabled" in sadl:
-            objective_cfg["sadl_enabled"] = bool(sadl["enabled"])
-        if "weight" in sadl:
-            objective_cfg["sadl_weight"] = float(sadl["weight"])
-        if "mode" in sadl:
-            objective_cfg["sadl_mode"] = str(sadl["mode"])
-        if "demand_alpha" in sadl:
-            objective_cfg["sadl_demand_alpha"] = float(sadl["demand_alpha"])
-        if "gamma" in sadl:
-            objective_cfg["sadl_gamma"] = float(sadl["gamma"])
-        if "rho" in sadl:
-            objective_cfg["sadl_rho"] = float(sadl["rho"])
+        objective_cfg.update({f"sadl_{key}": value for key, value in sadl.items()})
     objective_cfg.setdefault("hidden_size", model_cfg["hidden_size"])
     objective_cfg.setdefault("patch_len", model_cfg["patch_len"])
     objective = EEGPretrainObjective(model, **objective_cfg)

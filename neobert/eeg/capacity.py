@@ -13,9 +13,9 @@ of Representation Collapse* (arXiv:2611.21596):
   Regularizer is from satisfied, normalised by its value on zero input.
 - :func:`supply_loss` - the one-sided ``[max(0, log((q+eps)/(k+eps)))]**2``.
 
-All statistics run in fp32 regardless of the autocast dtype and take an
-optional boolean token mask, so padding, dropped channels and fully masked
-tokens never enter a covariance.  Every function is differentiable, so the
+All statistics run in fp32 regardless of the autocast dtype. The caller
+chooses the valid token population (e.g. all, masked or visible) before
+centring and sampling. Every capacity is differentiable, so the
 same estimators serve the diagnostic-only stage and the later supply loss;
 diagnostics wrap the calls in ``torch.no_grad``.
 
@@ -37,6 +37,8 @@ __all__ = [
     "excitation_capacity",
     "regularizer_zero_value",
     "sadl_excitation_loss",
+    "sample_indices",
+    "capacity_rows",
     "transmission_capacity",
     "regularizer_readout",
     "supply_loss",
@@ -66,6 +68,7 @@ _EPS = 1e-8
 CAPACITY_DIAGNOSTIC_KEYS = (
     "cap_exc_last",
     "cap_exc_temporal",
+    "cap_exc_temporal_relative",
     "cap_exc_spatial",
     "cap_energy_temporal",
     "cap_energy_spatial",
@@ -73,25 +76,39 @@ CAPACITY_DIAGNOSTIC_KEYS = (
 )
 
 
-def _flatten(x: torch.Tensor, mask: Optional[torch.Tensor]) -> torch.Tensor:
-    """``(..., D)`` float32 rows, optionally restricted to ``mask``."""
-    if x.ndim < 1:
-        raise ValueError("capacity statistics need at least one dimension")
-    rows = x.float()
-    if mask is not None:
-        if mask.shape != x.shape[:-1]:
-            mask = mask.reshape(x.shape[:-1])
-        rows = rows[mask.to(device=x.device, dtype=torch.bool)]
-    else:
-        rows = rows.reshape(-1, x.shape[-1])
-    return rows
+def sample_indices(mask: torch.Tensor, max_samples: int, seed: int) -> torch.Tensor:
+    """One random valid token per equal-mass stratum in trial/time/channel order.
+
+    Absolute flat offsets, local to this rank and microbatch. A local generator
+    keeps the training RNG (masking, dropout, SIGReg slices) untouched.
+    """
+    valid = mask.flatten().nonzero().flatten()
+    n = valid.numel()
+    if not max_samples or n <= max_samples:
+        return valid
+    generator = torch.Generator(device=mask.device).manual_seed(seed)
+    edges = torch.arange(max_samples + 1, device=mask.device) * n // max_samples
+    jitter = torch.rand(max_samples, generator=generator, device=mask.device)
+    return valid[edges[:-1] + (jitter * edges.diff()).long()]
 
 
-def _subsample(rows: torch.Tensor, limit: int) -> torch.Tensor:
-    if limit and rows.shape[0] > limit:
-        stride = max(1, rows.shape[0] // limit)
-        rows = rows[::stride][:limit]
-    return rows
+def capacity_rows(x, mask, indices, space):
+    """Center over the full valid series *before* sampling aligned rows."""
+    if space == "global":
+        return x.flatten(0, 2)[indices].float(), None
+    if space not in ("temporal", "temporal_relative"):
+        raise ValueError(f"unknown SADL space: {space}")
+    residual = _masked_center(x.float(), mask, axis=1)
+    raw = x.flatten(0, 2)[indices].float() if space == "temporal_relative" else None
+    return residual.flatten(0, 2)[indices], raw
+
+
+def _logdet_gram(x: torch.Tensor, scale) -> torch.Tensor:
+    """logdet(I + scale X'X); Sylvester's identity keeps trial-level costs small."""
+    gram = x.T @ x if x.shape[1] <= x.shape[0] else x @ x.T
+    shifted = gram * scale
+    shifted.diagonal().add_(1.0)
+    return 2 * torch.linalg.cholesky(shifted).diagonal().log().sum()
 
 
 def excitation_capacity(
@@ -99,6 +116,7 @@ def excitation_capacity(
     *,
     gamma: float = 1.0,
     eps: float = _EPS,
+    energy_reference: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """``F_exc(x)`` for ``(N, D)`` rows, in ``[0, 1]``.
 
@@ -106,34 +124,29 @@ def excitation_capacity(
     coordinate, so a large shared component lowers the score even when the
     centred spectrum looks healthy.  ``m = min(D, N-1)`` matches the paper's
     finite-batch normalization; with more features than samples the score can
-    still reach one.
+    still reach one. For temporal-relative capacity use temporal residuals
+    as x but the aligned original rows as ``energy_reference``.
     """
     if x.ndim != 2:
         raise ValueError("excitation_capacity expects (N, D) rows")
-    x = x.float()
-    n, d = x.shape
-    if n < 2 or d < 1:
-        return x.new_zeros(())
-    m = min(d, n - 1)
-    centred = x - x.mean(dim=0, keepdim=True)
-    cov = centred.transpose(0, 1) @ centred / n
-    energy = torch.clamp(x.pow(2).sum() / (n * d), min=eps)
-    # logdet(I + gamma*Sigma/e) via Cholesky: the shifted matrix is SPD even
-    # when Sigma is rank deficient, and unlike eigvalsh its backward pass has
-    # no 1/(lambda_i - lambda_j) terms that blow up on the repeated zero
-    # eigenvalues of a finite-batch covariance.
-    eye = torch.eye(d, dtype=x.dtype, device=x.device)
-    factor = torch.linalg.cholesky(eye + gamma * cov / energy)
-    numerator = 2.0 * torch.log(torch.diagonal(factor)).sum()
-    denominator = m * torch.log1p(torch.tensor(gamma * d / m, dtype=x.dtype, device=x.device))
-    return (numerator / denominator).clamp(0.0, 1.0)
+    if energy_reference is not None and energy_reference.shape != x.shape:
+        raise ValueError("energy_reference must match the sampled rows")
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        x = x.float()
+        n, d = x.shape
+        m = min(d, n - 1)
+        if m < 1:
+            return x.sum() * 0
+        reference = x if energy_reference is None else energy_reference.float()
+        energy = reference.square().mean().clamp_min(eps)
+        numerator = _logdet_gram(x - x.mean(0), gamma / (n * energy))
+        return (numerator / (m * math.log1p(gamma * d / m))).clamp(0.0, 1.0)
 
 
-def _inv_sqrt(a: torch.Tensor, eps: float) -> torch.Tensor:
-    a = 0.5 * (a + a.transpose(0, 1))
-    values, vectors = torch.linalg.eigh(a)
-    values = values.clamp_min(eps)
-    return (vectors * values.rsqrt().unsqueeze(0)) @ vectors.transpose(0, 1)
+def _whitener(centered: torch.Tensor, rho: float, eps: float) -> torch.Tensor:
+    cov = centered.T @ centered / centered.shape[0]
+    ridge = rho * cov.diagonal().mean().clamp_min(eps)
+    return torch.linalg.cholesky(cov + torch.eye(len(cov), device=cov.device, dtype=cov.dtype) * ridge)
 
 
 def transmission_capacity(
@@ -153,28 +166,19 @@ def transmission_capacity(
     """
     if h.ndim != 2 or z.ndim != 2 or h.shape[0] != z.shape[0]:
         raise ValueError("transmission_capacity expects aligned (N, d) rows")
-    h, z = h.float(), z.float()
-    n = h.shape[0]
-    dh, dz = h.shape[1], z.shape[1]
-    m = min(dh, dz, n - 1)
-    if m < 1:
-        return h.new_zeros(())
-    hc = h - h.mean(dim=0, keepdim=True)
-    zc = z - z.mean(dim=0, keepdim=True)
-    cov_h = hc.transpose(0, 1) @ hc / n
-    cov_z = zc.transpose(0, 1) @ zc / n
-    cross = hc.transpose(0, 1) @ zc / n
-    tau_h = torch.clamp(cov_h.diagonal().mean(), min=eps)
-    tau_z = torch.clamp(cov_z.diagonal().mean(), min=eps)
-    eye_h = torch.eye(dh, dtype=h.dtype, device=h.device)
-    eye_z = torch.eye(dz, dtype=z.dtype, device=z.device)
-    wh = _inv_sqrt(cov_h + rho * tau_h * eye_h, eps)
-    wz = _inv_sqrt(cov_z + rho * tau_z * eye_z, eps)
-    k = wh @ cross @ wz
-    s = torch.linalg.svdvals(k)[:m]
-    numerator = torch.log1p(gamma * s.pow(2)).sum()
-    denominator = m * math.log1p(gamma)
-    return (numerator / denominator).clamp(0.0, 1.0)
+    with torch.autocast(device_type=h.device.type, enabled=False):
+        h, z = h.float(), z.float()
+        n = h.shape[0]
+        m = min(h.shape[1], z.shape[1], n - 1)
+        if m < 1:
+            return h.sum() * 0
+        hc, zc = h - h.mean(0), z - z.mean(0)
+        lh, lz = _whitener(hc, rho, eps), _whitener(zc, rho, eps)
+        # K = Lh^-1 cross Lz^-T. Orthogonal changes of whitening basis
+        # preserve the singular values; no eigenvector/SVD backward.
+        left = torch.linalg.solve_triangular(lh, hc.T @ zc / n, upper=False)
+        kt = torch.linalg.solve_triangular(lz, left.T, upper=False)
+        return (_logdet_gram(kt, gamma) / (m * math.log1p(gamma))).clamp(0.0, 1.0)
 
 
 def regularizer_readout(
@@ -242,57 +246,63 @@ def sadl_excitation_loss(
     regularizer_zero: float,
     mode: str = "excitation_only",
     alpha: float = 0.5,
+    demand_discount: float = 1.0,
     gamma: float = 1.0,
     rho: float = 1e-3,
     eps: float = _EPS,
+    source_reference: Optional[torch.Tensor] = None,
+    endpoint_reference: Optional[torch.Tensor] = None,
 ):
     """One-sided SADL supply loss on aligned ``(N, D)`` row sets.
 
-    The demand ``q`` is read from the *detached* endpoint and the current
+    The raw demand ``q`` is read from the *detached* endpoint and the current
     Demand Regularizer value; the supply ``k`` keeps the graph through
     ``source``, so the correction reaches the encoder tap and never the
-    endpoint side.  Returns ``(loss, q, k)`` with ``q`` and ``k`` detached.
+    endpoint side.  The loss compares the calibrated demand ``beta * q`` with
+    ``k``; ``beta=0`` therefore gives a zero loss and ``beta=1`` is the
+    uncalibrated one-sided loss.  Returns ``(loss, q, k)`` with ``q`` raw and
+    detached and ``k`` detached.
 
     ``mode="excitation_only"`` uses ``F_exc(source)``; ``"excitation_transmission"``
     takes the weaker of excitation and regularized-CCA transmission to the
-    detached endpoint.
+    detached endpoint. ``fixed_excitation`` uses 1 - F_exc as an unconditional
+    control, still reporting q for comparison.
     """
-    if mode not in ("excitation_only", "excitation_transmission"):
-        raise ValueError(
-            "sadl mode must be 'excitation_only' or 'excitation_transmission'"
-        )
+    if mode not in ("excitation_only", "excitation_transmission", "fixed_excitation"):
+        raise ValueError(f"unknown SADL mode: {mode}")
     if not 0.0 <= alpha <= 1.0:
         raise ValueError("demand alpha must be in [0, 1]")
+    if not 0.0 <= demand_discount <= 1.0:
+        raise ValueError("demand_discount must be in [0, 1]")
     z = endpoint.detach()
     q_reg = regularizer_readout(regularizer_value.detach(), torch.as_tensor(
         regularizer_zero, dtype=torch.float32, device=z.device
     ), eps=eps)
-    q_exc = excitation_capacity(z, gamma=gamma, eps=eps)
+    q_exc = excitation_capacity(
+        z, gamma=gamma, eps=eps,
+        energy_reference=None if endpoint_reference is None else endpoint_reference.detach(),
+    )
     demand = q_reg.pow(alpha) * q_exc.pow(1.0 - alpha)
-    supply = excitation_capacity(source, gamma=gamma, eps=eps)
+    supply = excitation_capacity(source, gamma=gamma, eps=eps, energy_reference=source_reference)
+    if mode == "fixed_excitation":
+        return 1 - supply, demand.detach(), supply.detach()
     if mode == "excitation_transmission":
         supply = torch.minimum(
             supply, transmission_capacity(source, z, gamma=gamma, rho=rho, eps=eps)
         )
-    return supply_loss(demand, supply), demand.detach(), supply.detach()
+    calibrated = demand * float(demand_discount)
+    return supply_loss(calibrated, supply), demand.detach(), supply.detach()
 
 
 def _masked_center(
     x: torch.Tensor, mask: torch.Tensor, axis: int
 ) -> torch.Tensor:
     """Center ``x`` along ``axis`` over valid entries only; zero elsewhere."""
-    weight = mask.to(dtype=x.dtype, device=x.device).unsqueeze(-1)
-    denom = weight.sum(dim=axis, keepdim=True).clamp_min(1.0)
-    mean = (x * weight).sum(dim=axis, keepdim=True) / denom
-    return (x - mean) * weight
-
-
-def _energy_fraction(
-    x: torch.Tensor, residual: torch.Tensor, mask: torch.Tensor, eps: float
-) -> torch.Tensor:
-    weight = mask.to(dtype=x.dtype, device=x.device).unsqueeze(-1)
-    total = (x * weight).pow(2).sum()
-    return (residual.pow(2).sum() / torch.clamp(total, min=eps)).clamp(0.0, 1.0)
+    support = mask.unsqueeze(-1)
+    clean = x.masked_fill(~support, 0)
+    denom = support.sum(dim=axis, keepdim=True).clamp_min(1)
+    mean = clean.sum(dim=axis, keepdim=True) / denom
+    return (clean - mean).masked_fill(~support, 0)
 
 
 def capacity_report(
@@ -303,6 +313,7 @@ def capacity_report(
     gamma: float = 1.0,
     rho: float = 1e-3,
     max_samples: int = 1024,
+    seed: int = 42,
     eps: float = _EPS,
 ) -> Dict[str, torch.Tensor]:
     """Detached capacity diagnostics over ``(B, T, C, D)`` encoder taps.
@@ -313,6 +324,7 @@ def capacity_report(
     - ``cap_exc_temporal`` / ``cap_energy_temporal``: excitation and energy
       fraction of the time-centred residual (how much of the representation
       is genuine temporal variation).
+    - ``cap_exc_temporal_relative``: temporal covariance / raw energy.
     - ``cap_exc_spatial`` / ``cap_energy_spatial``: the same after centring
       over channels.
     - ``cap_transmission``: ``F_tr`` from ``taps[source_index]`` to the
@@ -332,31 +344,26 @@ def capacity_report(
         mask = torch.ones(endpoint.shape[:-1], dtype=torch.bool, device=device)
     mask = mask.to(device=device, dtype=torch.bool).reshape(endpoint.shape[:-1])
 
-    with torch.no_grad():
-        rows = _subsample(_flatten(endpoint, mask), max_samples)
+    with torch.no_grad(), torch.autocast(device_type=device.type, enabled=False):
+        indices = sample_indices(mask, max_samples, seed)
+        x = endpoint.float()
+        rows = x.flatten(0, 2)[indices]
         out = {"cap_exc_last": excitation_capacity(rows, gamma=gamma, eps=eps)}
-
-        temporal = _masked_center(endpoint.float(), mask, axis=1)
-        spatial = _masked_center(endpoint.float(), mask, axis=2)
-        out["cap_energy_temporal"] = _energy_fraction(
-            endpoint.float(), temporal, mask, eps
-        )
-        out["cap_energy_spatial"] = _energy_fraction(
-            endpoint.float(), spatial, mask, eps
-        )
-        out["cap_exc_temporal"] = excitation_capacity(
-            _subsample(_flatten(temporal, mask), max_samples), gamma=gamma, eps=eps
-        )
-        out["cap_exc_spatial"] = excitation_capacity(
-            _subsample(_flatten(spatial, mask), max_samples), gamma=gamma, eps=eps
-        )
-
+        total = x.masked_fill(~mask.unsqueeze(-1), 0).square().sum().clamp_min(eps)
+        for name, axis in (("temporal", 1), ("spatial", 2)):
+            residual = _masked_center(x, mask, axis=axis)
+            sampled = residual.flatten(0, 2)[indices]
+            out[f"cap_energy_{name}"] = (residual.square().sum() / total).clamp(0, 1)
+            out[f"cap_exc_{name}"] = excitation_capacity(sampled, gamma=gamma, eps=eps)
+            if axis == 1:
+                out["cap_exc_temporal_relative"] = excitation_capacity(
+                    sampled, gamma=gamma, eps=eps, energy_reference=rows,
+                )
         source = None if source_index is None else int(source_index)
         if source is not None and 0 <= source < len(taps) - 1:
-            h_rows = _subsample(_flatten(taps[source], mask), max_samples)
-            z_rows = _subsample(_flatten(endpoint, mask), max_samples)
+            h_rows = taps[source].flatten(0, 2)[indices]
             out["cap_transmission"] = transmission_capacity(
-                h_rows, z_rows, gamma=gamma, rho=rho, eps=eps
+                h_rows, rows, gamma=gamma, rho=rho, eps=eps
             )
         else:
             out["cap_transmission"] = zero

@@ -30,6 +30,21 @@ class DummyTrunk(nn.Module):
         return tuple(states)
 
 
+class SeparatedTapTrunk(nn.Module):
+    """Depth 2 is token-constant (zero supply); depth 3 varies."""
+
+    def __init__(self, hidden: int = 16, patch_len: int = 4):
+        super().__init__()
+        self.embed = nn.Linear(patch_len, hidden)
+        self.mix = nn.Linear(hidden, hidden)
+
+    def forward(self, tokens, coords, mask=None, valid=None, grid=None):
+        x = torch.tanh(self.embed(tokens) + coords[..., :1])
+        endpoint = torch.tanh(self.mix(x))
+        source = x.mean(dim=(0, 1), keepdim=True).expand_as(x)
+        return (source, source, source, endpoint)
+
+
 def make_batch(batch=2, times=2, channels=3, patch_len=4, masked=True):
     torch.manual_seed(0)
     patches = torch.randn(batch, times, channels, patch_len)
@@ -47,6 +62,195 @@ def make_objective(trunk=None, **kwargs):
     )
     config.update(kwargs)
     return EEGPretrainObjective(trunk, **config)
+
+
+@pytest.mark.parametrize("source,endpoint", [(None, 3), (7, 3), (2, 1), (3, 2), (2, 2)])
+def test_sadl_never_substitutes_another_tap(source, endpoint):
+    with pytest.raises(ValueError, match="source_depth"):
+        make_objective(sadl_diagnostics=True, sadl_source_depth=source, sadl_endpoint_depth=endpoint)
+
+
+@pytest.mark.parametrize("source,endpoint,space", [
+    (2, 6, "global"), (4, 6, "temporal"), (2, 4, "temporal_relative"),
+])
+def test_sadl_space_and_demand_follow_selected_pair(source, endpoint, space):
+    from neobert.eeg.capacity import capacity_report
+
+    obj = make_objective(
+        depths=(2, 4, 6), sadl_source_depth=source, sadl_endpoint_depth=endpoint,
+        sadl_enabled=True, sadl_weight=0.01, sadl_space=space, sigreg_weight=0.05,
+    )
+    gen = torch.Generator().manual_seed(2)
+    taps = {i: torch.randn(3, 8, 4, 16, generator=gen, requires_grad=True) for i in obj.depths}
+    valid = torch.rand(3, 8, 4, generator=gen) > 0.05
+    rng = torch.random.get_rng_state()
+    _, q, k = obj._sadl_terms(tuple(taps.values()), valid, torch.tensor(0.0))
+    key = {"global": "cap_exc_last", "temporal": "cap_exc_temporal",
+           "temporal_relative": "cap_exc_temporal_relative"}[space]
+    torch.testing.assert_close(k, capacity_report([taps[source]], valid)[key])
+    assert q > 0
+    taps[endpoint] = torch.zeros_like(taps[endpoint])
+    _, zero_q, _ = obj._sadl_terms(tuple(taps.values()), valid, torch.tensor(0.0))
+    assert zero_q == 0
+    assert torch.equal(rng, torch.random.get_rng_state())
+
+
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        ({"sadl_demand_discount": -0.1}, "sadl_demand_discount"),
+        ({"sadl_demand_discount": 1.1}, "sadl_demand_discount"),
+        ({"sadl_start_step": -1}, "sadl_start_step"),
+        ({"sadl_warmup_steps": -1}, "sadl_warmup_steps"),
+    ],
+)
+def test_sadl_discount_and_schedule_validation(kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        make_objective(
+            sadl_enabled=True,
+            sadl_weight=0.01,
+            sigreg_weight=0.05,
+            sadl_source_depth=2,
+            sadl_endpoint_depth=3,
+            **kwargs,
+        )
+
+
+def test_sadl_start_and_linear_warmup_gate_weight():
+    base = dict(
+        sadl_enabled=True,
+        sadl_weight=0.04,
+        sigreg_weight=0.05,
+        sadl_source_depth=2,
+        sadl_endpoint_depth=3,
+    )
+    scheduled = make_objective(
+        sadl_start_step=4, sadl_warmup_steps=4, **base
+    )
+    assert scheduled.effective_weights(3)["sadl"] == 0.0
+    assert scheduled.effective_weights(4)["sadl"] == 0.0
+    assert scheduled.effective_weights(5)["sadl"] == pytest.approx(0.01)
+    assert scheduled.effective_weights(6)["sadl"] == pytest.approx(0.02)
+    assert scheduled.effective_weights(8)["sadl"] == pytest.approx(0.04)
+    assert scheduled.effective_weights(20)["sadl"] == pytest.approx(0.04)
+
+    immediate = make_objective(**base)
+    assert immediate.effective_weights(0)["sadl"] == pytest.approx(0.04)
+    abrupt = make_objective(sadl_start_step=4, **base)
+    assert abrupt.effective_weights(3)["sadl"] == 0.0
+    assert abrupt.effective_weights(4)["sadl"] == pytest.approx(0.04)
+
+
+def test_sadl_before_start_reports_real_demands_without_grad_or_rng_change():
+    from neobert.eeg.capacity import supply_loss
+
+    objective = EEGPretrainObjective(
+        SeparatedTapTrunk(),
+        hidden_size=16,
+        depths=(2, 3),
+        patch_len=4,
+        predictor_size=8,
+        sigreg_weight=0.05,
+        sadl_enabled=True,
+        sadl_weight=0.02,
+        sadl_mode="excitation_only",
+        sadl_demand_alpha=0.0,
+        sadl_demand_discount=0.5,
+        sadl_start_step=5,
+        sadl_warmup_steps=2,
+        sadl_source_depth=2,
+        sadl_endpoint_depth=3,
+    )
+    batch = make_batch()
+
+    state = torch.random.get_rng_state()
+    objective.sadl_enabled = False
+    torch.set_rng_state(state)
+    disabled = objective(batch, step=0)
+    disabled_rng = torch.random.get_rng_state()
+
+    objective.sadl_enabled = True
+    torch.set_rng_state(state)
+    before = objective(batch, step=0)
+    before_rng = torch.random.get_rng_state()
+
+    assert torch.equal(before_rng, disabled_rng)
+    torch.testing.assert_close(
+        before["loss"], disabled["loss"], rtol=0, atol=0
+    )
+    assert before["weights"]["sadl"] == 0.0
+    assert before["sadl_loss"].requires_grad is False
+    assert float(before["sadl_loss"]) > 0.0
+    assert float(before["sadl_raw_demand"]) > 0.0
+    assert float(before["sadl_supply"]) == pytest.approx(0.0, abs=1e-7)
+    assert float(before["sadl_calibrated_demand"]) == pytest.approx(
+        0.5 * float(before["sadl_raw_demand"])
+    )
+    assert float(before["sadl_demand"]) == pytest.approx(
+        float(before["sadl_calibrated_demand"])
+    )
+    assert float(before["sadl_active_fraction"]) == 0.0
+
+    # At the start step with warmup the gate is still zero; after one warmup
+    # step the loss is weighted and differentiated.
+    at_start = objective(batch, step=5)
+    assert at_start["weights"]["sadl"] == 0.0
+    assert at_start["sadl_loss"].requires_grad is False
+    assert float(at_start["sadl_active_fraction"]) == 0.0
+
+    active = objective(batch, step=6)
+    assert active["weights"]["sadl"] == pytest.approx(0.01)
+    assert active["sadl_loss"].requires_grad
+    assert float(active["sadl_active_fraction"]) == 1.0
+    torch.testing.assert_close(
+        active["sadl_loss"].detach(),
+        supply_loss(
+            active["sadl_calibrated_demand"], active["sadl_supply"]
+        ),
+    )
+
+    objective.sadl_demand_discount = 0.0
+    discounted_zero = objective(batch, step=6)
+    assert float(discounted_zero["sadl_raw_demand"]) > 0.0
+    assert float(discounted_zero["sadl_calibrated_demand"]) == 0.0
+    assert float(discounted_zero["sadl_demand"]) == 0.0
+    assert float(discounted_zero["sadl_loss"]) == 0.0
+    assert float(discounted_zero["sadl_active_fraction"]) == 0.0
+
+
+def test_sadl_temporal_relative_and_disabled_outputs():
+    objective = make_objective(
+        sadl_enabled=True,
+        sadl_weight=0.01,
+        sigreg_weight=0.05,
+        sadl_source_depth=2,
+        sadl_endpoint_depth=3,
+        sadl_space="temporal_relative",
+        sadl_demand_discount=0.25,
+    )
+    out = objective(make_batch())
+    assert objective.sadl_space == "temporal_relative"
+    assert out["weights"]["sadl"] == pytest.approx(0.01)
+    assert float(out["sadl_calibrated_demand"]) == pytest.approx(
+        0.25 * float(out["sadl_raw_demand"])
+    )
+    assert float(out["sadl_demand"]) == pytest.approx(
+        float(out["sadl_calibrated_demand"])
+    )
+    assert float(out["sadl_active_fraction"]) in (0.0, 1.0)
+
+    disabled = make_objective()
+    out_off = disabled(make_batch())
+    for key in (
+        "sadl_loss",
+        "sadl_raw_demand",
+        "sadl_calibrated_demand",
+        "sadl_demand",
+        "sadl_supply",
+        "sadl_active_fraction",
+    ):
+        assert float(out_off[key]) == 0.0
+    assert out_off["weights"]["sadl"] == 0.0
 
 
 def test_default_objective_is_jepa_only():

@@ -20,11 +20,10 @@ Example:
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import sys
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple
+from typing import Sequence, Tuple
 
 import numpy as np
 import torch
@@ -34,17 +33,22 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from neobert.eeg.capacity import CAPACITY_DIAGNOSTIC_KEYS, capacity_report
+from neobert.eeg.capacity import (
+    capacity_report, excitation_capacity, sample_indices, transmission_capacity,
+)
+from neobert.eeg.masking import EEGMasker
 from neobert.eeg.model import EEGModelConfig, EEGNeoBERT
 
+from scripts import run_eegmmidb_ablation as ablation
+from scripts.paired_probe_stats import _subject_ba
+from scripts.sadl_coverage import load_datasets
+from scripts.sadl_inference import analyze
 
-def _ablation():
-    path = ROOT / "scripts" / "run_eegmmidb_ablation.py"
-    spec = importlib.util.spec_from_file_location("eegmmidb_ablation", path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
-    return module
+
+MASK_RECIPES = {
+    "A7": "A7_tc_sigreg_hybrid_hard_mask",
+    "A11": "A11_tc_sigreg_hybrid_hard_mask_mixed",
+}
 
 
 def _parse_checkpoint(text: str) -> Tuple[str, Path]:
@@ -71,183 +75,216 @@ def _load_trunk(model: torch.nn.Module, path: Path) -> None:
         )
 
 
-def _mid_index(num_states: int) -> int:
-    return max(0, num_states // 2 - 1)
-
-
-@torch.no_grad()
-def _collect_states(
-    model: torch.nn.Module,
-    patches: torch.Tensor,
-    coords: torch.Tensor,
-    valid: torch.Tensor,
-    device: torch.device,
-    batch_size: int,
-) -> Dict[str, torch.Tensor]:
-    """Per-token states at the probe readouts: ``mid`` and ``last``."""
-    mid_chunks: List[torch.Tensor] = []
-    last_chunks: List[torch.Tensor] = []
-    for start in range(0, patches.shape[0], batch_size):
-        p = patches[start : start + batch_size].to(device)
-        c = coords[start : start + batch_size].to(device)
-        v = valid[start : start + batch_size].to(device)
-        states = model(p, coords=c, mask=None, valid=v)
-        mid_chunks.append(states[_mid_index(len(states))].float().cpu())
-        last_chunks.append(states[-1].float().cpu())
-    return {"mid": torch.cat(mid_chunks), "last": torch.cat(last_chunks)}
-
-
-def _subject_tap(
-    state: torch.Tensor,
-    subjects: np.ndarray,
-    subject: int,
-    n_times: int,
-    n_channels: int,
-) -> torch.Tensor:
-    """One subject's states as ``(epochs, T, C, D)``.
-
-    Probe epochs are fully valid (the loaders emit an all-true mask), so the
-    flattened token axis maps back to ``(T, C)`` one-to-one; anything else is
-    rejected rather than silently mixing padding into a covariance.
-    """
-    mask = subjects == subject
-    rows = state[mask]
-    if rows.ndim != 3 or rows.shape[1] != n_times * n_channels:
-        raise SystemExit(
-            "capacity requires fully valid probe epochs: tokens per epoch "
-            f"{tuple(rows.shape[1:])} != ({n_times} x {n_channels}, D)"
-        )
-    return rows.reshape(rows.shape[0], n_times, n_channels, rows.shape[-1])
-
-
-def _subject_report(
-    state: torch.Tensor,
-    subjects: np.ndarray,
-    subject: int,
-    n_times: int,
-    n_channels: int,
-    *,
-    max_samples: int,
-) -> Dict[str, float]:
-    tokens = _subject_tap(state, subjects, subject, n_times, n_channels)
-    valid = torch.ones(tokens.shape[:3], dtype=torch.bool)
-    report = capacity_report([tokens], valid, max_samples=max_samples)
-    return {k: float(v) for k, v in report.items() if k != "cap_transmission"}
-
-
-def _subject_transmission(
-    mid: torch.Tensor,
-    last: torch.Tensor,
-    subjects: np.ndarray,
-    subject: int,
-    n_times: int,
-    n_channels: int,
-    *,
-    max_samples: int,
-) -> float:
-    tokens_mid = _subject_tap(mid, subjects, subject, n_times, n_channels)
-    tokens_last = _subject_tap(last, subjects, subject, n_times, n_channels)
-    valid = torch.ones(tokens_mid.shape[:3], dtype=torch.bool)
-    report = capacity_report(
-        [tokens_mid, tokens_last], valid, source_index=0, max_samples=max_samples
+def _readout_indices(config):
+    """Require the actual probe pair, not a nearby objective tap."""
+    n = config["model"]["num_hidden_layers"] + 1
+    mid, last = (
+        ablation._resolve_readout_layers(n, ablation.READOUT_SPECS[name])[0]
+        for name in ("mid", "last")
     )
-    return float(report["cap_transmission"])
-
-
-def _oof_balanced_accuracy(oof: Dict[str, Dict[str, int]]) -> Dict[int, float]:
-    out: Dict[int, float] = {}
-    for subject, counts in oof.items():
-        recalls = []
-        if counts["n0"]:
-            recalls.append(counts["c0"] / counts["n0"])
-        if counts["n1"]:
-            recalls.append(counts["c1"] / counts["n1"])
-        out[int(subject)] = float(np.mean(recalls)) if recalls else float("nan")
-    return out
-
-
-def _spearman(x: Sequence[float], y: Sequence[float]) -> Dict[str, float]:
-    from scipy.stats import spearmanr
-
-    x_arr, y_arr = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
-    keep = np.isfinite(x_arr) & np.isfinite(y_arr)
-    if keep.sum() < 3 or np.unique(x_arr[keep]).size < 2 or np.unique(y_arr[keep]).size < 2:
-        return {"rho": float("nan"), "p": float("nan"), "n": int(keep.sum())}
-    rho, p = spearmanr(x_arr[keep], y_arr[keep])
-    return {"rho": float(rho), "p": float(p), "n": int(keep.sum())}
-
-
-def _evaluate_dataset(
-    name: str,
-    data: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray, np.ndarray],
-    model: torch.nn.Module,
-    device: torch.device,
-    args: argparse.Namespace,
-    module,
-) -> Dict[str, object]:
-    patches, coords, valid, labels, subjects = data
-    n_times, n_channels = int(patches.shape[1]), int(patches.shape[2])
-    states = _collect_states(model, patches, coords, valid, device, args.batch_size)
-    out: Dict[str, object] = {"dataset": name, "readouts": {}, "per_subject": {}}
-    probe_rows: Dict[str, Dict[int, float]] = {}
-    for readout in ("mid", "last"):
-        _, spatial = module._pool_representation(states[readout], valid, coords)
-        probe = module.evaluate_subject_grouped_probe(
-            spatial,
-            labels,
-            subjects,
-            n_folds=args.probe_folds,
-            seed=args.probe_seed,
-            return_oof=True,
+    objective = config["objective"]
+    sadl = objective.get("sadl", {})
+    pair = (sadl.get("source_depth"), sadl.get("endpoint_depth"))
+    if pair != (mid, last) or not set(pair).issubset(objective["depths"]):
+        raise ValueError(
+            f"S1 requires explicit objective.sadl source_depth={mid}, "
+            f"endpoint_depth={last} in objective.depths; got {pair}"
         )
-        probe_rows[readout] = _oof_balanced_accuracy(probe.pop("oof_subjects"))
-        out["readouts"][readout] = probe  # type: ignore[index]
-    for subject in sorted(set(int(s) for s in subjects)):
-        row: Dict[str, object] = {
-            "probe_ba": {r: probe_rows[r].get(subject) for r in ("mid", "last")},
-            "capacity": {},
-        }
-        for readout in ("mid", "last"):
-            row["capacity"][readout] = _subject_report(  # type: ignore[index]
-                states[readout], subjects, subject, n_times, n_channels,
-                max_samples=args.max_stat_samples,
-            )
-        row["capacity"]["transmission_mid_to_last"] = _subject_transmission(  # type: ignore[index]
-            states["mid"], states["last"], subjects, subject, n_times, n_channels,
-            max_samples=args.max_stat_samples,
+    return {"mid": mid, "last": last}
+
+
+def _collect_states(model, patches, coords, valid, mask, device, batch_size, indices):
+    """Preallocate just one subject on CPU; the masked pass needs two taps."""
+    result = {}
+    for start in range(0, len(patches), batch_size):
+        batch = slice(start, start + batch_size)
+        states = model(
+            patches[batch].to(device), coords=coords[batch].to(device),
+            mask=None if mask is None else mask[batch].to(device),
+            valid=valid[batch].to(device),
         )
-        out["per_subject"][subject] = row  # type: ignore[index]
-    return out
+        for i in indices:
+            if i not in result:
+                result[i] = torch.empty(*valid.shape, states[i].shape[-1], dtype=torch.float32)
+            result[i][batch].copy_(states[i].reshape(*valid[batch].shape, -1))
+    return result
 
 
-def _correlations(
-    evaluation: Dict[str, object], dataset: str
-) -> List[Dict[str, object]]:
-    rows = evaluation["per_subject"]  # type: ignore[index]
-    subjects = sorted(rows)
-    out: List[Dict[str, object]] = []
-    for readout in ("mid", "last"):
-        probe_key = f"{dataset}_{readout}"
-        ba = [rows[s]["probe_ba"][readout] for s in subjects]
-        # cap_transmission is a depth-interface metric, not a per-readout one;
-        # it is correlated separately below.
-        for metric in CAPACITY_DIAGNOSTIC_KEYS:
-            if metric == "cap_transmission":
+def _report(x, valid, limit, seed, source=None):
+    taps = [x] if source is None else [source, x]
+    stats = capacity_report(
+        taps, valid, source_index=None if source is None else 0,
+        max_samples=limit, seed=seed,
+    )
+    if source is None:
+        stats.pop("cap_transmission")
+    return {k: float(v) for k, v in stats.items()}
+
+
+def _pool_transmission(tokens, pooled, valid, seed):
+    """Trial-aligned low-dimensional CCA, NOT a full-token information bound.
+
+    Compare one fixed electrode per time patch with the trial mean across
+    trials. Use the same label-independent sketch on both sides; at least
+    eight trials per projected dimension. Never tile a pooled row over tokens.
+    """
+    n, times, _, width = tokens.shape
+    rank = min(3, n // 8, width)
+    if not rank:
+        return None
+    generator = torch.Generator().manual_seed(seed)
+    projection = torch.randn(width, rank, generator=generator)
+    pooled_small = pooled @ projection
+    scores = []
+    for t in range(times):
+        channels = valid[:, t].all(0).nonzero().flatten()
+        if not len(channels):
+            continue
+        index = channels[torch.randint(len(channels), (), generator=generator)]
+        scores.append(transmission_capacity(tokens[:, t, index] @ projection, pooled_small))
+    return float(torch.stack(scores).mean()) if scores else None
+
+
+def _pool(tokens, valid, coords, seed):
+    mean, spatial = ablation._pool_representation(tokens.flatten(1, 2), valid, coords)
+    pooled = torch.from_numpy(mean)
+    lateralized = torch.from_numpy(spatial)
+    lr = lateralized.chunk(4, dim=1)[2]
+    return spatial, {
+        "cap_pooled": float(excitation_capacity(pooled)),
+        "cap_lateralized": float(excitation_capacity(lateralized)),
+        "cap_lr_difference": float(excitation_capacity(lr)),
+        "cap_pool_transmission": _pool_transmission(tokens, pooled, valid, seed),
+    }
+
+
+def _sensitivity(mid, last, valid, limit, seed, capacity):
+    rows = []
+    for count in sorted({max(2, limit // 2), limit}):
+        for sample_seed in (seed, seed + 1):
+            if (count, sample_seed) == (limit, seed):
+                rows.append({
+                    "limit": limit, "n": min(limit, int(valid.sum())), "seed": seed,
+                    "mid": capacity["mid"]["cap_exc_last"],
+                    "last": capacity["last"]["cap_exc_last"],
+                    "transmission": capacity["transmission_mid_to_last"],
+                })
                 continue
-            values = [rows[s]["capacity"][readout][metric] for s in subjects]
-            stats = _spearman(values, ba)
-            out.append({"probe": probe_key, "metric": metric, **stats})
-        transmission = [
-            rows[s]["capacity"]["transmission_mid_to_last"] for s in subjects
-        ]
-        out.append(
-            {
-                "probe": probe_key,
-                "metric": "cap_transmission",
-                **{**{"source": "mid_to_last"}, **_spearman(transmission, ba)},
-            }
+            idx = sample_indices(valid, count, sample_seed)
+            h, z = (x.flatten(0, 2)[idx] for x in (mid, last))
+            rows.append({
+                "limit": count, "n": len(idx), "seed": sample_seed,
+                "mid": float(excitation_capacity(h)), "last": float(excitation_capacity(z)),
+                "transmission": float(transmission_capacity(h, z)),
+            })
+    return rows
+
+
+def _mask_comparison(states, online, indices, valid, mask, limit, seed):
+    # Training measures the joint population; per-group centering below
+    # removes between-group effects and cannot reconstruct that statistic.
+    result = {"online_all": {
+        key: _report(online[i], valid, limit, seed,
+                     online[indices["mid"]] if key == "last" else None)
+        for key, i in indices.items()
+    }}
+    for name, support in (("masked", valid & mask), ("visible", valid & ~mask)):
+        result[name] = {
+            "tokens": int(support.sum()),
+            "sampled": min(limit, int(support.sum())),
+            **{
+                view: {
+                    key: _report(taps[i], support, limit, seed)
+                    for key, i in indices.items()
+                }
+                for view, taps in (("online", online), ("unmasked_same_positions", states))
+            },
+        }
+    return result
+
+
+def _subject(model, patches, coords, valid, device, args, indices, seed):
+    if not valid.flatten(1).any(1).all():
+        raise ValueError("cannot pool a trial with no valid tokens")
+    limit = args.max_stat_samples
+    states = _collect_states(
+        model, patches, coords, valid, None, device, args.batch_size,
+        range(model.config.num_hidden_layers + 1),
+    )
+    mid, last = indices["mid"], indices["last"]
+    layers = {
+        i: _report(x, valid, limit, seed, states[mid] if i == last else None)
+        for i, x in states.items()
+    }
+    transmission = layers[last].pop("cap_transmission")
+    capacity = {"transmission_mid_to_last": transmission}
+    features = {}
+    for name, i in indices.items():
+        features[name], pooled = _pool(states[i], valid, coords, args.stat_seed)
+        capacity[name] = {**layers[i], **pooled}
+
+    # The final learned gain is a separate control, not part of either
+    # affine-free comparison. Keep the original probe readouts unchanged.
+    controls = {"mid_raw": capacity["mid"], "last_norm": capacity["last"]}
+    features["last_raw"], pooled = _pool(states[last - 1], valid, coords, args.stat_seed)
+    controls["last_raw"] = {**layers[last - 1], **pooled}
+    for name, i in (("mid_norm", mid), ("last_affine_free", last - 1)):
+        x = states[i]
+        normalized = torch.nn.functional.rms_norm(x, (x.shape[-1],), eps=model.norm.eps)
+        features[name], pooled = _pool(normalized, valid, coords, args.stat_seed)
+        controls[name] = {**_report(normalized, valid, limit, seed), **pooled}
+    mask = EEGMasker(**ablation.ABLATION_ARMS[MASK_RECIPES[args.mask_recipe]]["masking"])(
+        valid, ratio=0.5, channel_ratio=0.4, coords=coords,
+        generator=torch.Generator().manual_seed(seed),
+    )
+    online = _collect_states(
+        model, patches, coords, valid, mask, device, args.batch_size, indices.values(),
+    )
+    return features, {
+        "capacity": capacity, "states": layers, "normalization": controls,
+        "unmasked_tokens": int(valid.sum()),
+        "mask_groups": _mask_comparison(states, online, indices, valid, mask, limit, seed),
+        "sampling": _sensitivity(states[mid], states[last], valid, limit, seed, capacity),
+    }
+
+
+def _evaluate_dataset(name, data, model, device, args, indices):
+    patches, coords, valid, labels, subjects = data
+    rows, features = {}, {}
+    with torch.no_grad():
+        for sid in np.unique(subjects):
+            subject = int(sid)
+            select = subjects == sid
+            spatial, row = _subject(
+                model, patches[select], coords[select], valid[select], device,
+                args, indices, args.stat_seed + subject,
+            )
+            row["probe_ba"] = {}
+            row["normalization_ba"] = {}
+            rows[subject] = row
+            for key, values in spatial.items():
+                if key not in features:
+                    features[key] = np.empty((len(labels), values.shape[1]), dtype=values.dtype)
+                features[key][select] = values
+    probes, controls = {}, {}
+    aliases = {"mid": "mid_raw", "last": "last_norm"}
+    for name_key, values in features.items():
+        probe = ablation.evaluate_subject_grouped_probe(
+            values, labels, subjects, n_folds=args.probe_folds,
+            seed=args.probe_seed, reg_c=args.probe_c, return_oof=True,
         )
-    return out
+        counts = probe.pop("oof_subjects")
+        scores = _subject_ba(counts)
+        for subject, row in rows.items():
+            row["normalization_ba"][aliases.get(name_key, name_key)] = scores.get(str(subject))
+            if name_key in indices:
+                row["probe_ba"][name_key] = scores.get(str(subject))
+                row["trial_counts"] = {k: counts[str(subject)][k] for k in ("n0", "n1")}
+        if name_key in indices:
+            probes[name_key] = probe
+        else:
+            controls[name_key] = probe
+    return {"dataset": name, "readouts": probes, "control_readouts": controls, "per_subject": rows}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -276,7 +313,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--probe-folds", type=int, default=5)
     parser.add_argument("--raw-dir", type=Path, default=ROOT / "logs/eegmmidb_s1/raw")
     parser.add_argument("--out", type=Path, default=ROOT / "logs/eeg/s1_cap_probe.json")
-    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--stat-seed", type=int, default=42)
+    parser.add_argument("--probe-c", type=float, default=0.1,
+                        help="lateralized probe C as in the ablation runner (legacy S1: 1.0)")
+    parser.add_argument("--checkpoint-note", help="training revision and interpretation limits")
+    parser.add_argument("--mask-recipe", choices=MASK_RECIPES, default="A7",
+                        help="one common masking intervention for both checkpoints")
+    parser.add_argument("--require-complete", action="store_true",
+                        help="fail before inference unless every requested subject/run and both classes are present")
+    parser.add_argument("--offline", action="store_true", help="read only cached EDF files")
     parser.add_argument("--max-stat-samples", type=int, default=1024)
     parser.add_argument("--device", default="cpu")
     parser.add_argument(
@@ -287,35 +333,70 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    module = _ablation()
+    if args.batch_size < 1 or args.max_stat_samples < 2 or args.probe_folds < 2:
+        parser.error("require positive batch size, >=2 samples and >=2 folds")
+    if len(dict(args.checkpoint)) != len(args.checkpoint):
+        parser.error("checkpoint arm names must be unique")
+    if not np.isfinite(args.probe_c) or args.probe_c <= 0:
+        parser.error("--probe-c must be positive and finite")
+    base_cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    indices = _readout_indices(base_cfg)
+    _, _, heldout = ablation._select_subjects(args.num_subjects, args.seed)
     if args.probe_subjects:
         probe_subjects = sorted(int(s) for s in args.probe_subjects)
     else:
-        _, _, probe_subjects = module._select_subjects(args.num_subjects, args.seed)
+        probe_subjects = heldout
     if args.max_probe_subjects is not None:
         probe_subjects = probe_subjects[: args.max_probe_subjects]
-    print(f"[s1] probe subjects ({len(probe_subjects)}): {probe_subjects}", flush=True)
+    if len(set(probe_subjects)) != len(probe_subjects) or len(probe_subjects) < 2:
+        parser.error("need at least two distinct subjects and no duplicates")
+    if any(len(set(runs)) != len(runs) for runs in (args.mi_runs, args.rest_runs)):
+        parser.error("duplicate run numbers")
+    print(f"[s1] requested subjects ({len(probe_subjects)}): {probe_subjects}", flush=True)
 
     device = torch.device(args.device)
     raw_dir = args.raw_dir.expanduser()
-    mi = module.load_probe_dataset(
-        probe_subjects=probe_subjects, raw_dir=raw_dir, runs=tuple(args.mi_runs)
+    mi, rest, coverage = load_datasets(
+        ablation, probe_subjects, raw_dir, args.mi_runs, args.rest_runs, offline=args.offline,
     )
-    rest = module.load_rest_probe_dataset(
-        probe_subjects=probe_subjects, raw_dir=raw_dir, runs=tuple(args.rest_runs)
-    )
-    print(
-        f"[s1] MI epochs={len(mi[3])} subjects={len(set(mi[4].tolist()))} | "
-        f"EC/EO epochs={len(rest[3])} subjects={len(set(rest[4].tolist()))}",
-        flush=True,
-    )
+    coverage_path = args.out.with_suffix(".coverage.json")
+    coverage_path.parent.mkdir(parents=True, exist_ok=True)
+    coverage_path.write_text(json.dumps(coverage, indent=2, allow_nan=False), encoding="utf-8")
+    if not coverage["complete"]:
+        print(f"[s1] incomplete coverage: {coverage_path}", file=sys.stderr)
+        if args.require_complete:
+            return 2
+    for data in (mi, rest):
+        if data is None or len(np.unique(data[4])) < 2:
+            print(f"[s1] insufficient subjects for grouped CV: {coverage_path}", file=sys.stderr)
+            return 2
+        if any(len(np.unique(data[3][data[4] == s])) < 2 for s in np.unique(data[4])):
+            print(f"[s1] one-class subject cannot support BA: {coverage_path}", file=sys.stderr)
+            return 2
 
-    base_cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
     model_cfg = dict(base_cfg["model"])
     model_cfg.pop("model_type", None)
     model_cfg["stem_type"] = "hybrid"  # A7/A11 override; both saved arms use it
 
-    payload: Dict[str, object] = {
+    payload = {
+        "coverage": coverage,
+        "full_protocol": bool(
+            coverage["complete"] and probe_subjects == heldout and args.seed == 42
+            and args.num_subjects == 105 and sorted(args.mi_runs) == [4, 8, 12]
+            and sorted(args.rest_runs) == [1, 2]
+            and args.probe_seed == 42 and args.probe_folds == 5 and args.probe_c == 0.1
+        ),
+        "state_indices": indices,
+        "model": model_cfg,
+        "probe_seed": args.probe_seed,
+        "probe_c": args.probe_c,
+        "checkpoint_note": args.checkpoint_note,
+        "stat_seed": args.stat_seed,
+        "sampling_seed": "stat_seed + subject ID; same sample across layers and checkpoints",
+        "cap_token": "capacity[readout].cap_exc_last",
+        "mask_recipe": args.mask_recipe,
+        "normalization": "mid_norm and last_affine_free: unit gain; last_norm: checkpoint gain",
+        "pool_transmission": "mean across time of trial CCA: one fixed electrode vs mean pool, shared Gaussian projection rank min(3, trials//8); descriptive only",
         "probe_subjects": [int(s) for s in probe_subjects],
         "max_stat_samples": args.max_stat_samples,
         "arms": {},
@@ -323,54 +404,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     for arm, path in args.checkpoint:
         model = EEGNeoBERT(EEGModelConfig(**model_cfg)).to(device).eval()
         _load_trunk(model, path)
-        arm_out: Dict[str, object] = {"checkpoint": str(path), "datasets": {}}
-        correlations: List[Dict[str, object]] = []
+        arm_out = {"checkpoint": str(path), "datasets": {}}
         for name, data in (("mi", mi), ("rest", rest)):
             evaluation = _evaluate_dataset(
-                name, data, model, device, args, module
+                name, data, model, device, args, indices
             )
             print(
                 f"[s1] {arm}/{name}: {len(evaluation['per_subject'])} subjects",
                 flush=True,
             )
-            arm_out["datasets"][name] = evaluation  # type: ignore[index]
-            correlations.extend(_correlations(evaluation, name))
-        arm_out["correlations"] = correlations
-        payload["arms"][arm] = arm_out  # type: ignore[index]
-        print(f"[s1] {arm}: {len(correlations)} correlations", flush=True)
-
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    _print_summary(payload)
-    print(f"[s1] wrote {args.out}")
+            arm_out["datasets"][name] = evaluation
+            rows = evaluation["per_subject"].values()
+            for key, probe in evaluation["readouts"].items():
+                excitation = np.median([row["capacity"][key]["cap_exc_last"] for row in rows])
+                print(f"  {key}: fold BA={probe['balanced_accuracy_mean']:.3f} median excitation={excitation:.3f}")
+        payload["arms"][arm] = arm_out
+    payload["analysis"] = analyze(payload["arms"], seed=args.stat_seed)
+    args.out.write_text(json.dumps(payload, indent=2, allow_nan=False), encoding="utf-8")
+    print(f"[s1] wrote {args.out} full_protocol={payload['full_protocol']}")
     return 0
-
-
-def _print_summary(payload: Dict[str, object]) -> None:
-    for arm, arm_out in payload["arms"].items():  # type: ignore[index]
-        print(f"\n## {arm}")
-        for name, dataset in arm_out["datasets"].items():  # type: ignore[index]
-            rows = dataset["per_subject"]  # type: ignore[index]
-            subjects = sorted(rows)
-            for readout in ("mid", "last"):
-                levels = [rows[s]["capacity"][readout]['cap_exc_last'] for s in subjects]
-                energy = [rows[s]["capacity"][readout]['cap_energy_temporal'] for s in subjects]
-                ba = [rows[s]["probe_ba"][readout] for s in subjects]
-                probe = dataset["readouts"][readout]  # type: ignore[index]
-                print(
-                    f"{name}/{readout}: n={len(subjects)} "
-                    f"probe_BA={probe['balanced_accuracy_mean']:.3f} "
-                    f"median_exc={np.median(levels):.3f} "
-                    f"median_temporal_energy={np.median(energy):.3f}"
-                )
-        corr = [row for row in arm_out["correlations"] if np.isfinite(row["rho"])]  # type: ignore[index]
-        corr.sort(key=lambda row: -abs(float(row["rho"])))
-        print("top |rho| (probe, metric, rho, p, n):")
-        for row in corr[:6]:
-            print(
-                f"  {row['probe']:>10s} {row['metric']:>22s} "
-                f"{row['rho']:+.3f} p={row['p']:.3f} n={row['n']}"
-            )
 
 
 if __name__ == "__main__":

@@ -48,11 +48,8 @@ objective:
   sigreg_temporally_centered: true
   jepa_loss_type: smooth_l1
 
-  # SADL-D diagnostics (SADL, arXiv:2611.21596): encoder supply capacity -
-  # global/temporal/spatial excitation, the temporal and spatial energy
-  # fractions, and the depth -> endpoint transmission. Diagnostics only: no
-  # loss, parameters or schedule change. The one-sided supply loss is a later
-  # stage, so extra keys here are rejected rather than silently ignored.
+  # Optional SADL diagnostics and supply loss. Statistics are local to each
+  # rank's current microbatch, not the optimizer's accumulated batch.
   sadl:
     # SADL-D: capacity diagnostics (no loss).
     diagnostics: false
@@ -62,11 +59,14 @@ objective:
     # mask and slice directions. q = F_reg^a * F_exc(Z)^(1-a), a = 0.5.
     enabled: false
     weight: 0.01
-    mode: excitation_only   # or excitation_transmission
+    mode: excitation_only   # or excitation_transmission, fixed_excitation
+    space: global           # or temporal, temporal_relative (raw energy)
+    seed: 42
     demand_alpha: 0.5
     gamma: 1.0
     rho: 1.0e-3
-    source_depth: 7       # 3/7/12 taps: source depth 7, endpoint is the last tap
+    source_depth: 7         # zero-based encoder state indices
+    endpoint_depth: 12
     max_stat_samples: 1024
 
   momentum: 0.996

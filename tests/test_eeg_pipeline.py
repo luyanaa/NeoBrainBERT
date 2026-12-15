@@ -188,7 +188,7 @@ def test_sadl_capacity_diagnostics_are_logged(tmp_path):
     out_dir = tmp_path / "run_sadl"
     _build_test_corpus(corpus_dir)
     cfg = _make_cfg(corpus_dir, out_dir, max_steps=2)
-    cfg["objective"]["sadl"] = {"diagnostics": True}
+    cfg["objective"]["sadl"] = {"diagnostics": True, "source_depth": 1, "endpoint_depth": 2}
     acc = Accelerator(
         cpu=True,
         mixed_precision="no",
@@ -198,9 +198,15 @@ def test_sadl_capacity_diagnostics_are_logged(tmp_path):
     diag = trainer.last_diagnostics
     assert 0.0 < diag["cap_exc_last"] <= 1.0
     assert 0.0 <= diag["cap_exc_temporal"] <= 1.0
+    assert 0.0 <= diag["cap_exc_temporal_relative"] <= 1.0
     assert 0.0 <= diag["cap_exc_spatial"] <= 1.0
     assert 0.0 <= diag["cap_energy_temporal"] <= 1.0
     assert 0.0 <= diag["cap_transmission"] <= 1.0
+    assert diag["sadl_raw_demand"] == 0.0
+    assert diag["sadl_calibrated_demand"] == 0.0
+    assert diag["sadl_demand"] == 0.0
+    assert diag["sadl_supply"] == 0.0
+    assert diag["sadl_active_fraction"] == 0.0
 
 
 def test_sadl_unimplemented_loss_keys_fail_closed(tmp_path):
@@ -225,7 +231,8 @@ def test_sadl_supply_loss_runs_and_logs(tmp_path):
     cfg = _make_cfg(corpus_dir, out_dir, max_steps=2)
     cfg["objective"].update(
         sigreg_weight=0.05,
-        sadl={"enabled": True, "weight": 0.01, "diagnostics": True},
+        sadl={"enabled": True, "weight": 0.01, "diagnostics": True,
+              "source_depth": 1, "endpoint_depth": 2},
     )
     acc = Accelerator(
         cpu=True,
@@ -238,6 +245,77 @@ def test_sadl_supply_loss_runs_and_logs(tmp_path):
     assert 0.0 <= diag["sadl_supply"] <= 1.0
     assert 0.0 < diag["cap_exc_last"] <= 1.0
     assert torch.isfinite(trainer.last_loss).item()
+
+
+def test_sadl_discount_schedule_and_logs(tmp_path):
+    corpus_dir = tmp_path / "corpus"
+    out_dir = tmp_path / "run_sadl_cal"
+    _build_test_corpus(corpus_dir)
+    cfg = _make_cfg(corpus_dir, out_dir, max_steps=2)
+    cfg["objective"].update(
+        sigreg_weight=0.05,
+        sadl={
+            "enabled": True,
+            "weight": 0.02,
+            "diagnostics": False,
+            "source_depth": 1,
+            "endpoint_depth": 2,
+            "space": "temporal_relative",
+            "demand_discount": 0.5,
+            "start_step": 0,
+            "warmup_steps": 2,
+        },
+    )
+    acc = Accelerator(
+        cpu=True,
+        mixed_precision="no",
+        project_config=ProjectConfiguration(str(out_dir), automatic_checkpoint_naming=True),
+    )
+    trainer = run_pretraining(cfg, accelerator=acc)
+    objective = trainer.accelerator.unwrap_model(trainer.objective)
+    assert objective.sadl_demand_discount == pytest.approx(0.5)
+    assert objective.sadl_space == "temporal_relative"
+    assert objective.sadl_start_step == 0
+    assert objective.sadl_warmup_steps == 2
+    diag = trainer.last_diagnostics
+    for key in (
+        "sadl_raw_demand",
+        "sadl_calibrated_demand",
+        "sadl_demand",
+        "sadl_supply",
+        "sadl_active_fraction",
+    ):
+        assert key in diag
+    assert diag["sadl_demand"] == pytest.approx(diag["sadl_calibrated_demand"])
+    assert diag["sadl_calibrated_demand"] == pytest.approx(
+        0.5 * diag["sadl_raw_demand"]
+    )
+    assert diag["sadl_active_fraction"] in (0.0, 1.0)
+
+
+def test_sadl_invalid_schedule_fails_closed(tmp_path):
+    corpus_dir = tmp_path / "corpus"
+    out_dir = tmp_path / "run_sadl_bad_schedule"
+    _build_test_corpus(corpus_dir)
+    cfg = _make_cfg(corpus_dir, out_dir, max_steps=1)
+    cfg["objective"].update(
+        sigreg_weight=0.05,
+        sadl={
+            "enabled": True,
+            "weight": 0.01,
+            "source_depth": 1,
+            "endpoint_depth": 2,
+            "demand_discount": 0.5,
+            "warmup_steps": -1,
+        },
+    )
+    acc = Accelerator(
+        cpu=True,
+        mixed_precision="no",
+        project_config=ProjectConfiguration(str(out_dir), automatic_checkpoint_naming=True),
+    )
+    with pytest.raises(ValueError, match="sadl_warmup_steps"):
+        build_trainer(cfg, accelerator=acc)
 
 
 def test_sadl_enabled_without_sigreg_fails_closed(tmp_path):

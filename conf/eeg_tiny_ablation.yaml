@@ -36,6 +36,13 @@ model:
 objective:
   depths: [2, 4, 6]
   predictor_size: 128
+  # Zero-based encoder state indices, aligned to the S1 mid/last probes.
+  sadl:
+    enabled: false
+    diagnostics: false
+    source_depth: 2
+    endpoint_depth: 6
+    space: global
 
   jepa_weight: 1.0
   vicreg_weight: 0.05

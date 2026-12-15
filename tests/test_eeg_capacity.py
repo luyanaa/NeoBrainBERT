@@ -7,6 +7,8 @@ import torch
 
 from neobert.eeg.capacity import (
     capacity_report,
+    capacity_rows,
+    sample_indices,
     excitation_capacity,
     regularizer_readout,
     regularizer_zero_value,
@@ -215,6 +217,89 @@ def test_sadl_gradient_reaches_the_source_only():
     assert torch.isfinite(source.grad).all() and float(source.grad.abs().sum()) > 0.0
 
 
+def test_sadl_demand_discount_endpoints_gradients_and_fixed_control():
+    generator = torch.Generator().manual_seed(41)
+    d0 = regularizer_zero_value()
+    endpoint = torch.randn(256, 16, generator=generator)
+    source = _supply_poor(seed=41)
+    kwargs = dict(
+        regularizer_value=torch.tensor(0.05 * d0),
+        regularizer_zero=d0,
+    )
+    loss_default, q_default, k_default = sadl_excitation_loss(
+        source, endpoint, **kwargs
+    )
+    loss_one, q_one, k_one = sadl_excitation_loss(
+        source, endpoint, demand_discount=1.0, **kwargs
+    )
+    torch.testing.assert_close(loss_default, loss_one)
+    torch.testing.assert_close(q_default, q_one)
+    torch.testing.assert_close(k_default, k_one)
+
+    loss_half, q_half, k_half = sadl_excitation_loss(
+        source, endpoint, demand_discount=0.5, **kwargs
+    )
+    torch.testing.assert_close(loss_half, supply_loss(0.5 * q_one, k_one))
+    torch.testing.assert_close(q_half, q_one)  # raw demand stays undiscounted
+    torch.testing.assert_close(k_half, k_one)
+
+    loss_zero, q_zero, k_zero = sadl_excitation_loss(
+        source, endpoint, demand_discount=0.0, **kwargs
+    )
+    assert float(loss_zero) == 0.0
+    torch.testing.assert_close(q_zero, q_one)
+    torch.testing.assert_close(k_zero, k_one)
+
+    source0 = source.clone().requires_grad_(True)
+    loss0, _, _ = sadl_excitation_loss(
+        source0, endpoint, demand_discount=0.0, **kwargs
+    )
+    assert loss0.requires_grad
+    loss0.backward()
+    assert source0.grad is not None
+    assert torch.count_nonzero(source0.grad) == 0
+
+    source1 = source.clone().requires_grad_(True)
+    loss1, _, _ = sadl_excitation_loss(
+        source1, endpoint, demand_discount=1.0, **kwargs
+    )
+    loss1.backward()
+    assert source1.grad is not None and float(source1.grad.norm()) > 0.0
+
+    # fixed_excitation remains the unconditional 1 - F_exc control.
+    fixed_one, q_fixed, k_fixed = sadl_excitation_loss(
+        source, endpoint, mode="fixed_excitation", demand_discount=1.0, **kwargs
+    )
+    fixed_zero, q_fixed_zero, k_fixed_zero = sadl_excitation_loss(
+        source, endpoint, mode="fixed_excitation", demand_discount=0.0, **kwargs
+    )
+    torch.testing.assert_close(fixed_one, 1.0 - k_fixed)
+    torch.testing.assert_close(fixed_zero, fixed_one)
+    torch.testing.assert_close(q_fixed_zero, q_fixed)
+    torch.testing.assert_close(k_fixed_zero, k_fixed)
+
+
+def test_sadl_transmission_loss_uses_calibrated_demand():
+    generator = torch.Generator().manual_seed(42)
+    d0 = regularizer_zero_value()
+    endpoint = torch.randn(256, 16, generator=generator)
+    source = _supply_poor(seed=42)
+    kwargs = dict(
+        regularizer_value=torch.tensor(0.05 * d0),
+        regularizer_zero=d0,
+        mode="excitation_transmission",
+    )
+    loss, q, k = sadl_excitation_loss(
+        source, endpoint, demand_discount=0.25, **kwargs
+    )
+    torch.testing.assert_close(loss, supply_loss(0.25 * q, k))
+    loss_zero, q_zero, _ = sadl_excitation_loss(
+        source, endpoint, demand_discount=0.0, **kwargs
+    )
+    assert float(loss_zero) == 0.0
+    torch.testing.assert_close(q_zero, q)
+
+
 def test_sadl_rejects_unknown_mode_and_bad_alpha():
     x = torch.randn(8, 4)
     with pytest.raises(ValueError, match="mode"):
@@ -227,6 +312,12 @@ def test_sadl_rejects_unknown_mode_and_bad_alpha():
             x, x, regularizer_value=torch.tensor(0.0),
             regularizer_zero=1.0, alpha=1.5,
         )
+    for beta in (-0.1, 1.1):
+        with pytest.raises(ValueError, match="demand_discount"):
+            sadl_excitation_loss(
+                x, x, regularizer_value=torch.tensor(0.0),
+                regularizer_zero=1.0, demand_discount=beta,
+            )
 
 
 def test_capacity_report_hits_source_pair_and_defaults_transmission():
@@ -240,3 +331,67 @@ def test_capacity_report_hits_source_pair_and_defaults_transmission():
     assert float(missing["cap_transmission"]) == 0.0
     for value in report.values():
         assert value.dtype == torch.float32 and value.ndim == 0
+
+
+def test_stratified_sampling_breaks_channel_aliasing_without_touching_rng():
+    valid = torch.ones(8, 8, 64, dtype=torch.bool)
+    rng = torch.random.get_rng_state()
+    idx = sample_indices(valid, 64, 17)
+    assert torch.equal(idx // 64, torch.arange(64))
+    assert (idx % 64).unique().numel() > 16
+    assert torch.equal(idx, sample_indices(valid, 64, 17))
+    assert not torch.equal(idx, sample_indices(valid, 64, 18))
+    assert torch.equal(rng, torch.random.get_rng_state())
+
+
+def test_relative_temporal_uses_valid_full_series_and_unmodified_energy():
+    gen = torch.Generator().manual_seed(21)
+    x = torch.randn(4, 8, 3, 8, generator=gen)
+    mask = torch.rand(4, 8, 3, generator=gen) > 0.25
+    x[~mask] = float("nan")
+    indices = sample_indices(mask, 21, 42)
+    rows, raw = capacity_rows(x, mask, indices, "temporal_relative")
+    expected = x - x.nanmean(1, keepdim=True)
+    torch.testing.assert_close(rows, expected.flatten(0, 2)[indices])
+    torch.testing.assert_close(raw, x.flatten(0, 2)[indices])
+    base = capacity_report([x], mask, max_samples=21)
+    shifted = capacity_report([x + 20], mask, max_samples=21)
+    torch.testing.assert_close(base["cap_exc_temporal"], shifted["cap_exc_temporal"])
+    assert shifted["cap_exc_temporal_relative"] < base["cap_exc_temporal_relative"] / 10
+    assert base["cap_exc_temporal_relative"] == excitation_capacity(rows, energy_reference=raw)
+
+
+def test_autocast_and_low_rank_et_backward_match_fp32():
+    gen = torch.Generator().manual_seed(35)
+    # Duplicate modes and a nullspace; independent endpoint makes transmission binding.
+    h = torch.randn(128, 4, generator=gen).repeat(1, 4).bfloat16().float().requires_grad_()
+    z = torch.randn(128, 13, generator=gen).bfloat16().float().requires_grad_()
+    expected = transmission_capacity(h, z)
+    assert expected < excitation_capacity(h)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        loss, q, k = sadl_excitation_loss(
+            h, z, regularizer_value=torch.tensor(0.0), regularizer_zero=1.0,
+            mode="excitation_transmission",
+        )
+        report = capacity_report([h.view(2, 8, 8, -1), z.view(2, 8, 8, -1)], source_index=0)
+    assert loss.dtype == torch.float32 and k < q
+    torch.testing.assert_close(k, expected.detach(), rtol=0, atol=0)
+    torch.testing.assert_close(report["cap_exc_last"], excitation_capacity(z), rtol=0, atol=0)
+    torch.testing.assert_close(report["cap_transmission"], expected.detach(), rtol=0, atol=0)
+    loss.backward()
+    assert torch.isfinite(h.grad).all() and h.grad.norm() > 0
+    assert z.grad is None
+
+
+def test_regularized_cca_matches_explicit_canonical_spectrum():
+    gen = torch.Generator().manual_seed(6)
+    a = torch.randn(9, 15, dtype=torch.float64, generator=gen)
+    b = torch.randn(9, 13, dtype=torch.float64, generator=gen)
+    a, b = a - a.mean(0), b - b.mean(0)
+    def whiten(x):
+        cov = x.T @ x / len(x)
+        values, vectors = torch.linalg.eigh(cov)
+        return (vectors * (values + 1e-3 * values.mean()).rsqrt()) @ vectors.T
+    singular = torch.linalg.svdvals(whiten(a) @ (a.T @ b / len(a)) @ whiten(b))
+    expected = torch.log1p(singular.square()).sum() / (8 * math.log(2))
+    assert float(transmission_capacity(a, b)) == pytest.approx(float(expected), abs=1e-5)

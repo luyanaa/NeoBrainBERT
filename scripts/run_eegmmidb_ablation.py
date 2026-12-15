@@ -474,6 +474,7 @@ def _download_subjects_parallel(
     runs: Sequence[int],
     raw_dir: Path,
     workers: int = 8,
+    failures: Optional[Dict[int, str]] = None,
 ) -> Dict[int, List[str]]:
     """Download all (subject, run) EDFs concurrently.
 
@@ -485,7 +486,7 @@ def _download_subjects_parallel(
 
     subjects = sorted(set(int(s) for s in subjects))
     fetched: Dict[int, List[str]] = {}
-    failures: Dict[int, str] = {}
+    download_failures: Dict[int, str] = {}
 
     def _one(subj: int):
         try:
@@ -500,11 +501,13 @@ def _download_subjects_parallel(
             if err is None:
                 fetched[subj] = files
             else:
-                failures[subj] = err
+                download_failures[subj] = err
                 print(f"  [warn] subject {subj:03d} download failed: {err}")
     print(
         f"[download] {len(fetched)}/{len(subjects)} subjects ready in {(time.time() - t0) / 60.0:.1f} min"
     )
+    if failures is not None:
+        failures.update(download_failures)
     return fetched
 
 
@@ -739,6 +742,115 @@ def build_eegmmidb_corpus(
     return meta
 
 
+def _eegbci_run_path(raw_dir: Path, subject: int, run: int) -> Path:
+    root = raw_dir / "MNE-eegbci-data/files/eegmmidb/1.0.0"
+    return root / f"S{subject:03d}" / f"S{subject:03d}R{run:02d}.edf"
+
+
+def _probe_epochs(raw, task, run, epoch_seconds, max_epochs_per_run):
+    """Yield native-rate signals in microvolts with their decoded labels."""
+    if task == "mi":
+        import mne
+
+        events, event_id = mne.events_from_annotations(
+            raw, event_id={"T1": 0, "T2": 1}, verbose=False
+        )
+        if not len(events):
+            raise ValueError("no T1/T2 annotation events")
+        epochs = mne.Epochs(
+            raw, events, event_id=event_id, tmin=0.0, tmax=epoch_seconds,
+            baseline=None, preload=True, verbose=False,
+        )
+        yield from zip(epochs.get_data() * 1e6, epochs.events[:, -1], strict=True)
+    else:
+        label = {1: 0, 2: 1}[run]
+        data = (raw.get_data() * 1e6).astype(np.float32, copy=False)
+        length = int(round(epoch_seconds * raw.info["sfreq"]))
+        for i in range(min(max_epochs_per_run, data.shape[-1] // length)):
+            yield data[:, i * length : (i + 1) * length], label
+
+
+def _load_probe_report(
+    task, *, probe_subjects, raw_dir, runs, offline, epoch_seconds=4.0,
+    target_sfreq=256.0, patch_len=128, channel_subset=None, max_epochs_per_run=30,
+):
+    """Use the same epochs for probe features and per-run coverage accounting."""
+    epoch_samples = int(round(epoch_seconds * target_sfreq))
+    centres = (
+        torch.arange(epoch_samples // patch_len, dtype=torch.float32) * patch_len
+        + patch_len / 2.0 - epoch_samples / 2.0
+    ) / target_sfreq
+    report = {"subjects": {}, "requested_files": [], "missing_files": [], "failures": []}
+    downloaded = {}
+    if not offline:
+        failures = {}
+        files = _download_subjects_parallel(probe_subjects, runs, raw_dir, failures=failures)
+        # Never assign a rest class by list position after a partial download.
+        downloaded = {Path(p).name: Path(p) for paths in files.values() for p in paths}
+        for subject, error in failures.items():
+            report["failures"].append(dict(task=task, subject=subject, run=None, error=error))
+
+    patches, coords, labels, subjects = [], [], [], []
+    for subject in probe_subjects:
+        subject = int(subject)
+        entries = {}
+        for run in runs:
+            run = int(run)
+            expected = _eegbci_run_path(raw_dir, subject, run)
+            path = downloaded.get(expected.name, expected)
+            report["requested_files"].append(str(path))
+            counts = {"0": 0, "1": 0}
+            entry = entries[str(run)] = dict(
+                run=run, path=str(path), present=path.is_file(), decoded=False,
+                trials=0, per_class=counts,
+            )
+            if not entry["present"]:
+                report["missing_files"].append(str(path))
+                continue
+            try:
+                raw = _read_and_standardize_raw(str(path))
+                sfreq = float(raw.info["sfreq"])
+                if sfreq < 159.0:
+                    raise ValueError(f"sampling frequency {sfreq:.1f} Hz < 159 Hz")
+                xyz = _extract_coords_from_raw(raw)
+                names = list(raw.ch_names)
+                for signal, label in _probe_epochs(raw, task, run, epoch_seconds, max_epochs_per_run):
+                    if label not in (0, 1):
+                        raise ValueError(f"unexpected class {label}")
+                    p, c = _epoch_tokens(
+                        signal, sfreq, xyz, names, subject, epoch_samples, patch_len, centres,
+                        target_sfreq=target_sfreq, channel_subset=channel_subset,
+                    )
+                    patches.append(p)
+                    coords.append(c)
+                    labels.append(int(label))
+                    subjects.append(subject)
+                    counts[str(int(label))] += 1
+                    entry["trials"] += 1
+                if not entry["trials"]:
+                    raise ValueError("no epochs decoded")
+                entry["decoded"] = True
+            except Exception as exc:  # Isolate corrupt EDFs, but never mark partial runs complete.
+                print(f"  [warn] {task} {path.name}: {exc}")
+                report["failures"].append(dict(
+                    task=task, subject=subject, run=run, path=str(path), error=str(exc),
+                ))
+        classes = {k: sum(e["per_class"][k] for e in entries.values()) for k in ("0", "1")}
+        decoded = sorted(e["run"] for e in entries.values() if e["decoded"])
+        report["subjects"][str(subject)] = dict(
+            runs=entries, decoded_runs=decoded, trials=sum(classes.values()), classes=classes,
+            both_classes=all(classes.values()),
+            complete=len(decoded) == len(runs) and all(classes.values()),
+        )
+    if not labels:
+        return None, report
+    tokens = torch.stack(patches)
+    return (
+        tokens, torch.stack(coords), torch.ones(tokens.shape[:3], dtype=torch.bool),
+        np.asarray(labels, dtype=np.int64), np.asarray(subjects, dtype=np.int64),
+    ), report
+
+
 def load_probe_dataset(
     *,
     probe_subjects: Sequence[int],
@@ -748,88 +860,23 @@ def load_probe_dataset(
     target_sfreq: float = 256.0,
     patch_len: int = 128,
     channel_subset: Optional[Sequence[str]] = None,
+    offline: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray, np.ndarray]:
     """Load held-out subject Left/Right fist Motor Imagery epochs for frozen probe."""
-    import mne
-
-    all_patches: List[torch.Tensor] = []
-    all_coords: List[torch.Tensor] = []
-    all_labels: List[int] = []
-    all_subjects: List[int] = []
-
-    epoch_samples = int(round(epoch_seconds * target_sfreq))
-    num_patches = epoch_samples // patch_len
-    centres = (
-        torch.arange(num_patches, dtype=torch.float32) * patch_len
-        + patch_len / 2.0
-        - epoch_samples / 2.0
-    ) / target_sfreq
-
-    downloaded = _download_subjects_parallel(probe_subjects, runs, raw_dir)
-    for subj in probe_subjects:
-        files = downloaded.get(int(subj))
-        if not files:
-            continue
-
-        for edf_path in files:
-            try:
-                raw = _read_and_standardize_raw(edf_path)
-                sfreq = float(raw.info["sfreq"])
-                if sfreq < 159.0:
-                    continue
-                events, event_id = mne.events_from_annotations(
-                    raw, event_id={"T1": 0, "T2": 1}, verbose=False
-                )
-                if len(events) == 0:
-                    continue
-                epochs = mne.Epochs(
-                    raw,
-                    events,
-                    event_id=event_id,
-                    tmin=0.0,
-                    tmax=epoch_seconds,
-                    baseline=None,
-                    preload=True,
-                    verbose=False,
-                )
-                data_uv = epochs.get_data() * 1e6  # (N, C, T_raw)
-                labels = epochs.events[:, -1]
-                coords_xyz = torch.from_numpy(_extract_coords_from_raw(raw))
-                ch_names = list(raw.ch_names)
-
-                for trial_idx in range(data_uv.shape[0]):
-                    patches, coords = _epoch_tokens(
-                        data_uv[trial_idx],
-                        sfreq,
-                        coords_xyz,
-                        ch_names,
-                        int(subj),
-                        epoch_samples,
-                        patch_len,
-                        centres,
-                        target_sfreq=target_sfreq,
-                        channel_subset=channel_subset,
-                    )
-                    all_patches.append(patches)
-                    all_coords.append(coords)
-                    all_labels.append(int(labels[trial_idx]))
-                    all_subjects.append(int(subj))
-            except Exception as exc:
-                print(f"  [warn] probe S{subj:03d} file skipped: {exc}")
-
-    if not all_patches:
-        raise RuntimeError("No probe epochs were loaded from EEGMMIDB")
-
-    patches_t = torch.stack(all_patches, dim=0)
-    coords_t = torch.stack(all_coords, dim=0)
-    valid_t = torch.ones(patches_t.shape[:3], dtype=torch.bool)
-    return (
-        patches_t,
-        coords_t,
-        valid_t,
-        np.asarray(all_labels, dtype=np.int64),
-        np.asarray(all_subjects, dtype=np.int64),
+    data, _ = _load_probe_report(
+        "mi",
+        probe_subjects=probe_subjects,
+        raw_dir=raw_dir,
+        runs=runs,
+        epoch_seconds=epoch_seconds,
+        target_sfreq=target_sfreq,
+        patch_len=patch_len,
+        channel_subset=channel_subset,
+        offline=offline,
     )
+    if data is None:
+        raise RuntimeError("No probe epochs were loaded from EEGMMIDB")
+    return data
 
 
 def load_rest_probe_dataset(
@@ -842,6 +889,7 @@ def load_rest_probe_dataset(
     patch_len: int = 128,
     max_epochs_per_run: int = 30,
     channel_subset: Optional[Sequence[str]] = None,
+    offline: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, np.ndarray, np.ndarray]:
     """Eyes-open (run 1) vs eyes-closed (run 2) epochs: label 0=open, 1=closed.
 
@@ -849,75 +897,21 @@ def load_rest_probe_dataset(
     much higher cross-subject SNR than motor imagery.  It separates "the
     objective learns nothing" from "MI is simply hard".
     """
-    labels_by_run = {1: 0, 2: 1}
-
-    all_patches: List[torch.Tensor] = []
-    all_coords: List[torch.Tensor] = []
-    all_labels: List[int] = []
-    all_subjects: List[int] = []
-
-    epoch_samples = int(round(epoch_seconds * target_sfreq))
-    num_patches = epoch_samples // patch_len
-    centres = (
-        torch.arange(num_patches, dtype=torch.float32) * patch_len
-        + patch_len / 2.0
-        - epoch_samples / 2.0
-    ) / target_sfreq
-
-    downloaded = _download_subjects_parallel(probe_subjects, runs, raw_dir)
-    for subj in probe_subjects:
-        files = downloaded.get(int(subj))
-        if not files:
-            continue
-        for run_idx, edf_path in zip(runs, files):
-            try:
-                raw = _read_and_standardize_raw(edf_path)
-                sfreq = float(raw.info["sfreq"])
-                if sfreq < 159.0:
-                    continue
-                data_uv = (raw.get_data() * 1e6).astype(np.float32, copy=False)
-                # Slice on the native sample grid; preprocessing resamples to
-                # target_sfreq and truncates to epoch_samples there.
-                epoch_samples_raw = int(round(epoch_seconds * sfreq))
-                n_epochs = min(
-                    max_epochs_per_run, data_uv.shape[-1] // epoch_samples_raw
-                )
-                coords_xyz = _extract_coords_from_raw(raw)
-                ch_names = list(raw.ch_names)
-                for epoch_idx in range(n_epochs):
-                    start = epoch_idx * epoch_samples_raw
-                    patches, coords = _epoch_tokens(
-                        data_uv[:, start : start + epoch_samples_raw],
-                        sfreq,
-                        coords_xyz,
-                        ch_names,
-                        int(subj),
-                        epoch_samples,
-                        patch_len,
-                        centres,
-                        target_sfreq=target_sfreq,
-                        channel_subset=channel_subset,
-                    )
-                    all_patches.append(patches)
-                    all_coords.append(coords)
-                    all_labels.append(labels_by_run[int(run_idx)])
-                    all_subjects.append(int(subj))
-            except Exception as exc:
-                print(f"  [warn] rest probe S{subj:03d} R{run_idx:02d} skipped: {exc}")
-
-    if not all_patches:
-        raise RuntimeError("No eyes-open/closed epochs were loaded from EEGMMIDB")
-
-    patches_t = torch.stack(all_patches, dim=0)
-    coords_t = torch.stack(all_coords, dim=0)
-    valid_t = torch.ones(patches_t.shape[:3], dtype=torch.bool)
-    return (
-        patches_t,
-        coords_t,
-        valid_t,
-        np.asarray(all_labels, dtype=np.int64),
-        np.asarray(all_subjects, dtype=np.int64),
+    data, _ = _load_probe_report(
+        "rest",
+        probe_subjects=probe_subjects,
+        raw_dir=raw_dir,
+        runs=runs,
+        epoch_seconds=epoch_seconds,
+        target_sfreq=target_sfreq,
+        patch_len=patch_len,
+        max_epochs_per_run=max_epochs_per_run,
+        channel_subset=channel_subset,
+        offline=offline,
     )
+    if data is None:
+        raise RuntimeError("No eyes-open/closed epochs were loaded from EEGMMIDB")
+    return data
 
 
 READOUT_SPECS: Dict[str, Tuple[int, ...]] = {
