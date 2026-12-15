@@ -76,7 +76,7 @@ import zlib
 
 import numpy as np
 from .cache import CachePressureError, InfraError, ShardCache, VAL_METADATA_GENERATION
-from .acquire import AcquisitionError, CorruptRecording, RecordingBundle, enumerate_recordings
+from .acquire import AcquisitionError, CorruptRecording, NetworkUnavailable, RecordingBundle, enumerate_recordings
 from .acquisition_session import AcquisitionSession
 from .ingest import (
     _as_list,
@@ -1059,6 +1059,21 @@ class Producer:
                     chunk = next(records, None)
                     if chunk is None and not chunks:
                         raise CorruptRecording("empty remote recording")
+                except NetworkUnavailable as exc:
+                    # Connectivity-class failure: the link can heal, so this
+                    # bundle is deferred, not committed — a later pass (or a
+                    # restart) re-acquires it.  Deferred-but-never-recovered
+                    # bundles still trip the unreleased-acquisition invariant
+                    # at stream end, so this can never become silent loss.
+                    # A partially committed recording cannot be deferred for
+                    # the same reason it cannot be quarantined.
+                    if chunks or self.cache.db.execute(
+                        "SELECT 1 FROM committed_recordings WHERE recording_key>=? "
+                        "AND recording_key<? LIMIT 1", (uid + "|", uid + "}"),
+                    ).fetchone():
+                        raise
+                    log.warning("network deferral for %s: %s", uid, exc)
+                    return
                 except (CorruptRecording, ValueError) as exc:
                     # Never quarantine a writer failure or the remainder of a
                     # partially committed recording as a complete bundle.

@@ -399,7 +399,12 @@ class StreamConsumer:
                 raise TimeoutError(f"no complete generation published within {self.startup_timeout}s")
             if result:
                 raise GenerationStarvationError(result.get("reason", "producer finished without a view"))
-            time.sleep(0.1)
+            # 5s, not 0.1s: a tighter loop makes non-zero ranks busy-spin inside
+            # broadcast_object_list collectives — on MTT hardware that spins
+            # the GPU at ~100% util for hours of starvation wait. Startup
+            # timeouts are measured in tens of minutes; 5s poll latency is
+            # noise against that budget.
+            time.sleep(5.0)
 
     def _final_decision(self):
         if self.exhausted:

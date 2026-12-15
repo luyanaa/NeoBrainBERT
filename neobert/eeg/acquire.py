@@ -72,6 +72,16 @@ class CorruptRecording(AcquisitionError):
     must kill the producer, not silently shrink the corpus.
     """
 
+class NetworkUnavailable(AcquisitionError):
+    """The transfer itself died after every retry — connectivity-class.
+
+    Distinct from corruption or quota failures: a partitioned or degraded
+    link can heal minutes later, so the producer defers the bundle to a
+    later pass instead of dying. If the stream ends before the bundle is
+    recovered, the unreleased-acquisition invariant still fails loudly —
+    deferral never becomes silent data loss.
+    """
+
 
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
@@ -278,7 +288,7 @@ def download_file(
                     os.fsync(handle.fileno())
         except (http.client.IncompleteRead, TimeoutError, ConnectionError) as error:
             if attempt + 1 == MAX_RETRIES:
-                raise AcquisitionError("interrupted HTTP transfer") from error
+                raise NetworkUnavailable(f"interrupted HTTP transfer after {MAX_RETRIES} attempts: {url}") from error
             time.sleep(2 ** attempt)
             continue
         if (expected_size is not None or sha256 or md5) and not _verify_existing(part):

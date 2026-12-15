@@ -680,11 +680,17 @@ def burst_server():
     server.shutdown()
 
 
-def test_trickle_stall_is_bounded(drip_server, tmp_path):
+def test_trickle_stall_is_bounded(drip_server, tmp_path, monkeypatch):
     """A download whose bytes dribble just fast enough to reset the socket
     timeout must still abort within the stall-rate bound — otherwise one
     degraded connection parks acquisition forever (observed: 25 minutes of
     zero forward progress on a live physionet connection)."""
+    from neobert.eeg import acquire
+
+    # http.client._safe_read(amt) blocks until amt bytes arrive; shrinking
+    # the wire chunk to the dribble scale makes the floor check reachable
+    # within seconds instead of one stalled 16KiB fill.
+    monkeypatch.setattr(acquire, "_CHUNK", 512)
     dest = tmp_path / "drip.edf"
     start = time.monotonic()
     with pytest.raises(AcquisitionError):
@@ -698,9 +704,10 @@ def test_trickle_stall_is_bounded(drip_server, tmp_path):
             rate_floor=1024.0,
         )
     elapsed = time.monotonic() - start
-    # ~213B/s against a 1KiB/s floor: the first attempt trips shortly after
-    # the 2s warmup; 4 attempts + backoff(0+1+2+4=7s) bounds the whole call.
-    assert elapsed < 4 * 4.0 + 7.0 + 3.0, f"stall unbounded: {elapsed:.1f}s"
+    # ~213B/s against a 1KiB/s floor with 512B chunks: the first check fires
+    # one chunk after the 2s warmup; 4 attempts + backoff(0+1+2+4=7s) bounds
+    # the whole call.  Unguarded, a single attempt would run for 19+ minutes.
+    assert elapsed < 4 * 5.0 + 7.0 + 3.0, f"stall unbounded: {elapsed:.1f}s"
     assert not dest.exists(), "partial transfer must never finalize"
 
 
@@ -719,3 +726,68 @@ def test_healthy_slow_download_above_floor_not_aborted(burst_server, tmp_path):
     )
     assert dest.read_bytes() == b"\x00" * _BurstHandler.total_bytes
     assert result["size"] == _BurstHandler.total_bytes
+
+
+def test_network_unavailable_defers_bundle_and_eof_fails_loudly(tmp_path, http_server, monkeypatch):
+    """A transfer that dies after every retry is connectivity-class: the
+    producer defers the bundle (no commit, no release) and keeps ingesting
+    other bundles.  Deferral never becomes silent data loss because the
+    unreleased-acquisition invariant still fails loudly at stream end."""
+    import urllib.request
+
+    import mne
+
+    import neobert.eeg.acquire as acquire
+    from neobert.eeg.acquire import NetworkUnavailable
+    from neobert.eeg.producer import Producer
+
+    base, remote = http_server
+    data = np.random.default_rng(3).normal(0, 1e-5, (8, 2048))
+    info = mne.create_info(["Fp1", "Fp2", "C3", "C4", "O1", "O2", "F3", "F4"], 256, "eeg")
+    raw = tmp_path / "raw.fif"
+    mne.io.RawArray(data, info).save(raw)
+    _physionet_layout(remote, {"0001_raw.fif": raw.read_bytes(), "0002_raw.fif": raw.read_bytes()})
+    spec = {"name": "pilot", "subject_regex": r"^(\d+)_", "dataset_id": "pilot",
+            "acquire": {"kind": "physionet", "base_url": base, "project_path": "proj/1.0",
+                        "mode": "streaming", "suffixes": [".fif"],
+                        "mirror_dir": str(tmp_path / "raw")}}
+    cfg = {"sources": [spec], "stream": {
+        "cache_dir": str(tmp_path / "cache"), "staging_dir": str(tmp_path / "staging"),
+        "quota_bytes": 64 * 1024**2, "val_fraction": 0.1, "max_prefetch_ahead": 2,
+        "backpressure_poll_seconds": 0.01, "manifest_format": "jsonl",
+        "constraints": {"min_channels": 8}, "heldout_subject_ids": [],
+        "generation_target_hours": 1e-6,
+    }}
+
+    real_urlopen = acquire._urlopen
+    def flaky(req, timeout):
+        if "0001_raw" in getattr(req, "full_url", ""):
+            raise ConnectionResetError("simulated partition")
+        return real_urlopen(req, timeout)
+    monkeypatch.setattr(acquire, "_urlopen", flaky)
+    monkeypatch.setattr(acquire.time, "sleep", lambda s: None)
+    monkeypatch.setattr(acquire, "MAX_RETRIES", 2)
+
+    # Sanity: download_file surfaces the connectivity class after retries.
+    with pytest.raises(NetworkUnavailable, match="after 2 attempts"):
+        acquire.download_file(f"{base}/proj/1.0/0001_raw.fif", tmp_path / "probe.fif")
+
+    producer = Producer(cfg)
+    try:
+        with pytest.raises(AcquisitionError, match="uncommitted raw bundles"):
+            producer.run()
+        committed = producer.cache.db.execute(
+            "SELECT status, COUNT(*) FROM committed_recordings GROUP BY status"
+        ).fetchall()
+        acquisitions = producer.cache.db.execute(
+            "SELECT uid, released FROM acquisitions"
+        ).fetchall()
+    finally:
+        producer.close()
+    # The healthy bundle was still ingested as SUCCESS; the dead one is neither
+    # committed nor released — stream end reports it loudly instead of dying
+    # mid-pass, and retrying defers across passes without duplicating keys.
+    assert dict(committed).get("SUCCESS", 0) == 1, committed
+    unreleased = [uid for uid, rel in acquisitions if not rel]
+    assert len(unreleased) == 1, acquisitions
+

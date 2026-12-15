@@ -1,0 +1,10 @@
+#!/usr/bin/expect -f
+# usage: ssh_long.exp "<single-line remote command>"   (password via env REMOTE_PW)
+set timeout 120
+log_user 1
+set cmd [lindex $argv 0]
+spawn ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=20 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o IdentitiesOnly=yes -o IdentityFile=/dev/null -p 22931 root@198.18.0.108 $cmd
+expect {
+    -re "assword:" { send "$env(REMOTE_PW)\r"; exp_continue }
+    eof
+}
