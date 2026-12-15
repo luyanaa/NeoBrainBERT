@@ -402,6 +402,11 @@ def run_pretraining(
             seed=seed,
         )
     accelerator.wait_for_everyone()
+    if accelerator.is_main_process and trainer_cfg.get("log_with"):
+        accelerator.init_trackers(
+            project_name=trainer_cfg.get("project_name", "neobert-eeg"),
+            config={},
+        )
 
     eeg_trainer = build_trainer(
         cfg,
