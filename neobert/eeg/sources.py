@@ -305,6 +305,27 @@ def _read_mne_raw(path: Path, verbose: str = "ERROR") -> Any:
     return mne.io.read_raw(path, **kwargs)
 
 
+# Auxiliary and reference channels that are not scalp electrodes.  EDF has
+# no per-channel type, so mne reports everything as EEG — name matching is
+# the only signal.  Dropping (not rejecting the recording) is correct: the
+# scalp channels carry the signal; a linked-mastoid reference or an ECG lead
+# is not a cortical electrode and has no canonical coordinate.
+_AUXILIARY_CHANNEL = re.compile(
+    r"^(eeg[\s\-_]*)?(ecg|eog|emg|ekg)([\s\-_.0-9].*)?$"   # ECG ECG, EOG1, …
+    r"|(^|[\s\-_])a[12][\s\-_]*-?a?[12]?$"                 # A1, A2, A2-A1, EEG A2-A1
+    r"|(^|[\s\-_])m[12]$"                                  # M1/M2 mastoids
+    r"|mastoid",
+    re.IGNORECASE,
+)
+
+
+def _drop_auxiliary_channels(names):
+    scalp, dropped = [], []
+    for name in names:
+        (dropped if _AUXILIARY_CHANNEL.search(str(name).strip()) else scalp).append(str(name))
+    return scalp, dropped
+
+
 def _pick_mne_channels(raw, path, include_channels, exclude_channels, allow_non_eeg):
     import mne
 
@@ -329,7 +350,17 @@ def _pick_mne_channels(raw, path, include_channels, exclude_channels, allow_non_
         if len(picks) == 0:
             raise ValueError(f"no EEG channels found in {path}")
         raw.pick(picks, verbose="ERROR")
-
+    # EDF/BDF carry no channel types, so everything above is typed EEG —
+    # auxiliary leads (ECG/EOG/EMG) and mastoid reference channels (A1/A2,
+    # M1/M2) survive the type pick.  They are not scalp electrodes and have
+    # no canonical coordinate; keeping them would reject the whole recording
+    # at strict coordinate resolution and waste the scalp data.
+    if not allow_non_eeg:
+        kept, dropped = _drop_auxiliary_channels(raw.ch_names)
+        if not kept:
+            raise ValueError(f"no scalp EEG channels found in {path} (only {sorted(set(dropped))})")
+        if len(kept) < len(raw.ch_names):
+            raw.pick(kept, verbose="ERROR")
 
 def _record_from_mne_raw(
     raw: Any,

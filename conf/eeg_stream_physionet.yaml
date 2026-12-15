@@ -15,7 +15,7 @@ stream:
   manifest_format: parquet
   compression: zstd
   compression_delta: true
-  continue_on_error: false
+  continue_on_error: true
   skip_heldout: true
   subject_budget_hours: 2
   physical_high_watermark: 0.8

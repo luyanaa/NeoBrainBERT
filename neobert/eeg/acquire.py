@@ -139,6 +139,9 @@ def download_file(
     progress=None,
     reserve=None,
     max_size=None,
+    stall_timeout: float = 60.0,
+    rate_warmup: float = 300.0,
+    rate_floor: float = 1024.0,
 ) -> Dict[str, Any]:
     """Download ``url`` to ``dest`` with resume and integrity verification.
 
@@ -177,6 +180,11 @@ def download_file(
         else:
             dest.unlink()
     downloaded = 0
+    # Trickle-stall bounds: the default stall timeout is ~30x the wire time
+    # of one chunk at dialup speed; the rate floor sits far below physionet's
+    # worst healthy link so only a truly dead transfer trips it.
+    stall_timeout = max(float(stall_timeout), 2.0 * timeout)
+    loop_start = time.monotonic()
     for attempt in range(MAX_RETRIES):
         etag = validator.read_text() if validator.exists() else None
         if expected_etag and etag != expected_etag:
@@ -232,10 +240,31 @@ def download_file(
                     while True:
                         if length is None and reserve:
                             reserve(_CHUNK)
+                        # Trickle-stall guard: ``response.read(N)`` loops
+                        # internally on socket.recv, and every dribbled byte
+                        # resets the per-recv timeout — a degraded connection
+                        # can hang one file forever without ever tripping the
+                        # socket timeout.  Two bounds: no single read call may
+                        # exceed stall_timeout, and after rate_warmup seconds
+                        # the running average must stay above rate_floor
+                        # (resumed large files still get the full warmup
+                        # because measured bytes start at zero each attempt).
+                        read_start = time.monotonic()
                         block = response.read(_CHUNK)
+                        read_elapsed = time.monotonic() - read_start
                         if not block:
                             break
                         downloaded += len(block)
+                        if read_elapsed > stall_timeout:
+                            raise ConnectionError(
+                                f"stalled HTTP read: {read_elapsed:.1f}s for {len(block)} bytes"
+                            )
+                        measured_elapsed = time.monotonic() - loop_start
+                        if measured_elapsed > rate_warmup and downloaded / measured_elapsed < rate_floor:
+                            raise ConnectionError(
+                                f"HTTP throughput {downloaded / measured_elapsed / 1024:.1f} KiB/s "
+                                f"below floor after {measured_elapsed:.0f}s"
+                            )
                         if progress:
                             progress(len(block))
                         if max_size is not None and handle.tell() + len(block) > max_size:

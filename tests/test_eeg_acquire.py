@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -620,3 +621,108 @@ def test_raw_pressure_can_finish_validation_before_next_download(tmp_path, http_
             "SELECT generation,count(*) FROM committed_recordings GROUP BY generation ORDER BY generation"
         ).fetchall() == [(-1, 1), (0, 1)]
         assert producer.cache.db.execute("SELECT sum(released) FROM acquisitions").fetchone() == (2,)
+
+
+class _DripHandler(BaseHTTPRequestHandler):
+    """Trickle-stall fixture: dribbles the body at a fixed slow rate — every
+    recv lands well inside the socket timeout, so no per-recv timeout ever
+    fires, exactly like the degraded cross-Pacific link observed on physionet.
+    Parameters class-scoped so tests can subclass-adjust."""
+
+    tick_seconds = 0.3
+    tick_bytes = 256
+    total_bytes = 409600  # 19+ minutes at 213B/s — never completes in tests
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", str(self.total_bytes))
+        self.end_headers()
+        sent = 0
+        try:
+            while sent < self.total_bytes:
+                n = min(self.tick_bytes, self.total_bytes - sent)
+                self.wfile.write(b"\x00" * n)
+                self.wfile.flush()
+                sent += n
+                time.sleep(self.tick_seconds)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class _BurstHandler(_DripHandler):
+    """Uniformly slow but alive: ~42KiB/s aggregate (12800B every 0.3s)."""
+
+    tick_bytes = 12800
+    total_bytes = 102400  # ~2.4s total
+
+
+def _serve(handler):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server
+
+
+@pytest.fixture()
+def drip_server():
+    server = _serve(_DripHandler)
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+
+
+@pytest.fixture()
+def burst_server():
+    server = _serve(_BurstHandler)
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+
+
+def test_trickle_stall_is_bounded(drip_server, tmp_path, monkeypatch):
+    """A download whose bytes dribble just fast enough to reset the socket
+    timeout must still abort within the stall-rate bound — otherwise one
+    degraded connection parks acquisition forever (observed: 25 minutes of
+    zero forward progress on a live physionet connection)."""
+    from neobert.eeg import acquire
+
+    # http.client._safe_read(amt) blocks until amt bytes arrive; shrinking
+    # the wire chunk to the dribble scale makes the floor check reachable
+    # within seconds instead of one stalled 16KiB fill.
+    monkeypatch.setattr(acquire, "_CHUNK", 512)
+    dest = tmp_path / "drip.edf"
+    start = time.monotonic()
+    with pytest.raises(AcquisitionError):
+        download_file(
+            drip_server + "/drip",
+            dest,
+            expected_size=_DripHandler.total_bytes,
+            timeout=10.0,
+            stall_timeout=30.0,
+            rate_warmup=2.0,
+            rate_floor=1024.0,
+        )
+    elapsed = time.monotonic() - start
+    # ~213B/s against a 1KiB/s floor with 512B chunks: the first check fires
+    # one chunk after the 2s warmup; 4 attempts + backoff(0+1+2+4=7s) bounds
+    # the whole call.  Unguarded, a single attempt would run for 19+ minutes.
+    assert elapsed < 4 * 5.0 + 7.0 + 3.0, f"stall unbounded: {elapsed:.1f}s"
+    assert not dest.exists(), "partial transfer must never finalize"
+
+
+def test_healthy_slow_download_above_floor_not_aborted(burst_server, tmp_path):
+    """A uniformly slow but alive transfer must NOT be aborted: the guards
+    exist to catch dead transfers, not slow ones."""
+    dest = tmp_path / "slow.edf"
+    result = download_file(
+        burst_server + "/drip",
+        dest,
+        expected_size=_BurstHandler.total_bytes,
+        timeout=10.0,
+        stall_timeout=60.0,
+        rate_warmup=2.0,
+        rate_floor=1024.0,
+    )
+    assert dest.read_bytes() == b"\x00" * _BurstHandler.total_bytes
+    assert result["size"] == _BurstHandler.total_bytes

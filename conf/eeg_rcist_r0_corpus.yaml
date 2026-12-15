@@ -1,0 +1,41 @@
+corpus:
+  root_dir: data/rcist/static
+  manifest_format: parquet
+  max_shard_bytes: 134217728
+  val_fraction: 0.1
+  val_subjects: []
+  heldout_datasets: []
+  heldout_subject_ids:
+  - S001
+  - S003
+  - S005
+  - S019
+  - S026
+  - S028
+  - S029
+  - S034
+  - S038
+  - S039
+  - S047
+  - S051
+  - S056
+  - S057
+  - S062
+  - S080
+  - S082
+  - S084
+  - S086
+  - S104
+  - S109
+  skip_heldout: true
+  continue_on_error: true
+  verify: true
+  constraints:
+    min_channels: 19
+    min_sfreq: 160.0
+    min_record_seconds: 15.0
+  preprocess:
+    target_sfreq: 256.0
+    window_seconds: 15.0
+    window_stride_seconds: 15.0
+sources: []
