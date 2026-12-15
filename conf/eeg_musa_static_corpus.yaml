@@ -1,0 +1,39 @@
+# Static offline synthetic corpus for MUSA smoke M1-M3.
+#   python -m neobert.eeg.ingest --config conf/eeg_musa_static_corpus.yaml
+# Deterministic (seed-pinned), zero network.  Geometry mirrors the locked
+# recipe: 256 Hz, 15 s windows.
+corpus:
+  root_dir: data/musa-smoke/static_corpus
+  manifest_format: parquet
+  compression: zstd
+  compression_delta: true
+  max_shard_bytes: 33554432
+  val_fraction: 0.2
+  val_subjects: []
+  heldout_datasets: []
+  heldout_subject_ids: []
+  skip_heldout: true
+  preprocess:
+    target_sfreq: 256
+    window_seconds: 15
+    window_stride_seconds: 15
+
+sources:
+  - name: syn19
+    kind: synthetic
+    split: subject
+    dataset_id: syn19
+    n_subjects: 16
+    n_channels: 19
+    duration_sec: 300
+    sessions_per_subject: 1
+    seed: 7
+  - name: syn64
+    kind: synthetic
+    split: subject
+    dataset_id: syn64
+    n_subjects: 16
+    n_channels: 64
+    duration_sec: 300
+    sessions_per_subject: 1
+    seed: 8

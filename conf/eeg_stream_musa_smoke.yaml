@@ -7,6 +7,7 @@
 sources:
   - name: syn19
     kind: synthetic
+    split: subject
     dataset_id: syn19
     n_subjects: 16
     n_channels: 19
@@ -15,6 +16,7 @@ sources:
     seed: 7
   - name: syn64
     kind: synthetic
+    split: subject
     dataset_id: syn64
     n_subjects: 16
     n_channels: 64
