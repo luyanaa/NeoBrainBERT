@@ -17,5 +17,9 @@
     "allgather_bucket_size": 20000000,
     "reduce_bucket_size": 20000000,
     "sub_group_size": 100000000
+  },
+  "torch_autocast": {
+    "enabled": true,
+    "dtype": "bf16"
   }
 }
