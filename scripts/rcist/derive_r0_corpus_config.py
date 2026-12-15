@@ -16,8 +16,12 @@ def enumerate_files(root, pattern="**/*.edf"):
 
 def main():
     root = sys.argv[1] if len(sys.argv) > 1 else "data/rcist/static"
-    eegmat = enumerate_files("data/rcist/physionet/raw/eegmat")
-    eegmmidb = enumerate_files("data/rcist/physionet/raw/eegmmidb")
+    # The R0 static corpus is built from the parallel fetcher's mirror —
+    # NEVER from the streaming producer's raw/ directory, which is the
+    # starvation test's deliberately-slow acquisition path.
+    mirror = sys.argv[3] if len(sys.argv) > 3 else "data/rcist/mirror"
+    eegmat = enumerate_files(f"{mirror}/eegmat")
+    eegmmidb = enumerate_files(f"{mirror}/eegmmidb")
     sources = []
     if eegmat:
         sources.append({
