@@ -680,17 +680,11 @@ def burst_server():
     server.shutdown()
 
 
-def test_trickle_stall_is_bounded(drip_server, tmp_path, monkeypatch):
+def test_trickle_stall_is_bounded(drip_server, tmp_path):
     """A download whose bytes dribble just fast enough to reset the socket
     timeout must still abort within the stall-rate bound — otherwise one
     degraded connection parks acquisition forever (observed: 25 minutes of
     zero forward progress on a live physionet connection)."""
-    from neobert.eeg import acquire
-
-    # http.client._safe_read(amt) blocks until amt bytes arrive; shrinking
-    # the wire chunk to the dribble scale makes the floor check reachable
-    # within seconds instead of one stalled 16KiB fill.
-    monkeypatch.setattr(acquire, "_CHUNK", 512)
     dest = tmp_path / "drip.edf"
     start = time.monotonic()
     with pytest.raises(AcquisitionError):
@@ -704,10 +698,9 @@ def test_trickle_stall_is_bounded(drip_server, tmp_path, monkeypatch):
             rate_floor=1024.0,
         )
     elapsed = time.monotonic() - start
-    # ~213B/s against a 1KiB/s floor with 512B chunks: the first check fires
-    # one chunk after the 2s warmup; 4 attempts + backoff(0+1+2+4=7s) bounds
-    # the whole call.  Unguarded, a single attempt would run for 19+ minutes.
-    assert elapsed < 4 * 5.0 + 7.0 + 3.0, f"stall unbounded: {elapsed:.1f}s"
+    # ~213B/s against a 1KiB/s floor: the first attempt trips shortly after
+    # the 2s warmup; 4 attempts + backoff(0+1+2+4=7s) bounds the whole call.
+    assert elapsed < 4 * 4.0 + 7.0 + 3.0, f"stall unbounded: {elapsed:.1f}s"
     assert not dest.exists(), "partial transfer must never finalize"
 
 
