@@ -565,3 +565,31 @@ def test_calibration_keeps_s0_and_delayed_prefix_and_common_teacher(tmp_path):
     for arm in (s0, delayed):
         assert arm["probes"][2]["frozen_jepa"] == pytest.approx(arm["probes"][2]["ema_jepa"])
     assert s0["probes"][-1]["frozen_jepa"] != s0["probes"][-1]["ema_jepa"]
+
+
+def test_s0_fork_replays_uninterrupted_w_with_adamw_and_ema(tmp_path):
+    import torch
+    from scripts.sadl_routing import configuration, replay_arm
+
+    corpus = tmp_path / "corpus"
+    _build_tiny_corpus(corpus)
+    base = _tiny_cfg(corpus)
+    base["trainer"]["gradient_accumulation_steps"] = 2
+    points = [0, 1, 2, 3, 5]
+    baseline = configuration(base, corpus, tmp_path, "S0", 5, 2)
+    w = configuration(base, corpus, tmp_path, "S3-W", 5, 2)
+    s0 = replay_arm(baseline, "S0", tmp_path, points, "cpu")
+    fork = replay_arm(w, "S3-W", tmp_path, points, "cpu", s0)
+    uninterrupted = pilot._run_arm(
+        pilot.ArmSpec("S3-W", "S3", .003, "excitation_only", start_step=2),
+        w, seed=42, measure_every=1, device="cpu", space="temporal_relative",
+    )
+    assert fork["files"]["2"] == s0["files"]["2"]
+    assert fork["files"]["3"] != s0["files"]["3"]
+    assert fork["fingerprints"] == uninterrupted["fingerprints"][:4]
+    for x, y in zip(fork["trace"], uninterrupted["steps"], strict=True):
+        assert x["jepa_loss"] == pytest.approx(y["jepa_loss"], abs=1e-7)
+        assert x["sigreg_loss"] == pytest.approx(y["tc_loss"], abs=1e-7)
+    state = torch.load(tmp_path / fork["files"]["5"], map_location="cpu", weights_only=True)
+    assert state["optimizer"]["state"][0]["step"].item() == 5
+    assert any(k.startswith("target.module.") for k in state["objective"])

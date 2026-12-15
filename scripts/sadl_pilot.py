@@ -1066,6 +1066,26 @@ def _make_accelerator(cfg: Dict[str, Any], output_dir: Path, device: str) -> Acc
     return accelerator
 
 
+def _prepare_arm(cfg, seed, device, *, load_train=True):
+    output_dir = Path(cfg["trainer"]["output_dir"])
+    output_dir.mkdir(parents=True, exist_ok=True)
+    accelerator = _make_accelerator(cfg, output_dir, device)
+    train_loader = None
+    if load_train:
+        data_cfg = EEGDataConfig.from_mapping(cfg["data"])
+        train_loader, _ = build_pretrain_dataloaders(
+            data_cfg, world_size=1, rank=0, seed=int(seed)
+        )
+
+    # Seed immediately before model construction so every arm starts from the
+    # identical initial parameters and global RNG state.
+    torch.manual_seed(int(seed))
+    np.random.seed(int(seed))
+    random.seed(int(seed))
+    trainer = build_trainer(cfg, accelerator=accelerator)
+    return trainer, train_loader
+
+
 def _run_arm(
     arm: ArmSpec,
     cfg: Dict[str, Any],
@@ -1076,20 +1096,8 @@ def _run_arm(
     space: str,
     reference: Optional[TeacherReference] = None,
 ) -> Dict[str, Any]:
-    output_dir = Path(cfg["trainer"]["output_dir"])
-    output_dir.mkdir(parents=True, exist_ok=True)
-    accelerator = _make_accelerator(cfg, output_dir, device)
-    data_cfg = EEGDataConfig.from_mapping(cfg["data"])
-    train_loader, _ = build_pretrain_dataloaders(
-        data_cfg, world_size=1, rank=0, seed=int(seed)
-    )
-
-    # Seed immediately before model construction so every arm starts from the
-    # identical initial parameters and global RNG state.
-    torch.manual_seed(int(seed))
-    np.random.seed(int(seed))
-    random.seed(int(seed))
-    trainer = build_trainer(cfg, accelerator=accelerator)
+    trainer, train_loader = _prepare_arm(cfg, seed, device)
+    accelerator = trainer.accelerator
 
     instrumentation = PilotInstrumentation(
         measure_every=int(measure_every),
