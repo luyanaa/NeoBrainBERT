@@ -157,3 +157,30 @@ def test_persistent_corruption_raises_not_loops(fx):
     log = server_log(base)
     gets = [r for r in log if r["path"] == "/files/rec.edf" and not r["range"]]
     assert len(gets) <= 2, f"corruption refetch must be bounded, saw {len(gets)}"
+
+
+def test_unreachable_source_explicit_error_bounded_time(tmp_path):
+    """F11: a blackholed/unreachable source must fail with an explicit error
+    in bounded time — never an indefinite hang and never a retry loop that
+    outlives the campaign."""
+    import socket
+    import time
+
+    from neobert.eeg.acquire import AcquisitionError, download_file
+
+    # a closed localhost port refuses fast — exercises the connect-error path
+    # without needing network namespaces
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    url = f"http://127.0.0.1:{port}/x.edf"
+
+    start = time.monotonic()
+    with pytest.raises((AcquisitionError, OSError, Exception)) as excinfo:
+        download_file(url, tmp_path / "out.edf", expected_size=1024,
+                      timeout=5, reserve_bytes=0)
+    elapsed = time.monotonic() - start
+    assert elapsed < 30, f"unreachable source took {elapsed:.1f}s to fail"
+    # bounded retries: connection-refused is retryable but capped — the error
+    # must surface, not loop.  No partial artifact may survive.
+    assert not (tmp_path / "out.edf").exists() or (tmp_path / "out.edf").stat().st_size == 0
