@@ -31,12 +31,15 @@ run_arm() {
 # RSS monitor: sample the whole process group every 2s during one arm
 monitor_rss() {
     local tag=$1 duration=${2:-600}
+    # stdout MUST be detached: $(monitor_rss) blocks on pipe EOF until every
+    # writer closes, and the background loop inherits that pipe — without this
+    # redirect each arm stalls the full monitor duration before starting.
     ( for i in $(seq $((duration/2))); do
         ts=$(date +%s)
         rss=$(ps -eo rss,comm,args 2>/dev/null | grep -E "train_musa" | grep -v grep | awk '{s+=$1} END {print s/1024}')
         echo "$ts $rss" >> logs/rcist/rss-$tag.log
         sleep 2
-      done ) &
+      done ) >/dev/null 2>&1 &
     echo $!
 }
 

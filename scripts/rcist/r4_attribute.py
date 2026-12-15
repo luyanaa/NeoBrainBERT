@@ -88,11 +88,15 @@ def _parse_events(train_dir: Path):
     return rows
 
 
-def attribute(r4_dir: Path):
+def attribute(r4_dir: Path, train_dir: Path | None = None):
     vmstat = _parse_vmstat(r4_dir / "vmstat.log") if (r4_dir / "vmstat.log").exists() else []
     gpu = _parse_gpu(r4_dir / "gpu.log") if (r4_dir / "gpu.log").exists() else []
     events = []
-    for tb in r4_dir.rglob("tensorboard"):
+    search_roots = list(r4_dir.rglob("tensorboard"))
+    if train_dir is not None:
+        # static-corpus layout: trainer logs scalars directly under the output dir
+        search_roots.append(Path(train_dir))
+    for tb in search_roots:
         events.extend(_parse_events(tb))
     events.sort(key=lambda row: row.get("performance/step_seconds_p50") or 0)
 
@@ -132,8 +136,10 @@ def attribute(r4_dir: Path):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("r4_dir", type=Path)
+    parser.add_argument("--train-dir", type=Path, default=None,
+                        help="trainer output dir holding tensorboard events (static layout)")
     args = parser.parse_args(argv)
-    print(attribute(args.r4_dir))
+    print(attribute(args.r4_dir, train_dir=args.train_dir))
     return 0
 
 

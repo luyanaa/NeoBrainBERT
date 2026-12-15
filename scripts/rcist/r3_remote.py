@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 
 ROOT = Path("/root/NeoBERT")
-CACHE_DB = ROOT / "data/rcist/physionet/cache/cache.db"
+CACHE_DB = ROOT / "data/rcist/physionet/cache/cache_state.db"
 PRODUCER_LOG = ROOT / "logs/rcist/R1A/producer.log"
 TRAINER_LOG = ROOT / "logs/rcist/R1A/trainer.log"
 RESTART = "/root/restart_r1a.sh"

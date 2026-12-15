@@ -35,7 +35,7 @@ stream:
     poll_seconds: 2
     producer_heartbeat_timeout: 120
     progress_timeout_seconds: 1800
-    max_wait_seconds: 3600
+    max_wait_seconds: 10800
   cycle_budget:
     max_optimizer_steps: 10
   sampling:

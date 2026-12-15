@@ -12,12 +12,14 @@ cd /root/NeoBERT
 mkdir -p logs/rcist
 
 echo "[ZeRO2-dynbatch] 24 steps, bucket_batch_sizes 16/12/8/4 per-rank"
+CORPUS=${CORPUS:-data/rcist/static}
+echo "[ZeRO2-dynbatch] corpus=$CORPUS (static — no stream cache contention)"
 MUSA_VISIBLE_DEVICES=0,1 OMP_NUM_THREADS=4 \
 accelerate launch --config_file conf/accelerate_eeg_musa.yaml \
   scripts/train_musa.py \
   --config conf/eeg_musa_rcist.yaml \
-  --stream-config conf/eeg_stream_physionet.yaml \
   --max-steps 24 \
+  --set data.corpus_dir=$CORPUS \
   --set data.bucket_batch_sizes.0=16 \
   --set data.bucket_batch_sizes.1=12 \
   --set data.bucket_batch_sizes.2=8 \
