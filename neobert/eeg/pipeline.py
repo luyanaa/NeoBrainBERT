@@ -340,6 +340,13 @@ def run_pretraining(
     seed = int(trainer_cfg.get("seed", 0))
     if data_cfg.augment_seed is None:
         data_cfg.augment_seed = seed
+
+    # Seed the global RNG before any model construction or sampling so both
+    # weight initialisation and dropout masks are reproducible across reruns
+    # and across checkpoint/resume boundaries.  Checkpointed random_states
+    # still override this on resume; the per-rank offset keeps stochastic
+    # streams diverse across ranks while staying deterministic per rank.
+    torch.manual_seed(seed + accelerator.process_index)
     stream_cfg = None
     try:
         stream_cfg = _get_section(cfg, "stream")
@@ -402,6 +409,12 @@ def run_pretraining(
             seed=seed,
         )
     accelerator.wait_for_everyone()
+
+    # Seed the global RNG so dropout masks are reproducible across reruns and
+    # across checkpoint/resume boundaries.  Checkpointed random_states still
+    # override this on resume; the per-rank offset keeps mask streams diverse
+    # across ranks while staying deterministic per rank.
+    torch.manual_seed(seed + accelerator.process_index)
     if accelerator.is_main_process and trainer_cfg.get("log_with"):
         accelerator.init_trackers(
             project_name=trainer_cfg.get("project_name", "neobert-eeg"),
