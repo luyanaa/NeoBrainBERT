@@ -220,6 +220,10 @@ class EEGTrainer:
         # the honest measure of whether input pipeline or compute is the
         # bottleneck.  Accumulated per rank, merged with exposure.
         self._data_wait_seconds = 0.0
+        self._interval_loader_wait = 0.0
+        self._interval_padded_tokens = 0
+        self._interval_step_times: list = []
+        self._optimizer_step_start: Optional[float] = None
         self._exposure_stop_reason_text: Optional[str] = None  # unmerged per-step valid tokens, all ranks unknown — used only for the cheap scalar check
         os.makedirs(self.output_dir, exist_ok=True)
 
@@ -405,6 +409,14 @@ class EEGTrainer:
         payload = {
             name: float(value) for name, value in zip(all_names, values)
         }
+        # Global throughput: sum valid/padded tokens across ranks over the
+        # wall-clock interval.  samples/tokens_per_sec above stay rank-local.
+        counts = torch.tensor(
+            [float(self._interval_tokens), float(self._interval_padded_tokens)],
+            device=self.accelerator.device,
+        )
+        counts = self.accelerator.reduce(counts, reduction="sum")
+        global_valid, global_padded = float(counts[0]), float(counts[1])
         self.last_diagnostics = {
             name: payload[name] for name in diag_names
         }
@@ -425,10 +437,33 @@ class EEGTrainer:
                 "epoch": float(self.epoch),
                 "samples_per_sec": float(self._interval_samples) / dt,
                 "tokens_per_sec": float(self._interval_tokens) / dt,
+                "performance/local_valid_tokens_per_sec": float(
+                    self._interval_tokens
+                ) / dt,
+                "performance/global_valid_tokens_per_sec": global_valid / dt,
+                "performance/global_padded_tokens_per_sec": global_padded / dt,
+                "performance/loader_wait_seconds": self._interval_loader_wait,
+                "performance/step_seconds_p50": (
+                    sorted(self._interval_step_times)[len(self._interval_step_times) // 2]
+                    if self._interval_step_times else 0.0
+                ),
+                "performance/step_seconds_p95": (
+                    sorted(self._interval_step_times)[
+                        min(len(self._interval_step_times) - 1,
+                            int(len(self._interval_step_times) * 0.95))
+                    ]
+                    if self._interval_step_times else 0.0
+                ),
+                "performance/padding_efficiency": (
+                    global_valid / max(global_padded, 1.0)
+                ),
             }
         )
         self._interval_samples = 0
         self._interval_tokens = 0
+        self._interval_padded_tokens = 0
+        self._interval_step_times = []
+        self._interval_loader_wait = 0.0
         self._interval_start = now
         self.accelerator.log(payload, step=self.global_step)
         if self.verbose and self.accelerator.is_main_process:
@@ -530,7 +565,9 @@ class EEGTrainer:
         iterator = iter(loader)
         start = time.perf_counter()
         for batch in iterator:
-            self._data_wait_seconds += time.perf_counter() - start
+            wait = time.perf_counter() - start
+            self._data_wait_seconds += wait
+            self._interval_loader_wait += wait
             yield batch
             start = time.perf_counter()
 
@@ -866,6 +903,9 @@ class EEGTrainer:
                     raw_uids = raw_sids = raw_dids = raw_gens = None
                 batch = self._prepare_batch(batch)
                 self._interval_samples += int(batch.patches.shape[0])
+                self._interval_padded_tokens += int(batch.valid.numel())
+                if self._optimizer_step_start is None:
+                    self._optimizer_step_start = time.perf_counter()
                 if raw_uids is not None:
                     per_draw = batch.valid.flatten(1).sum(1).cpu().numpy()
                     valid_now = int(per_draw.sum())
@@ -1023,6 +1063,11 @@ class EEGTrainer:
                                 self.scheduler.step()
                                 self._apply_head_lr()
                                 self.global_step += 1
+                                if self._optimizer_step_start is not None:
+                                    self._interval_step_times.append(
+                                        time.perf_counter() - self._optimizer_step_start
+                                    )
+                                    self._optimizer_step_start = None
                                 self.last_momentum = self._update_ema()
                         self.optimizer.zero_grad(set_to_none=True)
 

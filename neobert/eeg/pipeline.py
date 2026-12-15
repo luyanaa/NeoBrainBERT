@@ -82,6 +82,12 @@ class EEGDataConfig:
     num_workers: int = 4
     pin_memory: Optional[bool] = None
     prefetch_factor: int = 2
+    # Decompression-block LRU bounds per Dataset instance.  Worker processes
+    # hold independent caches, so the true RAM budget scales with
+    # num_workers x world_size x cache bytes — must be explicit for 8-GPU
+    # capacity planning.
+    block_cache_bytes: int = 512 * 1024 * 1024
+    block_cache_capacity: int = 256
     verify_manifest: bool = True
     coord_jitter_std: float = 0.0
     channel_dropout: float = 0.0
@@ -110,6 +116,10 @@ class EEGDataConfig:
             raise ValueError("val_batch_size must be >= 1")
         if self.max_hours_per_subject is not None and self.max_hours_per_subject <= 0:
             raise ValueError("max_hours_per_subject must be positive or None")
+        if self.block_cache_bytes < 1:
+            raise ValueError("block_cache_bytes must be >= 1")
+        if self.block_cache_capacity < 1:
+            raise ValueError("block_cache_capacity must be >= 1")
         if self.subject_alpha < 0.0:
             raise ValueError("subject_alpha must be >= 0")
         if self.bucket_token_shares is not None:
@@ -212,6 +222,8 @@ def build_pretrain_dataloaders(
         # valid-token costing behind dataset_alpha both need a stable seed.
         augment_seed=seed if cfg.augment_seed is None else cfg.augment_seed,
         verify=False,
+        block_cache_bytes=cfg.block_cache_bytes,
+        block_cache_capacity=cfg.block_cache_capacity,
     )
     train_sampler = DistributedChannelBucketSampler(
         dataset=train_dataset,
@@ -270,6 +282,8 @@ def build_val_loader(
         asinh=cfg.asinh,
         augment=None,
         verify=False,
+        block_cache_bytes=cfg.block_cache_bytes,
+        block_cache_capacity=cfg.block_cache_capacity,
     )
     if len(val_dataset) == 0:
         return None

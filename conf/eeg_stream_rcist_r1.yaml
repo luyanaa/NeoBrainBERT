@@ -1,0 +1,108 @@
+stream:
+  cache_dir: data/rcist/r1/cache
+  staging_dir: data/rcist/r1/staging
+  quota_bytes: 3221225472
+  network_quota_bytes: 2147483648
+  physical_high_watermark: 0.8
+  physical_low_watermark: 0.65
+  eof_policy: train_to_budget
+  raw_staging_fraction: 0.12
+  raw_quota_bytes: 805306368
+  heartbeat_interval_seconds: 10
+  governance:
+    dataset_dependencies:
+      tuh_tueg:
+        requires_patient_exclusion_for:
+        - tuab
+        - tuev
+  disk_reserve_bytes: 3221225472
+  generation_max_bytes: 134217728
+  max_shard_bytes: 33554432
+  generation_target_hours: 0.5
+  val_target_hours: 0.25
+  max_prefetch_ahead: 1
+  backpressure_poll_seconds: 2
+  startup_timeout_seconds: 3600
+  validation_first: true
+  val_fraction: 0.05
+  subject_budget_hours: 2
+  skip_heldout: true
+  continue_on_error: false
+  manifest_format: parquet
+  compression: zstd
+  compression_delta: true
+  compression_shuffle: false
+  preprocess:
+    target_sfreq: 256.0
+    window_seconds: 15.0
+    window_stride_seconds: 15.0
+  constraints:
+    min_channels: 19
+    min_sfreq: 200.0
+    min_record_seconds: 15.0
+  starvation:
+    policy: wait
+    poll_seconds: 5
+    producer_heartbeat_timeout: 120
+    progress_timeout_seconds: 3600
+    max_wait_seconds: 7200
+  cycle_budget:
+    max_optimizer_steps: 20
+    max_valid_tokens: 1000000
+  sampling:
+    mix_unit: valid_tokens
+    new_data_fraction: 0.3
+    historical_fraction: 0.7
+    exposure_aware: true
+    max_window_exposure: 4
+sources:
+- name: nmt
+  dataset_id: nmt
+  kind: mne
+  subject_regex: ^(?P<subject>[0-9]+)$
+  reference_type: average
+  exclude_channels:
+  - A1
+  - A2
+  acquire:
+    mode: streaming
+    kind: http_zip
+    url: https://zenodo.org/records/10909103/files/NMT.zip?download=1
+    archive_size: 13415695628
+    directory_bytes: 441745
+    directory_sha256: 839351b6d565fa44582e9c69d650267a6941d71e5ce77c87489c9b6434d3f9a9
+    member_pattern: nmt_scalp_eeg_dataset/(normal|abnormal)/train/[0-9]+\.edf
+    suffixes:
+    - .edf
+    mirror_dir: data/rcist/r1/raw/nmt
+    selection_seed: 57
+    max_files: 31
+- name: hbn_r1
+  dataset_id: hbn
+  kind: mne
+  subject_regex: ^sub-(?P<subject>[A-Za-z0-9]+)_
+  reference_type: unknown
+  exclude_channels:
+  - Cz
+  chunk_seconds: 300
+  coords: montage
+  acquire:
+    mode: streaming
+    kind: openneuro
+    dataset_id: ds005505
+    mirror_dir: data/rcist/r1/raw/hbn
+    suffixes:
+    - .set
+    selection_seed: 57
+    max_files: 16
+- name: tuh_tueg
+  dataset_id: tuh_tueg
+  enabled: false
+  kind: mne
+  paths:
+  - /data/eeg/tuh/tueg
+  suffixes:
+  - .edf
+  subject_regex: ^(?P<subject>[^_]+)_s
+  reference_type: average
+  max_files: 64

@@ -226,6 +226,8 @@ class StreamConsumer:
             augment=cfg.build_augment(),
             augment_seed=self.seed if cfg.augment_seed is None else cfg.augment_seed,
             verify=False,
+            block_cache_bytes=cfg.block_cache_bytes,
+            block_cache_capacity=cfg.block_cache_capacity,
         )
 
     def _build_sampler(self, dataset: ShardedEEGDataset) -> DistributedChannelBucketSampler:

@@ -1,0 +1,170 @@
+stream:
+  cache_dir: data/rcist/physionet/cache
+  staging_dir: data/rcist/physionet/staging
+  quota_bytes: 2147483648
+  network_quota_bytes: 1073741824
+  raw_quota_bytes: 268435456
+  disk_reserve_bytes: 2147483648
+  generation_target_hours: 0.1
+  generation_max_bytes: 33554432
+  max_shard_bytes: 16777216
+  validation_first: true
+  val_target_hours: 0.1
+  val_fraction: 0.15
+  max_prefetch_ahead: 1
+  manifest_format: parquet
+  compression: zstd
+  compression_delta: true
+  continue_on_error: false
+  skip_heldout: true
+  subject_budget_hours: 2
+  physical_high_watermark: 0.8
+  physical_low_watermark: 0.65
+  raw_staging_fraction: 0.12
+  constraints:
+    min_channels: 19
+    min_sfreq: 160
+    min_record_seconds: 15
+  preprocess:
+    target_sfreq: 256.0
+    window_seconds: 15.0
+    window_stride_seconds: 15.0
+  heartbeat_interval_seconds: 10
+  starvation:
+    policy: wait
+    poll_seconds: 2
+    producer_heartbeat_timeout: 120
+    progress_timeout_seconds: 1800
+    max_wait_seconds: 3600
+  cycle_budget:
+    max_optimizer_steps: 10
+  sampling:
+    mix_unit: valid_tokens
+    new_data_fraction: 0.3
+    historical_fraction: 0.7
+    exposure_aware: true
+    max_window_exposure: 4
+  eof_policy: train_to_budget
+  backpressure_poll_seconds: 2
+  compression_shuffle: false
+  governance:
+    dataset_dependencies:
+      tuh_tueg:
+        requires_patient_exclusion_for:
+        - tuab
+        - tuev
+  startup_timeout_seconds: 3600
+sources:
+- name: eegmat
+  dataset_id: eegmat
+  kind: mne
+  subject_regex: ^(?P<subject>Subject[0-9]+)_
+  reference_type: unknown
+  acquire:
+    mode: streaming
+    kind: physionet
+    project_path: eegmat/1.0.0
+    suffixes:
+    - .edf
+    mirror_dir: data/rcist/physionet/raw/eegmat
+    selection_seed: 57
+    max_files: 72
+- name: eegmmidb
+  dataset_id: eegmmidb
+  kind: mne
+  subject_regex: ^(?P<subject>S[0-9]+)R
+  reference_type: unknown
+  acquire:
+    mode: streaming
+    kind: physionet
+    project_path: eegmmidb/1.0.0
+    suffixes:
+    - .edf
+    mirror_dir: data/rcist/physionet/raw/eegmmidb
+    selection_seed: 57
+    max_files: 200
+    subjects:
+    - S002
+    - S004
+    - S006
+    - S007
+    - S008
+    - S009
+    - S010
+    - S011
+    - S012
+    - S013
+    - S014
+    - S015
+    - S016
+    - S017
+    - S018
+    - S020
+    - S021
+    - S022
+    - S023
+    - S024
+    - S025
+    - S027
+    - S030
+    - S031
+    - S032
+    - S033
+    - S035
+    - S036
+    - S037
+    - S040
+    - S041
+    - S042
+    - S043
+    - S044
+    - S045
+    - S046
+    - S048
+    - S049
+    - S050
+    - S052
+    - S053
+    - S054
+    - S055
+    - S058
+    - S059
+    - S060
+    - S061
+    - S063
+    - S064
+    - S065
+    - S066
+    - S067
+    - S068
+    - S069
+    - S070
+    - S071
+    - S072
+    - S073
+    - S074
+    - S075
+    - S076
+    - S077
+    - S078
+    - S079
+    - S081
+    - S083
+    - S085
+    - S087
+    - S090
+    - S091
+    - S093
+    - S094
+    - S095
+    - S096
+    - S097
+    - S098
+    - S099
+    - S101
+    - S102
+    - S103
+    - S105
+    - S106
+    - S107
+    - S108

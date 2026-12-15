@@ -1,0 +1,143 @@
+model:
+  model_type: neobert
+  hidden_size: 448
+  num_hidden_layers: 12
+  num_attention_heads: 7
+  intermediate_size: 1792
+  patch_len: 128
+  stem_type: hybrid
+  patch_norm: false
+  rope_min_wavelength: 0.25
+  rope_max_wavelength: 32.0
+  dropout: 0.0
+  qk_norm: true
+  layer_scale_init: 0.1
+  fix_init_weight: true
+  drop_path_rate: 0.0
+  layer_types:
+  - t
+  - s
+  - t
+  - s
+  - t
+  - s
+  - t
+  - s
+  - t
+  - s
+  - t
+  - s
+  use_spd: false
+  use_legendre: false
+  use_query_unification: false
+  num_register_tokens: 0
+objective:
+  depths:
+  - 3
+  - 7
+  - 12
+  predictor_size: 256
+  jepa_weight: 1.0
+  vicreg_weight: 0.0
+  sigreg_weight: 0.05
+  sigreg_temporally_centered: true
+  jepa_loss_type: smooth_l1
+  sadl:
+    diagnostics: false
+    enabled: false
+    weight: 0.01
+    mode: excitation_only
+    space: global
+    seed: 42
+    demand_alpha: 0.5
+    gamma: 1.0
+    rho: 0.001
+    source_depth: 7
+    endpoint_depth: 12
+    max_stat_samples: 1024
+  momentum: 0.996
+  final_momentum: 0.9999
+  momentum_schedule: cosine
+  online_noise_sd: 0.0
+  online_offset_sd: 0.0
+  use_cfm: false
+  use_decoder: false
+  use_dict: false
+  dict_weight: 0.0
+  use_contrastive: false
+  use_subject: false
+  use_quantile: false
+  use_fft: false
+  summary_weight: 0.0
+  visible_weight: 0.0
+masking:
+  span_choices:
+  - 3
+  - 4
+  - 5
+  span_prob: 1.0
+  channel_prob: 0.0
+  bilateral_prob: 0.0
+  spatial_prob: 0.0
+  spatial_radius: 0.06
+  channel_consistent: true
+  context_channels: 0
+schedule:
+  start_ratio: 0.5
+  end_ratio: 0.5
+  start_channel_ratio: 0.4
+  end_channel_ratio: 0.4
+optimizer:
+  lr: 0.0003
+  betas:
+  - 0.9
+  - 0.95
+  eps: 1.0e-08
+  weight_decay: 0.05
+scheduler:
+  decay: cosine
+  warmup_steps: 10
+  decay_steps: 100
+  final_ratio: 0.1
+trainer:
+  max_steps: 100
+  gradient_accumulation_steps: 2
+  grad_clip: 1.0
+  mixed_precision: bf16
+  log_interval: 5
+  eval_interval: 20
+  eval_max_batches: 4
+  save_steps: 25
+  seed: 42
+  output_dir: logs/musa-smoke/zero2
+  max_checkpoints: 3
+  verbose: true
+  log_with: tensorboard
+data:
+  corpus_dir: data/eeg_corpus_v1
+  patch_samples: 128
+  patch_stride: 128
+  normalization: robust
+  clamp: 10.0
+  asinh: false
+  bucket_batch_sizes:
+    '0': 4
+    '1': 4
+    '2': 4
+    '3': 4
+  val_batch_size: 2
+  max_hours_per_subject: 2.0
+  dataset_alpha: 0.6
+  subject_alpha: 0.6
+  bucket_token_repeat: 1.0
+  drop_last: true
+  num_workers: 2
+  prefetch_factor: 2
+  verify_manifest: true
+  augment:
+    coord_jitter_std: 0.002
+    channel_dropout: 0.1
+    scale_jitter: 0.1
+    sign_flip_prob: 0.0
+  block_cache_bytes: 536870912
+  block_cache_capacity: 256
