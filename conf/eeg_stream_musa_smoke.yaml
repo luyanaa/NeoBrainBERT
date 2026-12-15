@@ -1,0 +1,68 @@
+# Offline synthetic streaming smoke: zero network dependency.
+# Terminal A: python -m neobert.eeg.producer --config conf/eeg_stream_musa_smoke.yaml --verbose
+# Terminal B: accelerate launch ... scripts/train_musa.py --config conf/eeg_musa_smoke.yaml \
+#             --stream-config conf/eeg_stream_musa_smoke.yaml
+# NOTE: max_window_exposure=16 exists ONLY so the tiny synthetic corpus can
+# supply enough optimizer steps for system testing; do NOT carry into 057.
+sources:
+  - name: syn19
+    kind: synthetic
+    dataset_id: syn19
+    n_subjects: 16
+    n_channels: 19
+    duration_sec: 300
+    sessions_per_subject: 1
+    seed: 7
+  - name: syn64
+    kind: synthetic
+    dataset_id: syn64
+    n_subjects: 16
+    n_channels: 64
+    duration_sec: 300
+    sessions_per_subject: 1
+    seed: 8
+
+stream:
+  cache_dir: data/musa-smoke/cache
+  staging_dir: data/musa-smoke/staging
+
+  quota_bytes: 2147483648
+  disk_reserve_bytes: 2147483648
+  generation_max_bytes: 268435456
+  max_shard_bytes: 33554432
+
+  generation_target_hours: 0.25
+  val_target_hours: 0.1
+  val_fraction: 0.2
+  validation_first: true
+
+  max_prefetch_ahead: 1
+  backpressure_poll_seconds: 1
+  startup_timeout_seconds: 300
+
+  manifest_format: parquet
+  compression: zstd
+  compression_delta: true
+  continue_on_error: false
+
+  preprocess:
+    target_sfreq: 256
+    window_seconds: 15
+    window_stride_seconds: 15
+
+  starvation:
+    policy: wait
+    poll_seconds: 1
+    max_wait_seconds: 300
+
+  cycle_budget:
+    max_optimizer_steps: 10
+
+  sampling:
+    mix_unit: valid_tokens
+    new_data_fraction: 0.3
+    historical_fraction: 0.7
+    exposure_aware: true
+    max_window_exposure: 16
+
+  eof_policy: train_to_budget
