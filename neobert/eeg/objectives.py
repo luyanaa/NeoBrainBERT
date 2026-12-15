@@ -331,6 +331,12 @@ class EEGPretrainObjective(nn.Module):
         sadl_warmup_steps: int = 0,
         sadl_endpoint_depth: Optional[int] = None,
         sadl_space: str = "global",
+        # Teacher forward precision.  "fp32" (default, byte-compatible legacy
+        # path) disables autocast so every teacher GEMM runs in fp32; "bf16"
+        # keeps autocast enabled inside the no-grad target forward so GEMM /
+        # conv ops execute in bf16 while norm reductions, FFT and the loss
+        # path stay fp32.  EMA weight storage and updates are unaffected.
+        teacher_forward_precision: str = "fp32",
         sadl_seed: int = 42,
     ):
         super().__init__()
@@ -355,6 +361,10 @@ class EEGPretrainObjective(nn.Module):
             raise ValueError("momentum_schedule must be 'cosine' or 'linear'")
         if teacher_mode not in ("ema", "frozen"):
             raise ValueError("teacher_mode must be 'ema' or 'frozen'")
+        if teacher_forward_precision not in ("fp32", "bf16"):
+            raise ValueError(
+                "teacher_forward_precision must be 'fp32' or 'bf16'"
+            )
         if summary_views < 0:
             raise ValueError("summary_views must be >= 0")
         if not 0.0 < summary_view_keep <= 1.0:
@@ -498,6 +508,7 @@ class EEGPretrainObjective(nn.Module):
         self.summary_view_keep = float(summary_view_keep)
         self.jepa_loss_type = str(jepa_loss_type)
         self.teacher_mode = str(teacher_mode)
+        self.teacher_forward_precision = str(teacher_forward_precision)
         self.compute_diagnostics = bool(compute_diagnostics)
 
         self.jepa_weight = float(jepa_weight)
@@ -1025,7 +1036,8 @@ class EEGPretrainObjective(nn.Module):
             )
         )
         with torch.no_grad(), torch.autocast(
-            device_type=tokens.device.type, enabled=False
+            device_type=tokens.device.type,
+            enabled=(self.teacher_forward_precision == "bf16"),
         ):
             target_tokens = self._augment_target(
                 target_raw_tokens.float(), valid, grid
@@ -1392,7 +1404,8 @@ class EEGPretrainObjective(nn.Module):
             )
             coords2 = coords2.reshape(batch_size, num_tokens, 4)
             with torch.no_grad(), torch.autocast(
-                device_type=tokens.device.type, enabled=False
+                device_type=tokens.device.type,
+                enabled=(self.teacher_forward_precision == "bf16"),
             ):
                 target_tokens2 = self._augment_target(
                     tokens2.float(), valid, grid
