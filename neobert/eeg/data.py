@@ -174,6 +174,15 @@ def _canonical_name(name: str) -> Optional[str]:
         if upper.startswith(prefix):
             name = name[len(prefix) :].strip()
             break
+    for suffix in ("-REF", "-AVG", "-LE", "-RE", "-M1", "-M2"):
+        if upper.endswith(suffix):
+            name = name[: -len(suffix)].strip(" -")
+            break
+    # MNE pads EDF channel labels with trailing dots ("C3..", "Fc5."): no
+    # 10-20/10-10/10-05 electrode name contains a dot, so stripping them is
+    # collision-free.  Runs after suffix stripping because "Fp1.-REF" exposes
+    # its dot only once "-REF" is gone.
+    name = name.rstrip(".")
     upper = name.upper()
     for suffix in ("-REF", "-AVG", "-LE", "-RE", "-M1", "-M2"):
         if upper.endswith(suffix):
