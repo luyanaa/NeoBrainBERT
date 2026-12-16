@@ -63,6 +63,26 @@ def _patch_torch_musa_streams() -> bool:
     return True
 
 
+def _torch_musa_available() -> bool:
+    musa = getattr(torch, "musa", None)
+    return musa is not None and bool(musa.is_available())
+
+
+def compile_rope_ops() -> int:
+    """Compile the pure RoPE helpers; safe on MUSA.
+
+    Rebinds the module-level ``apply_rotary`` lookup used by the attention
+    blocks.  Module tree, parameters and ``state_dict`` keys are untouched,
+    so checkpoints, ZeRO sharding and EMA deepcopies are unaffected.
+    Returns the number of compiled helpers.
+    """
+    from . import block as block_module
+    from .rope import apply_rotary
+
+    block_module.apply_rotary = torch.compile(apply_rotary)
+    return 1
+
+
 def compile_encoder_blocks(model: torch.nn.Module) -> int:
     """Compile the forward of every encoder block in place.
 
@@ -1256,16 +1276,30 @@ def build_trainer(
     schedule = MaskSchedule(**_as_dict(_get(cfg, "schedule")))
 
     trainer_cfg = _as_dict(_get(cfg, "trainer"))
-    # Block-level torch.compile (opt-in).  Applied after the EMA deepcopy so
-    # both the online trunk and the frozen teacher get compiled; dynamo
-    # shares compiled code across the 12 blocks, so per-shape compile cost is
-    # paid roughly once per bucket geometry, not once per layer.
+    # Opt-in torch.compile switches.  Block-level compile is unsafe on MUSA:
+    # inductor fuses qk-norm/RoPE backward into a kernel that raises illegal
+    # memory access for fresh bucket shapes (see compile_rope_ops for the
+    # supported subset).
     compile_encoder = bool(trainer_cfg.get("compile_encoder", False))
-    if compile_encoder:
+    compile_rope = bool(trainer_cfg.get("compile_rope", False))
+    if compile_encoder and _torch_musa_available():
+        raise ValueError(
+            "trainer.compile_encoder (block-level torch.compile) is disabled "
+            "on MUSA: inductor generates illegal-memory-access kernels for "
+            "fresh encoder shapes. Use trainer.compile_rope=true instead."
+        )
+    if compile_encoder or compile_rope:
         # Patch whenever torch_musa is importable: the model is still on CPU
         # at construction time, so gating on the parameter device would never
         # fire on the MUSA trainer path.
         _patch_torch_musa_streams()
+    if compile_rope:
+        compiled_rope = compile_rope_ops()
+        if compiled_rope == 0:
+            raise ValueError(
+                "trainer.compile_rope is set but no RoPE helper was compiled"
+            )
+    if compile_encoder:
         # Each layer's bound forward is wrapped separately while sharing the
         # TransformerBlock.forward code object, and guards specialize on the
         # layer instance (attention type/dilation/shift) plus bucket shape.
