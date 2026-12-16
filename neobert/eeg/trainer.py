@@ -1262,9 +1262,10 @@ def build_trainer(
     # paid roughly once per bucket geometry, not once per layer.
     compile_encoder = bool(trainer_cfg.get("compile_encoder", False))
     if compile_encoder:
-        device_type = next(model.parameters()).device.type
-        if device_type == "musa":
-            _patch_torch_musa_streams()
+        # Patch whenever torch_musa is importable: the model is still on CPU
+        # at construction time, so gating on the parameter device would never
+        # fire on the MUSA trainer path.
+        _patch_torch_musa_streams()
         compiled = compile_encoder_blocks(objective.trunk)
         compiled += compile_encoder_blocks(objective.target.module)
         if compiled == 0:
