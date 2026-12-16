@@ -1273,18 +1273,14 @@ def build_trainer(
         # compiling mid-stack after a couple of bucket shapes and silently run
         # the rest eagerly; raise both per-frame and accumulated limits for
         # this opt-in path.
-        import torch._dynamo
+        import torch._dynamo as _dynamo
 
-        limit = getattr(torch._dynamo.config, "recompile_limit", None)
+        limit = getattr(_dynamo.config, "recompile_limit", None)
         if limit is not None:
-            torch._dynamo.config.recompile_limit = max(int(limit), 64)
-        accumulated = getattr(
-            torch._dynamo.config, "accumulated_recompile_limit", None
-        )
+            _dynamo.config.recompile_limit = max(int(limit), 64)
+        accumulated = getattr(_dynamo.config, "accumulated_recompile_limit", None)
         if accumulated is not None:
-            torch._dynamo.config.accumulated_recompile_limit = max(
-                int(accumulated), 1024
-            )
+            _dynamo.config.accumulated_recompile_limit = max(int(accumulated), 1024)
         compiled = compile_encoder_blocks(objective.trunk)
         compiled += compile_encoder_blocks(objective.target.module)
         if compiled == 0:
