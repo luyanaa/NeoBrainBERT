@@ -1266,6 +1266,25 @@ def build_trainer(
         # at construction time, so gating on the parameter device would never
         # fire on the MUSA trainer path.
         _patch_torch_musa_streams()
+        # Each layer's bound forward is wrapped separately while sharing the
+        # TransformerBlock.forward code object, and guards specialize on the
+        # layer instance (attention type/dilation/shift) plus bucket shape.
+        # The default per-frame recompile_limit of 8 makes Dynamo stop
+        # compiling mid-stack after a couple of bucket shapes and silently run
+        # the rest eagerly; raise both per-frame and accumulated limits for
+        # this opt-in path.
+        import torch._dynamo
+
+        limit = getattr(torch._dynamo.config, "recompile_limit", None)
+        if limit is not None:
+            torch._dynamo.config.recompile_limit = max(int(limit), 64)
+        accumulated = getattr(
+            torch._dynamo.config, "accumulated_recompile_limit", None
+        )
+        if accumulated is not None:
+            torch._dynamo.config.accumulated_recompile_limit = max(
+                int(accumulated), 1024
+            )
         compiled = compile_encoder_blocks(objective.trunk)
         compiled += compile_encoder_blocks(objective.target.module)
         if compiled == 0:
