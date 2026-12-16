@@ -15,8 +15,9 @@ opt-in ablations; no Mamba/SSM backbone is used.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from typing import Optional, Sequence, Tuple
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Dict, Optional, Sequence, Tuple
 
 import torch
 from torch import nn
@@ -26,6 +27,14 @@ from .block import HybridStack, RMSNorm, _sdpa
 from .stem import PatchStem
 
 __all__ = ["EEGModelConfig", "EEGNeoBERT", "LUNAEGNeoBERT"]
+
+_OPTIMIZATION_DEFAULTS: Dict[str, bool] = {
+    "sparse_stem": True,
+    "sparse_spatial_attention": True,
+    "sparse_temporal_attention": True,
+    "fused_swiglu": True,
+    "native_rmsnorm": True,
+}
 
 
 @dataclass
@@ -76,6 +85,10 @@ class EEGModelConfig:
     # LUNA-style learned-query channel unification in spatial blocks.
     use_query_unification: bool = False
     num_queries: int = 8
+    # Exact-equivalence optimization switches (nested under model.optimization
+    # in YAML); defaults preserve the optimized path, set to false for the
+    # dense reference implementation.
+    optimization: Dict[str, bool] = field(default_factory=dict)
 
     def __post_init__(self):
         if self.hidden_size % self.num_attention_heads != 0:
@@ -136,6 +149,24 @@ class EEGModelConfig:
             k < 1 or k % 2 == 0 for k in self.stem_conv_kernels
         ):
             raise ValueError("stem_conv_kernels must contain positive odd integers")
+        if self.optimization is None:
+            self.optimization = {}
+        if not isinstance(self.optimization, Mapping):
+            raise ValueError("optimization must be a mapping of flag -> bool")
+        unknown = sorted(set(self.optimization) - set(_OPTIMIZATION_DEFAULTS))
+        if unknown:
+            raise ValueError(
+                f"unknown model.optimization flags {unknown}; supported "
+                f"flags are {sorted(_OPTIMIZATION_DEFAULTS)}"
+            )
+        self.optimization = {
+            str(key): bool(value) for key, value in self.optimization.items()
+        }
+
+    def optimization_flags(self) -> Dict[str, bool]:
+        flags = dict(_OPTIMIZATION_DEFAULTS)
+        flags.update(self.optimization)
+        return flags
 
     @classmethod
     def channel_independent(cls, num_hidden_layers: int = 12, **kwargs) -> "EEGModelConfig":
@@ -179,6 +210,8 @@ class EEGNeoBERT(nn.Module):
             if config.num_register_tokens > 0
             else None
         )
+        flags = config.optimization_flags()
+        self.sparse_stem = flags["sparse_stem"]
         self.encoder = HybridStack(
             layer_types=config.layer_types,
             hidden_size=config.hidden_size,
@@ -200,8 +233,20 @@ class EEGNeoBERT(nn.Module):
             legendre_degree=config.legendre_degree,
             use_query_unification=config.use_query_unification,
             num_queries=config.num_queries,
+            sparse_spatial_attention=flags["sparse_spatial_attention"],
+            sparse_temporal_attention=flags["sparse_temporal_attention"],
+            fused_swiglu=flags["fused_swiglu"],
+            native_rmsnorm=flags["native_rmsnorm"],
         )
-        self.norm = RMSNorm(config.hidden_size, config.norm_eps)
+        self.norm = RMSNorm(
+            config.hidden_size,
+            config.norm_eps,
+            use_native=flags["native_rmsnorm"],
+        )
+        if not flags["native_rmsnorm"]:
+            for module in self.modules():
+                if isinstance(module, RMSNorm):
+                    module.use_native = False
         self.apply(self._init_weights)
         nn.init.normal_(self.mask_token, std=0.02)
         if self.register_tokens is not None:
@@ -315,7 +360,7 @@ class EEGNeoBERT(nn.Module):
         tokens = tokens.masked_fill(~support.unsqueeze(-1), 0.0)
         if (
             mask is not None
-            and getattr(self, "sparse_stem", True)
+            and self.sparse_stem
             and self.stem.spd is None
             and self.stem.dropout.p == 0.0
         ):
@@ -532,6 +577,7 @@ class LUNAEGNeoBERT(nn.Module):
             qk_norm=config.qk_norm,
             norm_eps=config.norm_eps,
         )
+        flags = config.optimization_flags()
         # Latent trunk runs strictly on (B, T, Q, H); electrode-specific
         # Legendre/QueryUnification options are disabled inside the latent stack.
         self.encoder = HybridStack(
@@ -553,8 +599,16 @@ class LUNAEGNeoBERT(nn.Module):
             temporal_shifts=config.temporal_shifts,
             use_legendre=False,
             use_query_unification=False,
+            sparse_spatial_attention=flags["sparse_spatial_attention"],
+            sparse_temporal_attention=flags["sparse_temporal_attention"],
+            fused_swiglu=flags["fused_swiglu"],
+            native_rmsnorm=flags["native_rmsnorm"],
         )
-        self.norm = RMSNorm(config.hidden_size, config.norm_eps)
+        self.norm = RMSNorm(
+            config.hidden_size,
+            config.norm_eps,
+            use_native=flags["native_rmsnorm"],
+        )
         self.channel_decoder = _CrossAttention(
             hidden_size=config.hidden_size,
             num_heads=config.num_attention_heads,
@@ -562,6 +616,10 @@ class LUNAEGNeoBERT(nn.Module):
             qk_norm=config.qk_norm,
             norm_eps=config.norm_eps,
         )
+        if not flags["native_rmsnorm"]:
+            for module in self.modules():
+                if isinstance(module, RMSNorm):
+                    module.use_native = False
         self.apply(EEGNeoBERT._init_weights)
         nn.init.normal_(self.latent_queries, std=0.02)
         nn.init.normal_(self.latent_mask_token, std=0.02)

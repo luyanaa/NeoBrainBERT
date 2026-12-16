@@ -69,13 +69,22 @@ class LayerScale(nn.Module):
 class RMSNorm(nn.Module):
     """Pre-norm RMSNorm computed in fp32, returned in the input dtype."""
 
-    def __init__(self, dim: int, eps: float = 1e-5):
+    def __init__(
+        self, dim: int, eps: float = 1e-5, use_native: bool = True
+    ):
         super().__init__()
         self.eps = float(eps)
+        self.use_native = bool(use_native)
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         dtype = x.dtype
+        if not self.use_native:
+            y = x.float()
+            y = y * torch.rsqrt(
+                y.pow(2).mean(dim=-1, keepdim=True) + self.eps
+            )
+            return (y * self.weight.float()).to(dtype)
         return F.rms_norm(
             x.float(), (x.shape[-1],), self.weight.float(), self.eps
         ).to(dtype)
@@ -84,13 +93,21 @@ class RMSNorm(nn.Module):
 class SwiGLU(nn.Module):
     """Bias-free SwiGLU feed-forward."""
 
-    def __init__(self, hidden_size: int, intermediate_size: int):
+    def __init__(
+        self,
+        hidden_size: int,
+        intermediate_size: int,
+        fused: bool = True,
+    ):
         super().__init__()
+        self.fused = bool(fused)
         self.gate = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.up = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.down = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not self.fused:
+            return self.down(F.silu(self.gate(x)) * self.up(x))
         # One GEMM for gate+up instead of two; rows are independent so this is
         # bitwise equivalent to the separate projections.
         weights = torch.cat((self.gate.weight, self.up.weight), dim=0)
@@ -212,12 +229,14 @@ class SpatialAttention(nn.Module):
         qk_norm: bool = False,
         use_legendre: bool = False,
         legendre_degree: int = 4,
+        sparse_frames: bool = True,
     ):
         super().__init__()
         if hidden_size % num_heads != 0:
             raise ValueError("hidden_size must be divisible by num_heads")
         self.num_heads = num_heads
         self.head_dim = hidden_size // num_heads
+        self.sparse_frames = bool(sparse_frames)
         self.qkv = nn.Linear(hidden_size, 3 * hidden_size, bias=False)
         self.wo = nn.Linear(hidden_size, hidden_size, bias=False)
         # QK-norm, following LaBraM (modeling_finetune.py:86-89).
@@ -294,16 +313,15 @@ class SpatialAttention(nn.Module):
         coords_flat = coords.reshape(frames, channels, 4)
         raw_mask = key_valid.reshape(frames, channels)
         # Fully masked frames receive a zero output through the has_valid
-        # gate.  With dropout disabled, skipping their SDPA/projection is
-        # bitwise identical and removes ~half the spatial attention work
-        # under full-channel temporal masking.
-        if self.attn_dropout == 0.0:
+        # gate.  With dropout disabled a partial frame mask can skip their
+        # SDPA/projection and is bitwise identical; all-empty falls through to
+        # the dense path so every parameter stays in the autograd graph for
+        # DDP/ZeRO reduction (zero gradients, never "unused parameters").
+        if self.sparse_frames and self.attn_dropout == 0.0:
             frame_valid = raw_mask.any(dim=-1)
             indices = torch.nonzero(frame_valid, as_tuple=False).squeeze(1)
             n_valid = int(indices.numel())
-            if n_valid == 0:
-                return x.new_zeros(x.shape)
-            if n_valid != frames:
+            if 0 < n_valid < frames:
                 selected = self._run_frames(
                     x_flat.index_select(0, indices),
                     coords_flat.index_select(0, indices),
@@ -332,6 +350,7 @@ class TemporalAttention(nn.Module):
         window: int = 0,
         dilation: int = 1,
         shift: int = 0,
+        sparse_frames: bool = True,
     ):
         super().__init__()
         if hidden_size % num_heads != 0:
@@ -342,6 +361,7 @@ class TemporalAttention(nn.Module):
             raise ValueError("dilation must be >= 1")
         self.num_heads = num_heads
         self.head_dim = hidden_size // num_heads
+        self.sparse_frames = bool(sparse_frames)
         self.window = int(window)
         self.dilation = int(dilation)
         self.shift = int(shift)
@@ -437,13 +457,14 @@ class TemporalAttention(nn.Module):
         sequence = x.permute(0, 2, 1, 3).reshape(rows, times, hidden)
         coords_bc = coords.permute(0, 2, 1, 3).reshape(rows, times, 4)
         raw_mask = key_valid.permute(0, 2, 1).reshape(rows, times)
-        if self.attn_dropout == 0.0:
+        # Partial valid-row masks can skip the zero-output rows; all-empty
+        # falls through to the dense path to keep every parameter in the
+        # autograd graph (DDP/ZeRO unused-parameter safety).
+        if self.sparse_frames and self.attn_dropout == 0.0:
             row_valid = raw_mask.any(dim=-1)
             indices = torch.nonzero(row_valid, as_tuple=False).squeeze(1)
             n_valid = int(indices.numel())
-            if n_valid == 0:
-                return x.new_zeros(x.shape)
-            if n_valid != rows:
+            if 0 < n_valid < rows:
                 selected = self._run_rows(
                     sequence.index_select(0, indices),
                     coords_bc.index_select(0, indices),
@@ -910,6 +931,10 @@ class TransformerBlock(nn.Module):
         legendre_degree: int = 4,
         use_query_unification: bool = False,
         num_queries: int = 8,
+        sparse_spatial_attention: bool = True,
+        sparse_temporal_attention: bool = True,
+        fused_swiglu: bool = True,
+        native_rmsnorm: bool = True,
     ):
         super().__init__()
         if kind not in ("s", "t", "f", "h", "o"):
@@ -945,7 +970,10 @@ class TransformerBlock(nn.Module):
         )
         if kind == "t":
             attention_kwargs.update(
-                window=window, dilation=dilation, shift=shift
+                window=window,
+                dilation=dilation,
+                shift=shift,
+                sparse_frames=sparse_temporal_attention,
             )
         elif kind == "s":
             if use_query_unification:
@@ -961,6 +989,7 @@ class TransformerBlock(nn.Module):
                 attention_kwargs.update(
                     use_legendre=use_legendre,
                     legendre_degree=legendre_degree,
+                    sparse_frames=sparse_spatial_attention,
                 )
         elif kind == "h":
             attention_kwargs = dict(
@@ -979,9 +1008,19 @@ class TransformerBlock(nn.Module):
                 max_wavelength=max_wavelength,
             )
         self.attn = attention(**attention_kwargs)
-        self.norm_attn = RMSNorm(hidden_size, norm_eps)
-        self.norm_ffn = RMSNorm(hidden_size, norm_eps)
-        self.ffn = SwiGLU(hidden_size, intermediate_size)
+        self.norm_attn = RMSNorm(
+            hidden_size, norm_eps, use_native=native_rmsnorm
+        )
+        self.norm_ffn = RMSNorm(
+            hidden_size, norm_eps, use_native=native_rmsnorm
+        )
+        self.ffn = SwiGLU(
+            hidden_size, intermediate_size, fused=fused_swiglu
+        )
+        if not native_rmsnorm:
+            for module in self.attn.modules():
+                if isinstance(module, RMSNorm):
+                    module.use_native = False
         self.attn_dropout = nn.Dropout(dropout)
         self.ffn_dropout = nn.Dropout(dropout)
         # LayerScale / DropPath from LaBraM (modeling_finetune.py:172-210).
@@ -1002,7 +1041,9 @@ class TransformerBlock(nn.Module):
         if conv_kernel > 0:
             if conv_kernel % 2 == 0:
                 raise ValueError("conv_kernel must be odd")
-            self.norm_conv = RMSNorm(hidden_size, norm_eps)
+            self.norm_conv = RMSNorm(
+                hidden_size, norm_eps, use_native=native_rmsnorm
+            )
             self.conv = nn.Conv1d(
                 hidden_size,
                 hidden_size,
@@ -1079,6 +1120,10 @@ class HybridStack(nn.Module):
         legendre_degree: int = 4,
         use_query_unification: bool = False,
         num_queries: int = 8,
+        sparse_spatial_attention: bool = True,
+        sparse_temporal_attention: bool = True,
+        fused_swiglu: bool = True,
+        native_rmsnorm: bool = True,
     ):
         super().__init__()
         if not layer_types:
@@ -1128,6 +1173,10 @@ class HybridStack(nn.Module):
                     legendre_degree=legendre_degree,
                     use_query_unification=use_query_unification,
                     num_queries=num_queries,
+                    sparse_spatial_attention=sparse_spatial_attention,
+                    sparse_temporal_attention=sparse_temporal_attention,
+                    fused_swiglu=fused_swiglu,
+                    native_rmsnorm=native_rmsnorm,
                 )
             )
         self.layers = nn.ModuleList(layers)

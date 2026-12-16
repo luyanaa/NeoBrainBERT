@@ -38,6 +38,14 @@ model:
   use_query_unification: false
   num_register_tokens: 0
 
+  # Exact-equivalence optimizations (set false for the dense reference path).
+  optimization:
+    sparse_stem: true
+    sparse_spatial_attention: true
+    sparse_temporal_attention: true
+    fused_swiglu: true
+    native_rmsnorm: true
+
 objective:
   depths: [3, 7, 12]
   predictor_size: 256
@@ -133,6 +141,11 @@ trainer:
   save_steps: 2000
   seed: 42
   output_dir: logs/eeg_anchor
+  # EMA master gathering: batched single all-reduce vs official per-parameter
+  # path (dense reference). Never silently update EMA from bf16 working copies.
+  optimization:
+    batched_ema_gather: true
+    allow_bf16_ema_fallback: false
 
 data:
   corpus_dir: data/eeg_corpus_v1

@@ -17,12 +17,221 @@ from __future__ import annotations
 
 import copy
 import math
-from typing import Iterable, Optional
+from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 import torch
 from torch import nn
 
-__all__ = ["EMATarget"]
+__all__ = ["EMATarget", "gather_fp32_master_params"]
+
+
+def _dist_ready() -> bool:
+    return (
+        torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    )
+
+
+def _all_ranks_true(value: bool, device: torch.device, group=None) -> bool:
+    """Synchronized AND across the default process group (no rank-local exits)."""
+    if not _dist_ready():
+        return bool(value)
+    flag = torch.tensor(
+        1 if value else 0, dtype=torch.int32, device=device
+    )
+    torch.distributed.all_reduce(
+        flag, op=torch.distributed.ReduceOp.SUM, group=group
+    )
+    return int(flag.item()) == torch.distributed.get_world_size(group)
+
+
+def _validate_owner_ranges(metas, numels) -> bool:
+    """Every element of each parameter must be owned by exactly one rank."""
+    nparams = len(numels)
+    for index in range(nparams):
+        intervals = []
+        for row in metas:
+            has, start, numel = int(row[3 * index]), int(
+                row[3 * index + 1]
+            ), int(row[3 * index + 2])
+            if has:
+                if numel <= 0 or start < 0:
+                    return False
+                intervals.append((start, numel))
+        intervals.sort()
+        cursor = 0
+        for start, numel in intervals:
+            if start != cursor:
+                return False
+            cursor += numel
+        if cursor != numels[index]:
+            return False
+    return True
+
+
+def _owner_coverage_ok(
+    parameters: Sequence[nn.Parameter],
+    ranges: Sequence,
+    device: torch.device,
+    group,
+) -> bool:
+    nparams = len(parameters)
+    numels = [int(p.numel()) for p in parameters]
+    if not _dist_ready():
+        local = []
+        for has, start, numel in ranges:
+            local.extend((has, start, numel))
+        return _validate_owner_ranges([local], numels)
+    local = torch.zeros((nparams, 3), dtype=torch.int64, device=device)
+    for index, (has, start, numel) in enumerate(ranges):
+        if has:
+            local[index, 0] = 1
+            local[index, 1] = int(start)
+            local[index, 2] = int(numel)
+    world = torch.distributed.get_world_size(group)
+    gathered = [torch.empty_like(local) for _ in range(world)]
+    torch.distributed.all_gather(gathered, local, group=group)
+    metas = []
+    for tensor in gathered:
+        metas.append(tensor.reshape(-1).cpu().tolist())
+    return _validate_owner_ranges(metas, numels)
+
+
+def gather_fp32_master_params(
+    parameters: Iterable[nn.Parameter],
+    *,
+    batched: bool = True,
+    safe_get_full_fp32_param: Optional[Callable] = None,
+    layout_cache: Optional[Dict] = None,
+    module_key: Optional[object] = None,
+) -> Optional[List[torch.Tensor]]:
+    """Gather fp32 master parameters under DeepSpeed ZeRO-1/2.
+
+    ``batched=True`` writes each rank's local master fragments into one flat
+    fp32 buffer, runs a single SUM all-reduce, and returns zero-copy views in
+    parameter order.  All ranks agree on fast path vs legacy per-parameter
+    fallback before any collective; a rank with no local fragments still
+    contributes an all-zero buffer.  ``None`` means no fp32 source was
+    available (the caller decides fail-closed vs explicit bf16 fallback).
+    """
+    parameters = list(parameters)
+    if not parameters:
+        return []
+    device = parameters[0].device
+    dist_ready = _dist_ready()
+    if batched:
+        local_ok = dist_ready
+        dp_group = None
+        ranges = []
+        local_fragments = []
+        offsets = []
+        total = 0
+        if local_ok:
+            groups = {}
+            for index, parameter in enumerate(parameters):
+                offsets.append(total)
+                total += int(parameter.numel())
+                group = getattr(parameter, "_dp_group", None)
+                if (
+                    hasattr(parameter, "ds_id")
+                    or not parameter.requires_grad
+                    or group is None
+                ):
+                    local_ok = False
+                    break
+                groups[id(group)] = group
+                mapping = getattr(parameter, "_hp_mapping", None)
+                if mapping is None:
+                    ranges.append((0, 0, 0))
+                    continue
+                address = getattr(mapping, "lp_fragment_address", None)
+                get_fragment = getattr(mapping, "get_hp_fragment", None)
+                if address is None or get_fragment is None:
+                    local_ok = False
+                    break
+                try:
+                    start = int(address.start)
+                    numel = int(address.numel)
+                    fragment = get_fragment()
+                except Exception:
+                    local_ok = False
+                    break
+                if (
+                    fragment is None
+                    or start < 0
+                    or numel <= 0
+                    or start + numel > int(parameter.numel())
+                    or fragment.numel() < numel
+                ):
+                    local_ok = False
+                    break
+                ranges.append((1, start, numel))
+                local_fragments.append((index, start, numel, fragment))
+            if local_ok:
+                if len(groups) != 1:
+                    local_ok = False
+                else:
+                    dp_group = next(iter(groups.values()))
+                    if dist_ready and (
+                        torch.distributed.get_world_size(dp_group)
+                        != torch.distributed.get_world_size()
+                    ):
+                        local_ok = False
+        if local_ok:
+            all_ok = _all_ranks_true(True, device)
+        elif dist_ready:
+            all_ok = _all_ranks_true(False, device)
+        else:
+            all_ok = False
+        if all_ok:
+            coverage_ok = None
+            if layout_cache is not None:
+                cache_key = module_key if module_key is not None else id(parameters)
+                coverage_ok = layout_cache.get(cache_key)
+            if coverage_ok is None:
+                coverage_ok = _owner_coverage_ok(
+                    parameters, ranges, device, dp_group
+                )
+                if layout_cache is not None:
+                    layout_cache[
+                        module_key if module_key is not None else id(parameters)
+                    ] = bool(coverage_ok)
+            if coverage_ok:
+                flat = torch.zeros(
+                    total, dtype=torch.float32, device=device
+                )
+                for index, start, numel, fragment in local_fragments:
+                    base = offsets[index] + start
+                    flat[base : base + numel].copy_(
+                        fragment.reshape(-1)[:numel]
+                    )
+                torch.distributed.all_reduce(
+                    flat, op=torch.distributed.ReduceOp.SUM, group=dp_group
+                )
+                views = []
+                offset = 0
+                for parameter in parameters:
+                    n = int(parameter.numel())
+                    views.append(
+                        flat[offset : offset + n].view_as(parameter)
+                    )
+                    offset += n
+                return views
+
+    if safe_get_full_fp32_param is None:
+        return None
+    gathered = []
+    any_missing = False
+    for parameter in parameters:
+        result = safe_get_full_fp32_param(parameter)
+        if result is None:
+            any_missing = True
+        gathered.append(result)
+    if any_missing:
+        if dist_ready and _all_ranks_true(not any_missing, device):
+            return gathered
+        return None
+    return gathered
 
 
 class EMATarget(nn.Module):

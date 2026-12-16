@@ -31,6 +31,7 @@ from .model import EEGModelConfig, EEGNeoBERT, LUNAEGNeoBERT
 from .objectives import EEGBatch, EEGPretrainObjective
 from .cache import GenerationStarvationError
 from .exposure import ExposureTracker, load_sidecar, merge_fragments, summarize
+from .ema import gather_fp32_master_params
 from . import checkpoint
 from .streaming import StreamEOF
 
@@ -134,6 +135,9 @@ def config_fingerprint(cfg: Any) -> str:
     try:
         sections["seed"] = int(dict(_get(cfg, "trainer")).get("seed", 0))
         sections["accumulation"] = int(dict(_get(cfg, "trainer")).get("gradient_accumulation_steps", 1))
+        trainer_opt = dict(_get(cfg, "trainer")).get("optimization")
+        if trainer_opt is not None:
+            sections["trainer_optimization"] = _plain(trainer_opt)
     except (KeyError, AttributeError, TypeError):
         pass
     blob = json.dumps(sections, sort_keys=True, separators=(",", ":"))
@@ -178,6 +182,8 @@ class EEGTrainer:
         exposure_limits: Optional[Mapping[str, Any]] = None,
         config_fingerprint: Optional[str] = None,
         resume_ignore_fingerprint: bool = False,
+        batched_ema_gather: bool = True,
+        allow_bf16_ema_fallback: bool = False,
     ):
         if max_steps < 1:
             raise ValueError("max_steps must be >= 1")
@@ -237,6 +243,9 @@ class EEGTrainer:
         # the base_lr stored by the scheduler.
         self.head_lr_scale = float(head_lr_scale)
         self.head_group_indices = tuple(head_group_indices or ())
+        self.batched_ema_gather = bool(batched_ema_gather)
+        self.allow_bf16_ema_fallback = bool(allow_bf16_ema_fallback)
+        self._ema_gather_layout_cache: Dict[int, bool] = {}
         # Accelerate 1.1 rejects mixed_precision='fp16' on MPS.  Keep the
         # model/optimizer in fp32 and use PyTorch autocast for the forward.
         self.autocast_dtype = autocast_dtype
@@ -400,76 +409,31 @@ class EEGTrainer:
     def _deepspeed_fp32_params(self, module) -> Optional[list]:
         """Reassemble fp32 master parameters under DeepSpeed ZeRO-1/2.
 
-        ``safe_get_full_fp32_param`` performs one all-reduce per parameter
-        and returns ``None`` for parameters eliminated from this rank's
-        partition (``_hp_mapping`` is only attached to fragments owned
-        locally).  Here we scatter every local fragment into one model-flat
-        fp32 buffer, run a single SUM all-reduce across the data-parallel
-        group, and return zero-copy views in parameter order.
+        Uses ``ema.gather_fp32_master_params``: all ranks agree on fast
+        batched path vs official per-parameter fallback before any collective
+        (a rank owning no local fragments still participates in the
+        all-reduce).  Returns ``None`` only when no fp32 source was available;
+        the caller fails closed unless bf16 fallback is explicitly allowed.
         """
         try:
             from deepspeed.utils import safe_get_full_fp32_param
         except ImportError:
-            return None
-        parameters = list(module.parameters())
-        if not parameters:
-            return []
-        if any(
-            hasattr(p, "ds_id")
-            or not hasattr(p, "_dp_group")
-            or not p.requires_grad
-            for p in parameters
-        ):
-            gathered = [
-                safe_get_full_fp32_param(parameter) for parameter in parameters
-            ]
-            if any(parameter is None for parameter in gathered):
-                return None
-            return gathered
-        flat = torch.zeros(
-            sum(p.numel() for p in parameters),
-            device=parameters[0].device,
-            dtype=torch.float32,
+            safe_get_full_fp32_param = None
+        parameters = gather_fp32_master_params(
+            module.parameters(),
+            batched=self.batched_ema_gather,
+            safe_get_full_fp32_param=safe_get_full_fp32_param,
+            layout_cache=getattr(self, "_ema_gather_layout_cache", None),
+            module_key=id(module),
         )
-        groups = {}
-        offset = 0
-        any_fragment = False
-        for parameter in parameters:
-            mapping = getattr(parameter, "_hp_mapping", None)
-            if mapping is not None:
-                fragment = mapping.get_hp_fragment()
-                if fragment is None:
-                    return None
-                address = mapping.lp_fragment_address
-                numel = int(address.numel)
-                start = offset + int(address.start)
-                flat[start : start + numel].copy_(
-                    fragment.reshape(-1)[:numel]
-                )
-                any_fragment = True
-            group = parameter._dp_group
-            groups[id(group)] = group
-            offset += parameter.numel()
-        if not any_fragment or len(groups) != 1:
-            return None
-        if not (
-            torch.distributed.is_available()
-            and torch.distributed.is_initialized()
-        ):
-            return None
-        torch.distributed.all_reduce(
-            flat,
-            op=torch.distributed.ReduceOp.SUM,
-            group=next(iter(groups.values())),
-        )
-        views = []
-        offset = 0
-        for parameter in parameters:
-            views.append(
-                flat[offset : offset + parameter.numel()].view_as(parameter)
+        if parameters is None and not self.allow_bf16_ema_fallback:
+            raise RuntimeError(
+                "DeepSpeed fp32 EMA master gather failed; refusing to "
+                "silently update EMA from bf16 working parameters. Set "
+                "trainer.optimization.allow_bf16_ema_fallback=true only if "
+                "that precision loss is explicitly intended."
             )
-            offset += parameter.numel()
-        return views
+        return parameters
 
     def _update_ema(self) -> float:
         unwrapped = self.accelerator.unwrap_model(self.objective)
@@ -1357,6 +1321,17 @@ def build_trainer(
     schedule = MaskSchedule(**_as_dict(_get(cfg, "schedule")))
 
     trainer_cfg = _as_dict(_get(cfg, "trainer"))
+    trainer_opt_cfg = _as_dict(trainer_cfg.get("optimization"))
+    unknown_trainer_opt = sorted(
+        set(trainer_opt_cfg)
+        - {"batched_ema_gather", "allow_bf16_ema_fallback"}
+    )
+    if unknown_trainer_opt:
+        raise ValueError(
+            "unknown trainer.optimization keys "
+            f"{unknown_trainer_opt}; supported keys are "
+            "['allow_bf16_ema_fallback', 'batched_ema_gather']"
+        )
     # Opt-in torch.compile switches.  Block-level compile is unsafe on MUSA:
     # inductor fuses qk-norm/RoPE backward into a kernel that raises illegal
     # memory access for fresh bucket shapes (see compile_rope_ops for the
@@ -1522,6 +1497,12 @@ def build_trainer(
     # round).  Absent/empty = accounting on, stops off.
     kwargs["exposure_limits"] = _as_dict(trainer_cfg.get("exposure"))
     kwargs["stream_consumer"] = stream_consumer
+    kwargs["batched_ema_gather"] = bool(
+        trainer_opt_cfg.get("batched_ema_gather", True)
+    )
+    kwargs["allow_bf16_ema_fallback"] = bool(
+        trainer_opt_cfg.get("allow_bf16_ema_fallback", False)
+    )
     # The fingerprint certifies which configuration a checkpoint belongs to:
     # computed here so every build_trainer caller gets it, overridable for
     # exotic flows via trainer.config_fingerprint.

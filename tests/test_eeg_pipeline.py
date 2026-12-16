@@ -342,6 +342,9 @@ def test_bucket_sampler_skips_accelerate_double_sharding_under_deepspeed(
 
     cfg = _make_cfg(corpus_dir, out_dir, max_steps=2)
     cfg["trainer"]["save_steps"] = 0
+    # This is a CPU stand-in for DeepSpeed (no ZeRO fp32 masters); opt into
+    # the explicit bf16 EMA fallback rather than the fail-closed default.
+    cfg["trainer"]["optimization"] = {"allow_bf16_ema_fallback": True}
     train_loader, _ = build_pretrain_dataloaders(cfg["data"], world_size=1, rank=0, seed=7)
 
     acc = Accelerator(
