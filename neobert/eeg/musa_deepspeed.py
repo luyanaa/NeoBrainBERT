@@ -55,10 +55,54 @@ def patch_norm_dtype_fp32() -> None:
     s12.get_norm_dtype = fp32_norm
 
 
+class _DDPLoggerProxy:
+    """Wrap a DDP logger without runtime-stat collection.
+
+    torch_musa tensors report ``is_cuda() == True``, so the C++ DDP logger
+    thinks CUDA timing events are available while ``reducer_->timer_`` was
+    never created (private-use device); the next forward then fails with
+    ``TORCH_INTERNAL_ASSERT(reducer_->timer_)`` in logger.cpp.  Skipping the
+    runtime-stats hook keeps all other logger methods intact.
+    """
+
+    __slots__ = ("_inner",)
+
+    def __init__(self, inner: Any):
+        self._inner = inner
+
+    def set_runtime_stats_and_log(self) -> None:
+        return None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def patch_ddp_runtime_logging() -> None:
+    """Disable DDP runtime-stat timing on MUSA (no CUDA event timer)."""
+    import torch.nn.parallel.distributed as dp
+
+    cls = dp.DistributedDataParallel
+    if getattr(cls, "_musa_runtime_logging_patched", False):
+        return
+    original_init = cls.__init__
+
+    def init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        if getattr(self, "logger", None) is not None:
+            self.logger = _DDPLoggerProxy(self.logger)
+
+    init.__name__ = original_init.__name__
+    init.__qualname__ = original_init.__qualname__
+    init.__doc__ = original_init.__doc__
+    cls.__init__ = init
+    cls._musa_runtime_logging_patched = True
+
+
 def setup_musa_deepspeed() -> None:
     """Apply all portability patches; safe to call repeatedly."""
     patch_torch_cuda_alias()
     patch_norm_dtype_fp32()
+    patch_ddp_runtime_logging()
 
 
 def build_engine(
