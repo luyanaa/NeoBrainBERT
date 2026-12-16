@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import sys
 
@@ -27,6 +28,7 @@ trainer_cfg.update(
     verbose=True,
     output_dir=OUT,
     compile_rope=True,
+    max_checkpoints=1,
 )
 if os.environ.get("DENSE", "0") == "1":
     cfg["model"]["optimization"] = {
@@ -87,6 +89,21 @@ def _verify_trainer(trainer):
         float((a.float() - b.float()).abs().max())
         for a, b in zip(fast, legacy)
     )
+    max_fast_only = max(
+        float((a.float() - b.float()).abs().max())
+        for a, b in zip(fast, fast_only)
+    )
+    param_count = len(list(unwrapped.trunk.parameters()))
+    assert len(fast) == param_count == len(official) == len(legacy) == len(fast_only)
+    assert math.isfinite(max_official) and max_official <= 1e-6, (
+        f"fast gather differs from official safe_get: {max_official}"
+    )
+    assert math.isfinite(max_legacy) and max_legacy <= 1e-6, (
+        f"fast gather differs from legacy fp32 path: {max_legacy}"
+    )
+    assert math.isfinite(max_fast_only) and max_fast_only <= 1e-6, (
+        f"fast-only gather differs from trainer gather: {max_fast_only}"
+    )
     prev = [
         p.detach().clone()
         for p in unwrapped.target.module.parameters()
@@ -104,11 +121,27 @@ def _verify_trainer(trainer):
         max_ema = max(
             max_ema, float((target.detach() - expected).abs().max())
         )
+    assert math.isfinite(max_ema) and max_ema <= 1e-6, (
+        f"EMA recursion mismatch: {max_ema}"
+    )
+    assert 0.0 <= momentum <= 1.0
+    save_steps = int(os.environ.get("SAVE_STEPS", "2"))
+    if save_steps > 0:
+        state_path = os.path.join(
+            OUT, "latest_checkpoint", "trainer_state.json"
+        )
+        assert os.path.exists(state_path), "missing committed checkpoint"
+        state = json.load(open(state_path))
+        assert int(state.get("step", -1)) == trainer.global_step, (
+            "checkpoint step mismatch"
+        )
+        assert "exposure" in state and state["exposure"]
     payload = {
         "rank": acc.process_index,
         "nparams": len(fast),
         "max_diff_fast_vs_official": max_official,
         "max_diff_fast_vs_legacy_path": max_legacy,
+        "max_diff_fast_only_vs_trainer": max_fast_only,
         "momentum": momentum,
         "max_diff_ema_recursive": max_ema,
         "global_step": trainer.global_step,
@@ -147,11 +180,11 @@ if MODE in ("continuous", "resume"):
             "STATE-CHECK",
             json.dumps(
                 {
-                    "global_step": state.get("global_step"),
+                    "step": state.get("step"),
                     "epoch": state.get("epoch"),
                     "epoch_step": state.get("epoch_step"),
                     "micro_step": state.get("micro_step"),
-                    "last_momentum": state.get("last_momentum"),
+                    "ema_momentum": state.get("ema_momentum"),
                 }
             ),
             flush=True,

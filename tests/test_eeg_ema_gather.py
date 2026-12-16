@@ -10,7 +10,11 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from neobert.eeg.ema import EMATarget, gather_fp32_master_params
+from neobert.eeg.ema import (
+    EMAGatherError,
+    EMATarget,
+    gather_fp32_master_params,
+)
 
 
 class _FakeAddress:
@@ -281,10 +285,9 @@ def _ema_gather_worker(rank: int, port: int, world_size: int):
         ):
             _assert_close(resumed, continuous, f"resume step rank {rank}")
 
-        # Coverage invariants: a gap or duplicate owner must reject the fast
-        # path consistently on every rank (no early rank-local exit), fall
-        # back to the official per-parameter path when available, and return
-        # None (fail closed in the trainer) when no fp32 fallback exists.
+        # Coverage invariants: a gap or duplicate owner is corrupt metadata
+        # and must fail closed on every rank (never fall back to per-param
+        # SUM, which would sum the same corrupt mapping).
         bad_gap = _partition_module(
             specs, world_size, rank, _masters(specs, 1), "gap"
         )
@@ -292,22 +295,65 @@ def _ema_gather_worker(rank: int, port: int, world_size: int):
             specs, world_size, rank, _masters(specs, 1), "overlap"
         )
         for bad_module in (bad_gap, bad_overlap):
-            fallback = gather_fp32_master_params(
-                bad_module.parameters(),
+            for safe_get in (_legacy_safe_get, None):
+                try:
+                    gather_fp32_master_params(
+                        bad_module.parameters(),
+                        batched=True,
+                        safe_get_full_fp32_param=safe_get,
+                    )
+                except EMAGatherError:
+                    pass
+                else:
+                    raise AssertionError(
+                        "corrupt ownership coverage must raise EMAGatherError"
+                    )
+
+        # A fragment that is present in metadata but unreadable is also
+        # corrupt metadata -> fail closed on all ranks.
+        bad_fragment = _partition_module(
+            specs, world_size, rank, _masters(specs, 2), "spread"
+        )
+        for parameter in bad_fragment.params:
+            mapping = getattr(parameter, "_hp_mapping", None)
+            if mapping is not None:
+                mapping._fragment = None
+                break
+        try:
+            gather_fp32_master_params(
+                bad_fragment.parameters(),
                 batched=True,
                 safe_get_full_fp32_param=_legacy_safe_get,
             )
-            assert fallback is not None
-            expected = [_legacy_safe_get(p) for p in bad_module.parameters()]
-            for view, ref_view in zip(fallback, expected):
-                _assert_close(view, ref_view, "coverage fallback")
-            assert (
-                gather_fp32_master_params(
-                    bad_module.parameters(),
-                    batched=True,
-                    safe_get_full_fp32_param=None,
-                )
-                is None
+        except EMAGatherError:
+            pass
+        else:
+            raise AssertionError("missing fragment must raise EMAGatherError")
+
+        # Fallback path: one rank reports any_missing=True while another
+        # reports False.  Every rank must still enter the final status
+        # collective and all must agree on None (no rank-local early return).
+        missing_module = _partition_module(
+            specs, world_size, rank, _masters(specs, 3), "spread"
+        )
+        for parameter in missing_module.params:
+            parameter.requires_grad_(False)  # force unsupported fast path
+
+        def _partial_missing_safe_get(parameter):
+            tensor = _legacy_safe_get(parameter)
+            if rank == 0 and parameter is missing_module.params[0]:
+                return None
+            return tensor
+
+        for batched_flag in (False, True):
+            result = gather_fp32_master_params(
+                missing_module.parameters(),
+                batched=batched_flag,
+                safe_get_full_fp32_param=_partial_missing_safe_get,
+            )
+            assert result is None, (
+                f"fallback availability must agree across ranks "
+                f"(batched={batched_flag})"
             )
         dist.barrier()
     finally:

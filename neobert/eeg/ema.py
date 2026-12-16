@@ -22,7 +22,11 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence
 import torch
 from torch import nn
 
-__all__ = ["EMATarget", "gather_fp32_master_params"]
+__all__ = ["EMATarget", "EMAGatherError", "gather_fp32_master_params"]
+
+
+class EMAGatherError(RuntimeError):
+    """Corrupt/invalid fp32 master ownership metadata (fail closed)."""
 
 
 def _dist_ready() -> bool:
@@ -109,10 +113,11 @@ def gather_fp32_master_params(
 
     ``batched=True`` writes each rank's local master fragments into one flat
     fp32 buffer, runs a single SUM all-reduce, and returns zero-copy views in
-    parameter order.  All ranks agree on fast path vs legacy per-parameter
-    fallback before any collective; a rank with no local fragments still
-    contributes an all-zero buffer.  ``None`` means no fp32 source was
-    available (the caller decides fail-closed vs explicit bf16 fallback).
+    parameter order.  Unsupported layouts fall back to the official
+    per-parameter gather; corrupt ownership metadata (gaps/overlaps, missing
+    fragments) raises :class:`EMAGatherError` instead of trusting the same
+    mapping in a fallback.  All ranks unconditionally synchronize the final
+    legacy-gather availability result, so there is no rank-local collective.
     """
     parameters = list(parameters)
     if not parameters:
@@ -120,13 +125,21 @@ def gather_fp32_master_params(
     device = parameters[0].device
     dist_ready = _dist_ready()
     if batched:
-        local_ok = dist_ready
+        local_status = 1  # 0 eligible, 1 unsupported (fallback), 2 corrupt
         dp_group = None
         ranges = []
         local_fragments = []
         offsets = []
         total = 0
-        if local_ok:
+        cache_key = None
+        cached_ok = False
+        if layout_cache is not None:
+            cache_key = (
+                module_key if module_key is not None else id(parameters)
+            )
+            cached_ok = layout_cache.get(cache_key) is True
+        if dist_ready:
+            local_status = 0
             groups = {}
             for index, parameter in enumerate(parameters):
                 offsets.append(total)
@@ -137,7 +150,7 @@ def gather_fp32_master_params(
                     or not parameter.requires_grad
                     or group is None
                 ):
-                    local_ok = False
+                    local_status = 1
                     break
                 groups[id(group)] = group
                 mapping = getattr(parameter, "_hp_mapping", None)
@@ -147,14 +160,14 @@ def gather_fp32_master_params(
                 address = getattr(mapping, "lp_fragment_address", None)
                 get_fragment = getattr(mapping, "get_hp_fragment", None)
                 if address is None or get_fragment is None:
-                    local_ok = False
+                    local_status = 2
                     break
                 try:
                     start = int(address.start)
                     numel = int(address.numel)
                     fragment = get_fragment()
                 except Exception:
-                    local_ok = False
+                    local_status = 2
                     break
                 if (
                     fragment is None
@@ -163,60 +176,75 @@ def gather_fp32_master_params(
                     or start + numel > int(parameter.numel())
                     or fragment.numel() < numel
                 ):
-                    local_ok = False
+                    local_status = 2
                     break
                 ranges.append((1, start, numel))
                 local_fragments.append((index, start, numel, fragment))
-            if local_ok:
+            if local_status == 0:
                 if len(groups) != 1:
-                    local_ok = False
+                    local_status = 1
                 else:
                     dp_group = next(iter(groups.values()))
-                    if dist_ready and (
+                    if (
                         torch.distributed.get_world_size(dp_group)
                         != torch.distributed.get_world_size()
                     ):
-                        local_ok = False
-        if local_ok:
-            all_ok = _all_ranks_true(True, device)
-        elif dist_ready:
-            all_ok = _all_ranks_true(False, device)
+                        local_status = 1
+        needs_validation = 0 if cached_ok else 1
+        if dist_ready:
+            status = torch.tensor(
+                [
+                    1 if local_status == 1 else 0,
+                    1 if local_status == 2 else 0,
+                    needs_validation,
+                ],
+                dtype=torch.int32,
+                device=device,
+            )
+            torch.distributed.all_reduce(
+                status, op=torch.distributed.ReduceOp.SUM
+            )
+            unsupported_count = int(status[0].item())
+            corrupt_count = int(status[1].item())
+            validation_count = int(status[2].item())
         else:
-            all_ok = False
-        if all_ok:
-            coverage_ok = None
-            if layout_cache is not None:
-                cache_key = module_key if module_key is not None else id(parameters)
-                coverage_ok = layout_cache.get(cache_key)
-            if coverage_ok is None:
+            unsupported_count = 1 if local_status == 1 else 0
+            corrupt_count = 1 if local_status == 2 else 0
+            validation_count = needs_validation
+        if corrupt_count:
+            raise EMAGatherError(
+                "invalid DeepSpeed fp32 master ownership metadata "
+                f"(corrupt ranks: {corrupt_count}); refusing to trust the "
+                "same mapping in a per-parameter fallback"
+            )
+        if unsupported_count == 0:
+            if validation_count:
                 coverage_ok = _owner_coverage_ok(
                     parameters, ranges, device, dp_group
                 )
-                if layout_cache is not None:
-                    layout_cache[
-                        module_key if module_key is not None else id(parameters)
-                    ] = bool(coverage_ok)
-            if coverage_ok:
-                flat = torch.zeros(
-                    total, dtype=torch.float32, device=device
-                )
-                for index, start, numel, fragment in local_fragments:
-                    base = offsets[index] + start
-                    flat[base : base + numel].copy_(
-                        fragment.reshape(-1)[:numel]
+                if not coverage_ok:
+                    raise EMAGatherError(
+                        "DeepSpeed fp32 master fragment ownership is "
+                        "incomplete or overlapping; refusing fallback"
                     )
-                torch.distributed.all_reduce(
-                    flat, op=torch.distributed.ReduceOp.SUM, group=dp_group
+                if layout_cache is not None and cache_key is not None:
+                    layout_cache[cache_key] = True
+            flat = torch.zeros(total, dtype=torch.float32, device=device)
+            for index, start, numel, fragment in local_fragments:
+                base = offsets[index] + start
+                flat[base : base + numel].copy_(
+                    fragment.reshape(-1)[:numel]
                 )
-                views = []
-                offset = 0
-                for parameter in parameters:
-                    n = int(parameter.numel())
-                    views.append(
-                        flat[offset : offset + n].view_as(parameter)
-                    )
-                    offset += n
-                return views
+            torch.distributed.all_reduce(
+                flat, op=torch.distributed.ReduceOp.SUM, group=dp_group
+            )
+            views = []
+            offset = 0
+            for parameter in parameters:
+                n = int(parameter.numel())
+                views.append(flat[offset : offset + n].view_as(parameter))
+                offset += n
+            return views
 
     if safe_get_full_fp32_param is None:
         return None
@@ -227,11 +255,12 @@ def gather_fp32_master_params(
         if result is None:
             any_missing = True
         gathered.append(result)
-    if any_missing:
-        if dist_ready and _all_ranks_true(not any_missing, device):
-            return gathered
-        return None
-    return gathered
+    local_ok = not any_missing
+    if dist_ready:
+        global_ok = _all_ranks_true(local_ok, device)
+    else:
+        global_ok = local_ok
+    return gathered if global_ok else None
 
 
 class EMATarget(nn.Module):
