@@ -36,6 +36,48 @@ from .streaming import StreamEOF
 
 __all__ = ["EEGTrainer", "build_trainer", "trainer"]
 
+def _patch_torch_musa_streams() -> bool:
+    """Give dynamo the ``torch_musa.streams`` module it guards on.
+
+    torch_musa exposes ``torch.musa.Stream``/``Event`` but ships no
+    ``streams`` submodule, so ``torch.compile`` of any ``nn.Module`` dies in
+    guard construction (``AttributeError: module 'torch_musa' has no
+    attribute 'streams'``).  Re-exporting the real classes is sufficient:
+    dynamo only needs them for identity/type guards.  Returns True when the
+    patch was applied or unnecessary.
+    """
+    try:
+        import sys
+        import types
+
+        import torch_musa
+    except ImportError:
+        return False
+    if hasattr(torch_musa, "streams"):
+        return True
+    fake = types.ModuleType("torch_musa.streams")
+    fake.Stream = torch.musa.Stream
+    fake.Event = torch.musa.Event
+    torch_musa.streams = fake
+    sys.modules["torch_musa.streams"] = fake
+    return True
+
+
+def compile_encoder_blocks(model: torch.nn.Module) -> int:
+    """Compile the forward of every encoder block in place.
+
+    Rebinding ``layer.forward`` keeps the module tree, the parameter objects
+    and every ``state_dict`` key unchanged, so checkpoints, ZeRO sharding and
+    EMA deepcopies are unaffected.  Returns the number of compiled blocks.
+    """
+    encoder = getattr(model, "encoder", None)
+    layers = getattr(encoder, "layers", None)
+    if layers is None:
+        return 0
+    for layer in layers:
+        layer.forward = torch.compile(layer.forward)
+    return len(layers)
+
 
 def config_fingerprint(cfg: Any) -> str:
     """Stable hash of the training-defining configuration.
@@ -1210,11 +1252,27 @@ def build_trainer(
     objective_cfg.setdefault("hidden_size", model_cfg["hidden_size"])
     objective_cfg.setdefault("patch_len", model_cfg["patch_len"])
     objective = EEGPretrainObjective(model, **objective_cfg)
-
     masker = EEGMasker(**_as_dict(_get(cfg, "masking")))
     schedule = MaskSchedule(**_as_dict(_get(cfg, "schedule")))
 
     trainer_cfg = _as_dict(_get(cfg, "trainer"))
+    # Block-level torch.compile (opt-in).  Applied after the EMA deepcopy so
+    # both the online trunk and the frozen teacher get compiled; dynamo
+    # shares compiled code across the 12 blocks, so per-shape compile cost is
+    # paid roughly once per bucket geometry, not once per layer.
+    compile_encoder = bool(trainer_cfg.get("compile_encoder", False))
+    if compile_encoder:
+        device_type = next(model.parameters()).device.type
+        if device_type == "musa":
+            _patch_torch_musa_streams()
+        compiled = compile_encoder_blocks(objective.trunk)
+        compiled += compile_encoder_blocks(objective.target.module)
+        if compiled == 0:
+            raise ValueError(
+                "trainer.compile_encoder is set but the trunk exposes no "
+                "encoder.layers to compile"
+            )
+
     optimizer_cfg = _as_dict(_get(cfg, "optimizer"))
     # LaBraM optimizer hygiene (optim_factory.py:get_parameter_groups): no
     # weight decay on norms, biases or 1-D parameters.

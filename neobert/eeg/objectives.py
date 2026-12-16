@@ -1037,6 +1037,7 @@ class EEGPretrainObjective(nn.Module):
         )
         with torch.no_grad(), torch.autocast(
             device_type=tokens.device.type,
+            dtype=torch.bfloat16,
             enabled=(self.teacher_forward_precision == "bf16"),
         ):
             target_tokens = self._augment_target(
@@ -1405,6 +1406,7 @@ class EEGPretrainObjective(nn.Module):
             coords2 = coords2.reshape(batch_size, num_tokens, 4)
             with torch.no_grad(), torch.autocast(
                 device_type=tokens.device.type,
+                dtype=torch.bfloat16,
                 enabled=(self.teacher_forward_precision == "bf16"),
             ):
                 target_tokens2 = self._augment_target(
