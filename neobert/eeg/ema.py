@@ -140,11 +140,13 @@ class EMATarget(nn.Module):
             if step is not None
             else self.base_momentum
         )
-        for source, target in zip(online_params, target_params):
-            target.mul_(momentum).add_(
-                source.detach().to(device=target.device, dtype=torch.float32),
-                alpha=1.0 - momentum,
-            )
+        sources = [
+            source.detach().to(device=target.device, dtype=torch.float32)
+            for source, target in zip(online_params, target_params)
+        ]
+        if target_params:
+            torch._foreach_mul_(target_params, momentum)
+            torch._foreach_add_(target_params, sources, alpha=1.0 - momentum)
         return momentum
 
     def extra_repr(self) -> str:

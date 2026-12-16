@@ -795,13 +795,18 @@ class EEGPretrainObjective(nn.Module):
                 if projection_params is not None
                 else list(self.projection.parameters())
             )
-            for source, target in zip(
-                proj_sources, self.ema_projection.parameters()
-            ):
-                target.mul_(momentum).add_(
-                    source.detach().to(device=target.device, dtype=torch.float32),
-                    alpha=1.0 - momentum,
-                )
+            pairs = list(zip(proj_sources, self.ema_projection.parameters()))
+            targets = [target for _, target in pairs]
+            sources = [
+                source.detach().to(device=target.device, dtype=torch.float32)
+                for source, target in pairs
+            ]
+            with torch.no_grad():
+                if targets:
+                    torch._foreach_mul_(targets, momentum)
+                    torch._foreach_add_(
+                        targets, sources, alpha=1.0 - momentum
+                    )
         return momentum
 
     def _apply_view_noise(

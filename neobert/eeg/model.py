@@ -313,7 +313,28 @@ class EEGNeoBERT(nn.Module):
         # the values hidden by the mask (or arbitrary padding values).
         support = key_valid
         tokens = tokens.masked_fill(~support.unsqueeze(-1), 0.0)
-        hidden = self.stem(tokens, grid=grid)
+        if (
+            mask is not None
+            and getattr(self, "sparse_stem", True)
+            and self.stem.spd is None
+            and self.stem.dropout.p == 0.0
+        ):
+            # Token-wise stem (no SPD): masked positions are overwritten by
+            # the mask token below and padded positions always carry zero
+            # patches, so run the stem only on valid unmasked tokens and
+            # stamp the shared zero-patch embedding elsewhere.
+            zero = self.stem(
+                tokens.new_zeros((1, 1, patch)), grid=None
+            ).reshape(self.config.hidden_size)
+            hidden = zero.expand(batch, num_tokens, -1).clone()
+            keep = key_valid
+            if bool(keep.any()):
+                kept = self.stem(
+                    tokens[keep].unsqueeze(0), grid=None
+                ).squeeze(0)
+                hidden[keep] = kept
+        else:
+            hidden = self.stem(tokens, grid=grid)
         if mask is not None:
             hidden = torch.where(
                 mask.unsqueeze(-1), self.mask_token.expand_as(hidden), hidden

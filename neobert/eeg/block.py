@@ -76,9 +76,9 @@ class RMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         dtype = x.dtype
-        x = x.float()
-        x = x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return (x * self.weight.float()).to(dtype)
+        return F.rms_norm(
+            x.float(), (x.shape[-1],), self.weight.float(), self.eps
+        ).to(dtype)
 
 
 class SwiGLU(nn.Module):
@@ -91,7 +91,11 @@ class SwiGLU(nn.Module):
         self.down = nn.Linear(intermediate_size, hidden_size, bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down(F.silu(self.gate(x)) * self.up(x))
+        # One GEMM for gate+up instead of two; rows are independent so this is
+        # bitwise equivalent to the separate projections.
+        weights = torch.cat((self.gate.weight, self.up.weight), dim=0)
+        gate, up = F.linear(x, weights).chunk(2, dim=-1)
+        return self.down(F.silu(gate) * up)
 
 
 def _safe_key_mask(mask: torch.Tensor) -> torch.Tensor:
@@ -231,15 +235,15 @@ class SpatialAttention(nn.Module):
         )
         self.attn_dropout = float(dropout)
 
-    def forward(
+    def _run_frames(
         self,
         x: torch.Tensor,
         coords: torch.Tensor,
-        key_valid: torch.Tensor,
+        raw_mask: torch.Tensor,
     ) -> torch.Tensor:
-        batch, times, channels, hidden = x.shape
+        frames, channels, hidden = x.shape
         qkv = self.qkv(x).reshape(
-            batch * times, channels, 3, self.num_heads, self.head_dim
+            frames, channels, 3, self.num_heads, self.head_dim
         )
         qkv = qkv.permute(2, 0, 3, 1, 4)
         query, key, value = qkv.unbind(dim=0)
@@ -247,7 +251,7 @@ class SpatialAttention(nn.Module):
         if self.q_norm is not None:
             query = self.q_norm(query)
             key = self.k_norm(key)
-        cos, sin = self.rope(coords.reshape(batch * times, channels, 4))
+        cos, sin = self.rope(coords)
         cos = cos[:, None, :, :]
         sin = sin[:, None, :, :]
         query = apply_rotary(query, cos, sin)
@@ -257,15 +261,12 @@ class SpatialAttention(nn.Module):
         key = key.to(query.dtype)
         value = value.to(query.dtype)
 
-        raw_mask = key_valid.reshape(batch * times, channels)
         has_valid = raw_mask.any(dim=-1)
         mask = _safe_key_mask(raw_mask)
         if self.legendre is None:
             attn_mask = mask[:, None, None, :]
         else:
-            bias = self.legendre(
-                coords.reshape(batch * times, channels, 4)
-            ).unsqueeze(1)
+            bias = self.legendre(coords).unsqueeze(1)
             attn_mask = bias.to(query.dtype).masked_fill(
                 ~mask[:, None, None, :], float("-inf")
             )
@@ -278,8 +279,42 @@ class SpatialAttention(nn.Module):
             training=self.training,
         )
         out = out * has_valid[:, None, None, None].to(out.dtype)
-        out = out.transpose(1, 2).reshape(batch * times, channels, hidden)
-        return self.wo(out.reshape(batch, times, channels, hidden))
+        out = out.transpose(1, 2).reshape(frames, channels, hidden)
+        return self.wo(out)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        coords: torch.Tensor,
+        key_valid: torch.Tensor,
+    ) -> torch.Tensor:
+        batch, times, channels, hidden = x.shape
+        frames = batch * times
+        x_flat = x.reshape(frames, channels, hidden)
+        coords_flat = coords.reshape(frames, channels, 4)
+        raw_mask = key_valid.reshape(frames, channels)
+        # Fully masked frames receive a zero output through the has_valid
+        # gate.  With dropout disabled, skipping their SDPA/projection is
+        # bitwise identical and removes ~half the spatial attention work
+        # under full-channel temporal masking.
+        if self.attn_dropout == 0.0:
+            frame_valid = raw_mask.any(dim=-1)
+            indices = torch.nonzero(frame_valid, as_tuple=False).squeeze(1)
+            n_valid = int(indices.numel())
+            if n_valid == 0:
+                return x.new_zeros(x.shape)
+            if n_valid != frames:
+                selected = self._run_frames(
+                    x_flat.index_select(0, indices),
+                    coords_flat.index_select(0, indices),
+                    raw_mask.index_select(0, indices),
+                )
+                out = selected.new_zeros(frames, channels, hidden)
+                out.index_copy_(0, indices, selected)
+                return out.reshape(batch, times, channels, hidden)
+        return self._run_frames(x_flat, coords_flat, raw_mask).reshape(
+            batch, times, channels, hidden
+        )
 
 
 class TemporalAttention(nn.Module):
@@ -323,25 +358,19 @@ class TemporalAttention(nn.Module):
         )
         self.attn_dropout = float(dropout)
 
-    def forward(
+    def _run_rows(
         self,
-        x: torch.Tensor,
-        coords: torch.Tensor,
-        key_valid: torch.Tensor,
+        sequence: torch.Tensor,
+        coords_bc: torch.Tensor,
+        raw_mask: torch.Tensor,
     ) -> torch.Tensor:
-        batch, times, channels, hidden = x.shape
-        sequence = x.permute(0, 2, 1, 3).reshape(
-            batch * channels, times, hidden
-        )
+        rows, times, hidden = sequence.shape
         qkv = self.qkv(sequence).reshape(
-            batch * channels, times, 3, self.num_heads, self.head_dim
+            rows, times, 3, self.num_heads, self.head_dim
         )
         qkv = qkv.permute(2, 0, 3, 1, 4)
         query, key, value = qkv.unbind(dim=0)
 
-        coords_bc = coords.permute(0, 2, 1, 3).reshape(
-            batch * channels, times, 4
-        )
         if self.q_norm is not None:
             query = self.q_norm(query)
             key = self.k_norm(key)
@@ -354,7 +383,6 @@ class TemporalAttention(nn.Module):
         key = key.to(query.dtype)
         value = value.to(query.dtype)
 
-        raw_mask = key_valid.permute(0, 2, 1).reshape(batch * channels, times)
         has_valid = raw_mask.any(dim=-1)
         mask = _safe_key_mask(raw_mask)
         if self.window > 0:
@@ -395,9 +423,39 @@ class TemporalAttention(nn.Module):
             training=self.training,
         )
         out = out * has_valid[:, None, None, None].to(out.dtype)
-        out = out.transpose(1, 2).reshape(batch * channels, times, hidden)
-        out = out.reshape(batch, channels, times, hidden).permute(0, 2, 1, 3)
+        out = out.transpose(1, 2).reshape(rows, times, hidden)
         return self.wo(out)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        coords: torch.Tensor,
+        key_valid: torch.Tensor,
+    ) -> torch.Tensor:
+        batch, times, channels, hidden = x.shape
+        rows = batch * channels
+        sequence = x.permute(0, 2, 1, 3).reshape(rows, times, hidden)
+        coords_bc = coords.permute(0, 2, 1, 3).reshape(rows, times, 4)
+        raw_mask = key_valid.permute(0, 2, 1).reshape(rows, times)
+        if self.attn_dropout == 0.0:
+            row_valid = raw_mask.any(dim=-1)
+            indices = torch.nonzero(row_valid, as_tuple=False).squeeze(1)
+            n_valid = int(indices.numel())
+            if n_valid == 0:
+                return x.new_zeros(x.shape)
+            if n_valid != rows:
+                selected = self._run_rows(
+                    sequence.index_select(0, indices),
+                    coords_bc.index_select(0, indices),
+                    raw_mask.index_select(0, indices),
+                )
+                out = selected.new_zeros(rows, times, hidden)
+                out.index_copy_(0, indices, selected)
+                out = out.reshape(batch, channels, times, hidden)
+                return out.permute(0, 2, 1, 3)
+        out = self._run_rows(sequence, coords_bc, raw_mask)
+        out = out.reshape(batch, channels, times, hidden)
+        return out.permute(0, 2, 1, 3)
 
 
 class FullAttention(nn.Module):

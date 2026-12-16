@@ -398,17 +398,78 @@ class EEGTrainer:
         return None
 
     def _deepspeed_fp32_params(self, module) -> Optional[list]:
+        """Reassemble fp32 master parameters under DeepSpeed ZeRO-1/2.
+
+        ``safe_get_full_fp32_param`` performs one all-reduce per parameter
+        and returns ``None`` for parameters eliminated from this rank's
+        partition (``_hp_mapping`` is only attached to fragments owned
+        locally).  Here we scatter every local fragment into one model-flat
+        fp32 buffer, run a single SUM all-reduce across the data-parallel
+        group, and return zero-copy views in parameter order.
+        """
         try:
             from deepspeed.utils import safe_get_full_fp32_param
         except ImportError:
             return None
-        parameters = [
-            safe_get_full_fp32_param(parameter)
-            for parameter in module.parameters()
-        ]
-        if any(parameter is None for parameter in parameters):
+        parameters = list(module.parameters())
+        if not parameters:
+            return []
+        if any(
+            hasattr(p, "ds_id")
+            or not hasattr(p, "_dp_group")
+            or not p.requires_grad
+            for p in parameters
+        ):
+            gathered = [
+                safe_get_full_fp32_param(parameter) for parameter in parameters
+            ]
+            if any(parameter is None for parameter in gathered):
+                return None
+            return gathered
+        flat = torch.zeros(
+            sum(p.numel() for p in parameters),
+            device=parameters[0].device,
+            dtype=torch.float32,
+        )
+        groups = {}
+        offset = 0
+        any_fragment = False
+        for parameter in parameters:
+            mapping = getattr(parameter, "_hp_mapping", None)
+            if mapping is not None:
+                fragment = mapping.get_hp_fragment()
+                if fragment is None:
+                    return None
+                address = mapping.lp_fragment_address
+                numel = int(address.numel)
+                start = offset + int(address.start)
+                flat[start : start + numel].copy_(
+                    fragment.reshape(-1)[:numel]
+                )
+                any_fragment = True
+            group = parameter._dp_group
+            groups[id(group)] = group
+            offset += parameter.numel()
+        if not any_fragment or len(groups) != 1:
             return None
-        return parameters
+        if not (
+            torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+        ):
+            return None
+        torch.distributed.all_reduce(
+            flat,
+            op=torch.distributed.ReduceOp.SUM,
+            group=next(iter(groups.values())),
+        )
+        views = []
+        offset = 0
+        for parameter in parameters:
+            views.append(
+                flat[offset : offset + parameter.numel()].view_as(parameter)
+            )
+            offset += parameter.numel()
+        return views
 
     def _update_ema(self) -> float:
         unwrapped = self.accelerator.unwrap_model(self.objective)
@@ -956,6 +1017,17 @@ class EEGTrainer:
                 if self.global_step >= self.max_steps:
                     break
                 progressed = True
+                raw_valid = None
+                if isinstance(batch, EEGBatch):
+                    raw_valid = batch.valid
+                elif isinstance(batch, Mapping):
+                    raw_valid = batch.get("valid")
+                if raw_valid is not None and raw_valid.device.type == "cpu":
+                    raw_valid_counts = raw_valid.reshape(
+                        raw_valid.shape[0], -1
+                    ).sum(1)
+                else:
+                    raw_valid_counts = None
                 if isinstance(batch, Mapping) and "window_uids" in batch:
                     raw_uids = batch["window_uids"]
                     raw_sids = batch.get("subject_ids")
@@ -969,8 +1041,17 @@ class EEGTrainer:
                 if self._optimizer_step_start is None:
                     self._optimizer_step_start = time.perf_counter()
                 if raw_uids is not None:
-                    per_draw = batch.valid.flatten(1).sum(1).cpu().numpy()
+                    if raw_valid_counts is not None:
+                        per_draw = raw_valid_counts.numpy()
+                    else:
+                        per_draw = (
+                            batch.valid.flatten(1).sum(1).cpu().numpy()
+                        )
                     valid_now = int(per_draw.sum())
+                elif raw_valid_counts is not None:
+                    valid_now = int(raw_valid_counts.sum())
+                elif raw_valid is None:
+                    valid_now = int(batch.valid.numel())
                 else:
                     valid_now = int(batch.valid.sum().item())
                 self._interval_tokens += valid_now
