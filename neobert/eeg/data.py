@@ -39,6 +39,7 @@ __all__ = [
     "split_by_subject",
     "build_dataloader",
     "load_edf",
+    "resolve_pin_memory",
 ]
 
 HEAD_RADIUS_M = 0.09
@@ -837,6 +838,23 @@ def split_by_subject(
     return train_records, val_records, test_records
 
 
+def resolve_pin_memory(pin_memory: Optional[bool] = None) -> bool:
+    """Resolve DataLoader host pinning; disabled on MUSA.
+
+    ``EEGTrainer._prepare_batch`` only enables asynchronous host uploads for
+    CUDA tensors (``non_blocking = device.type == "cuda"``), so pinning gives
+    no benefit on MUSA.  With block-level ``torch.compile``, the pin_memory
+    prefetch thread also triggers MUSA illegal-memory-access failures when
+    combined with DataLoader workers, so MUSA never pins.
+    """
+    musa = getattr(torch, "musa", None)
+    if musa is not None and bool(musa.is_available()):
+        return False
+    if pin_memory is None:
+        return torch.cuda.is_available()
+    return bool(pin_memory)
+
+
 def build_dataloader(
     records: Sequence[EEGRecord],
     batch_size: int = 8,
@@ -846,8 +864,7 @@ def build_dataloader(
     **dataset_kwargs,
 ) -> DataLoader:
     dataset = EEGWindowDataset(records, **dataset_kwargs)
-    if pin_memory is None:
-        pin_memory = torch.cuda.is_available()
+    pin_memory = resolve_pin_memory(pin_memory)
     return DataLoader(
         dataset,
         batch_size=batch_size,

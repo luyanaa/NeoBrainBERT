@@ -33,7 +33,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from .cache import GenerationStarvationError, ShardCache
-from .data import EEGCollator
+from .data import EEGCollator, resolve_pin_memory
 from .shards import DistributedChannelBucketSampler, ShardedEEGDataset
 
 log = logging.getLogger(__name__)
@@ -251,9 +251,7 @@ class StreamConsumer:
 
     def _build_loader(self, dataset, sampler) -> DataLoader:
         cfg = self.data_cfg
-        pin_memory = (
-            torch.cuda.is_available() if cfg.pin_memory is None else bool(cfg.pin_memory)
-        )
+        pin_memory = resolve_pin_memory(cfg.pin_memory)
         kwargs: Dict[str, Any] = {
             "batch_sampler": sampler,
             "collate_fn": EEGCollator(),

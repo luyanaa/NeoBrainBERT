@@ -72,7 +72,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from . import shardcodec
-from .data import EEGAugment, EEGCollator, canonicalize_coords, coords_from_names
+from .data import EEGAugment, EEGCollator, canonicalize_coords, coords_from_names, resolve_pin_memory
 from .preprocess import (
     CHANNEL_BUCKET_PAD_TARGETS,
     DEFAULT_HELD_OUT_DATASETS,
@@ -2065,8 +2065,7 @@ def build_sharded_dataloader(
         drop_last=drop_last,
         allowed_buckets=allowed_buckets,
     )
-    if pin_memory is None:
-        pin_memory = torch.cuda.is_available()
+    pin_memory = resolve_pin_memory(pin_memory)
     loader_kwargs: Dict[str, Any] = {
         "batch_sampler": sampler,
         "collate_fn": EEGCollator(),

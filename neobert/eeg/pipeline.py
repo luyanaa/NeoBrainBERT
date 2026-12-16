@@ -25,7 +25,7 @@ from accelerate.utils import ProjectConfiguration
 import torch
 from torch.utils.data import DataLoader
 
-from .data import EEGAugment, EEGCollator
+from .data import EEGAugment, EEGCollator, resolve_pin_memory
 from .shards import (
     DistributedChannelBucketSampler,
     ShardedEEGDataset,
@@ -206,9 +206,7 @@ def build_pretrain_dataloaders(
     if cfg.verify_manifest and rank == 0:
         verify_shard_corpus(cfg.corpus_dir)
 
-    pin_memory = (
-        torch.cuda.is_available() if cfg.pin_memory is None else bool(cfg.pin_memory)
-    )
+    pin_memory = resolve_pin_memory(cfg.pin_memory)
     train_dataset = ShardedEEGDataset(
         root_dir=cfg.corpus_dir,
         split="train",
@@ -269,9 +267,7 @@ def build_val_loader(
     data is generation-independent (val shards are pinned in the cache), so
     one loader built over the current view serves the whole run.
     """
-    pin_memory = (
-        torch.cuda.is_available() if cfg.pin_memory is None else bool(cfg.pin_memory)
-    )
+    pin_memory = resolve_pin_memory(cfg.pin_memory)
     val_dataset = ShardedEEGDataset(
         root_dir=corpus_dir,
         split="val",
