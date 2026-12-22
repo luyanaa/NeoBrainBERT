@@ -1,0 +1,8 @@
+{
+ "policy": "skip_epoched",
+ "decided": "2026-12-22",
+ "rule": "only continuous raw ingested; epoched/trial datasets marked ineligible, mirror preserved",
+ "gates": ">=19ch AND >=200Hz AND resolvable 10-20 names",
+ "source_policy": "easiest_first_verified_sources; web-research wrong-ID sources, skip+record if not found (user decision 2026-12-22)",
+ "strategy_2026_12_22": "user provides correct sources for blocked/registry/zip (highest leverage); agent probes accessible large continuous sets (Kara-One/AHPHY/THINGS-EEG2) in parallel"
+}
