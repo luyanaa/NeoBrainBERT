@@ -382,6 +382,13 @@ def run_pretraining(
             physical_high_watermark=stream_cfg.get("physical_high_watermark"),
             physical_low_watermark=stream_cfg.get("physical_low_watermark"),
         )
+        stream_mode = str(stream_cfg.get("mode", "") or "").lower()
+        raw_growing = stream_cfg.get("growing")
+        growing = None
+        if stream_mode == "growing" or raw_growing is not None:
+            if raw_growing is not None and not isinstance(raw_growing, Mapping):
+                raise ValueError("stream.growing must be a mapping")
+            growing = dict(raw_growing or {})
         stream_consumer = StreamConsumer(
             cache,
             data_cfg,
@@ -398,6 +405,7 @@ def run_pretraining(
             eof_policy=str(stream_cfg.get("eof_policy", "stop")),
             eof_epochs=stream_cfg.get("eof_epochs", 1),
             recover_terminal=bool(stream_cfg.get("recover_terminal", False)),
+            growing=growing,
         )
         stream_consumer.open()
         val_loader = build_val_loader(

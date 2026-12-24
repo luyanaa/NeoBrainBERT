@@ -1,0 +1,600 @@
+"""Focused tests for growing-stream consumer, trainer pause/resume, supervisor."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from accelerate import Accelerator
+from accelerate.utils import ProjectConfiguration
+
+from neobert.eeg.cache import ShardCache
+from neobert.eeg.data import CHANNEL_3D_POSITIONS
+from neobert.eeg.pipeline import EEGDataConfig, run_pretraining
+from neobert.eeg.preprocess import PreprocessConfig
+from neobert.eeg.shards import ShardWriter
+from neobert.eeg.streaming import StreamConsumer
+
+ALL_CHANNELS = list(CHANNEL_3D_POSITIONS.keys())
+CH19 = ALL_CHANNELS[:19]
+
+
+def _eeg(n_channels, duration_sec, seed):
+    rng = np.random.default_rng(seed)
+    n = int(round(duration_sec * 256.0))
+    t = np.arange(n, dtype=np.float64) / 256.0
+    phases = rng.uniform(0.0, 2.0 * np.pi, size=(n_channels, 1))
+    return (
+        25.0 * np.sin(2.0 * np.pi * 10.0 * t[None, :] + phases)
+        + rng.normal(0.0, 4.0, size=(n_channels, n))
+    ).astype(np.float32)
+
+
+def _make_generation(root, generation, *, n_records=3, val=False, seed=0, extra_config=None):
+    root = Path(root)
+    cfg = PreprocessConfig(target_sfreq=256.0, window_seconds=5.0)
+    base = 900_000 if val else generation * 10_000
+    split = "val" if val else "train"
+    ds = "growing_val" if val else f"growing_gen{generation}"
+    with ShardWriter(
+        root,
+        config=cfg,
+        generation=0 if val else generation,
+        manifest_format="jsonl",
+        recording_id_start=base,
+        window_uid_start=base,
+    ) as writer:
+        for r in range(n_records):
+            writer.add_record(
+                _eeg(19, 15.0, seed * 100 + r),
+                CH19,
+                sfreq=256.0,
+                dataset_id=ds,
+                subject_id=f"val_s{r}" if val else f"g{generation}_s{r}",
+                split=split,
+            )
+    meta = json.loads((root / "build_meta.json").read_text())
+    index_rows = [
+        json.loads(line)
+        for line in (root / meta["shard_index_file"]).read_text().splitlines()
+        if line.strip()
+    ]
+    recordings = [
+        json.loads(line)
+        for line in (root / meta["recordings_file"]).read_text().splitlines()
+        if line.strip()
+    ]
+    config = {
+        "target_sfreq": meta["target_sfreq"],
+        "window_seconds": meta["window_seconds"],
+        "window_samples": meta["window_samples"],
+        "max_abs_uv": meta["max_abs_uv"],
+    }
+    config.update(extra_config or {})
+    subjects = [
+        f"{ds}:{'val' if val else f'g{generation}'}_s{r}" for r in range(n_records)
+    ]
+    return {
+        "root": root,
+        "index_rows": index_rows,
+        "recordings": recordings,
+        "subjects": subjects,
+        "config": config,
+    }
+
+
+def _install(cache, generation, info):
+    for row in info["index_rows"]:
+        cache.admit(
+            row,
+            payload_src=info["root"] / row["shard_relpath"],
+            manifest_src=info["root"] / row["manifest_relpath"],
+        )
+    cache.register_metadata(
+        generation,
+        recordings_rows=info["recordings"],
+        subjects=info["subjects"],
+        config=info["config"],
+        shard_relpaths=[r["shard_relpath"] for r in info["index_rows"]],
+    )
+
+
+def _write_status(cache_dir, **fields):
+    now = time.time()
+    payload = {
+        "state": "idle",
+        "finished": False,
+        "heartbeat_at": now,
+        "last_progress_at": now,
+        "metrics": {},
+    }
+    payload.update(fields)
+    path = Path(cache_dir) / "producer_status.json"
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _data_cfg(cache_dir):
+    return EEGDataConfig(
+        corpus_dir=str(Path(cache_dir) / "view"),
+        bucket_batch_sizes={0: 2, 1: 2, 2: 2, 3: 1},
+        val_batch_size=2,
+        max_windows_per_subject=None,
+        num_workers=0,
+        pin_memory=False,
+        verify_manifest=False,
+    )
+
+
+def _setup_cache(tmp_path, *, install_gen1=False, gen1_catalog=None):
+    cache_dir = tmp_path / "cache"
+    val = _make_generation(tmp_path / "val_src", 0, n_records=2, val=True, seed=90)
+    gen0 = _make_generation(tmp_path / "gen0_src", 0, n_records=3, seed=1)
+    cache = ShardCache(cache_dir, quota_bytes=512 * 1024**2)
+    _install(cache, -1, val)
+    _install(cache, 0, gen0)
+    gen1 = None
+    if install_gen1:
+        gen1 = _make_generation(
+            tmp_path / "gen1_src", 1, n_records=3, seed=2,
+            extra_config=gen1_catalog,
+        )
+        _install(cache, 1, gen1)
+    cache.close()
+    return cache_dir, gen0, gen1
+
+
+def _stream_cfg(cache_dir, out_dir, *, pause_after=0.05, resume=False, max_steps=100):
+    return {
+        "model": {
+            "model_type": "neobert",
+            "hidden_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "intermediate_size": 64,
+            "patch_len": 32,
+            "layer_types": ("s", "t"),
+            "num_queries": 8,
+        },
+        "objective": {
+            "depths": (1, 2),
+            "predictor_size": 32,
+            "jepa_weight": 1.0,
+            "vicreg_weight": 0.05,
+        },
+        "masking": {
+            "span_choices": (2, 4),
+            "span_prob": 0.5,
+            "channel_prob": 0.3,
+            "bilateral_prob": 0.1,
+            "spatial_prob": 0.1,
+        },
+        "schedule": {
+            "start_ratio": 0.5,
+            "end_ratio": 0.5,
+            "start_channel_ratio": 0.4,
+            "end_channel_ratio": 0.4,
+        },
+        "data": {
+            "corpus_dir": str(Path(cache_dir) / "view"),
+            "bucket_batch_sizes": {0: 2, 1: 2, 2: 2, 3: 1},
+            "val_batch_size": 2,
+            "max_windows_per_subject": None,
+            "num_workers": 0,
+            "pin_memory": False,
+            "verify_manifest": False,
+        },
+        "optimizer": {"lr": 1e-3, "weight_decay": 0.01},
+        "scheduler": {
+            "decay": "cosine",
+            "warmup_steps": 1,
+            "decay_steps": max(max_steps, 4),
+            "final_ratio": 0.1,
+        },
+        "trainer": {
+            "max_steps": max_steps,
+            "gradient_accumulation_steps": 1,
+            "grad_clip": 1.0,
+            "mixed_precision": "no",
+            "log_interval": 2,
+            "eval_interval": 0,
+            "save_steps": 0,
+            "resume": resume,
+            "seed": 7,
+            "output_dir": str(out_dir),
+        },
+        "stream": {
+            "cache_dir": str(cache_dir),
+            "quota_bytes": 512 * 1024**2,
+            "mode": "growing",
+            "history_generations": 1,
+            "growing": {"pause_after_idle_seconds": pause_after},
+            "starvation": {"poll_seconds": 0.01, "producer_heartbeat_timeout": 60.0},
+            "eof_policy": "stop",
+        },
+    }
+
+
+def _accelerator(out_dir):
+    return Accelerator(
+        cpu=True,
+        mixed_precision="no",
+        project_config=ProjectConfiguration(
+            str(out_dir), automatic_checkpoint_naming=True
+        ),
+    )
+
+
+def test_growing_idle_waits_pauses_and_sealed_eof(tmp_path):
+    cache_dir, _gen0, _ = _setup_cache(tmp_path)
+    _write_status(cache_dir, state="idle", finished=False)
+    cache = ShardCache(cache_dir, quota_bytes=512 * 1024**2)
+    consumer = StreamConsumer(
+        cache, _data_cfg(cache_dir), tmp_path / "ledger.jsonl",
+        growing={"pause_after_idle_seconds": 0.05, "history_generations": 1},
+        starvation={"poll_seconds": 0.01, "producer_heartbeat_timeout": 60.0},
+    )
+    consumer.open()
+    assert consumer.generation == 0
+    # Open idle producer is not EOF: first poll returns wait.
+    assert consumer._poll_cycle(0.0)["action"] == "wait"
+    decision = consumer.synchronized_decision(0, distributed=False)
+    assert decision["action"] == "paused_for_data"
+    assert decision["generation"] == 0
+    consumer.apply_cycle_decision(decision, 0)
+    assert consumer.state == "training"  # non-terminal pause
+    state = consumer.state_dict()
+    assert state["stream_state"] == "training"
+
+    _write_status(cache_dir, state="failed", finished=False, error="boom")
+    assert consumer._poll_cycle(0.0)["action"] == "error"
+    assert "producer failed" in consumer._poll_cycle(0.0)["reason"]
+
+    _write_status(
+        cache_dir, state="idle", finished=False, heartbeat_at=time.time() - 120.0,
+    )
+    consumer.producer_heartbeat_timeout = 60.0
+    stale = consumer._poll_cycle(0.0)
+    assert stale["action"] == "error" and "heartbeat stale" in stale["reason"]
+
+    _write_status(cache_dir, state="idle", finished=True)
+    eof = consumer.synchronized_decision(1, distributed=False)
+    assert eof["action"] == "eof"
+    consumer.apply_cycle_decision(eof, 1)
+    assert consumer.state == "eof"
+    assert any(r["event"] == "paused_for_data" for r in consumer.ledger_rows())
+    cache.close()
+
+
+
+def test_growing_startup_awaits_idle_producer_until_complete(tmp_path, monkeypatch):
+    import threading
+    import neobert.eeg.streaming as streaming_mod
+
+    cache_dir = tmp_path / "cache"
+    val = _make_generation(tmp_path / "val_src", 0, n_records=2, val=True, seed=90)
+    gen0 = _make_generation(tmp_path / "gen0_src", 0, n_records=3, seed=1)
+    cache = ShardCache(cache_dir, quota_bytes=512 * 1024**2)
+    _install(cache, -1, val)
+    # Register gen0 metadata first but leave its shards non-resident.
+    cache.register_metadata(
+        0,
+        recordings_rows=gen0["recordings"],
+        subjects=gen0["subjects"],
+        config=gen0["config"],
+        shard_relpaths=[r["shard_relpath"] for r in gen0["index_rows"]],
+    )
+    _write_status(cache_dir, state="idle", finished=False)
+
+    real_sleep = time.sleep
+    real_time = time
+    monkeypatch.setattr(
+        streaming_mod, "time",
+        type("T", (), {
+            "sleep": staticmethod(lambda _s: real_sleep(0.01)),
+            "monotonic": staticmethod(real_time.monotonic),
+            "time": staticmethod(real_time.time),
+        })(),
+    )
+    errors = []
+
+    def produce_gen0():
+        try:
+            real_sleep(0.05)
+            with ShardCache(cache_dir, quota_bytes=512 * 1024**2) as producer_cache:
+                for row in gen0["index_rows"]:
+                    producer_cache.admit(
+                        row,
+                        payload_src=gen0["root"] / row["shard_relpath"],
+                        manifest_src=gen0["root"] / row["manifest_relpath"],
+                    )
+        except Exception as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+
+    thread = threading.Thread(target=produce_gen0)
+    thread.start()
+    consumer = StreamConsumer(
+        cache, _data_cfg(cache_dir), tmp_path / "ledger.jsonl",
+        growing={"pause_after_idle_seconds": 10.0},
+        startup_timeout=3.0,
+    )
+    try:
+        consumer.open()
+        assert consumer.generation == 0
+    finally:
+        consumer.cache.close()
+        thread.join(timeout=5.0)
+    assert not errors
+
+
+def test_growing_trainer_pauses_checkpoints_and_resumes_clean(tmp_path):
+    cache_dir = tmp_path / "cache"
+    val = _make_generation(tmp_path / "val_src", 0, n_records=2, val=True, seed=90)
+    gen0 = _make_generation(tmp_path / "gen0_src", 0, n_records=3, seed=1)
+    cache = ShardCache(cache_dir, quota_bytes=512 * 1024**2)
+    _install(cache, -1, val)
+    _install(cache, 0, gen0)
+    cache.close()
+    _write_status(cache_dir, state="idle", finished=False)
+
+    out_dir = tmp_path / "out"
+    cfg = _stream_cfg(cache_dir, out_dir, pause_after=0.03, max_steps=100)
+    trainer = run_pretraining(cfg, accelerator=_accelerator(out_dir))
+    assert trainer.exited_paused is True
+    assert trainer.global_step > 0
+    marker_path = out_dir / "paused_for_data.json"
+    assert marker_path.is_file()
+    marker = json.loads(marker_path.read_text())
+    assert marker == {
+        "state": "paused_for_data",
+        "generation": 0,
+        "step": trainer.global_step,
+    }
+    committed = out_dir / "latest_checkpoint" / "COMMITTED"
+    assert committed.is_file()
+    trainer_state = json.loads((out_dir / "trainer_state.json").read_text())
+    assert trainer_state["stream_state"]["generation"] == 0
+    assert trainer_state["stream_state"]["stream_state"] == "training"
+
+    # New complete generation arrives with catalog metadata, then producer seals.
+    gen1 = _make_generation(
+        tmp_path / "gen1_src", 1, n_records=3, seed=2,
+        extra_config={
+            "catalog_hash": "catalog-gen1", "sequence": "seq-7",
+            "campaign": "growing-test",
+        },
+    )
+    cache = ShardCache(cache_dir, quota_bytes=512 * 1024**2)
+    _install(cache, 1, gen1)
+    cache.close()
+    _write_status(cache_dir, state="idle", finished=True)
+
+    cfg_resume = _stream_cfg(cache_dir, out_dir, pause_after=0.03, resume=True, max_steps=100)
+    resumed = run_pretraining(cfg_resume, accelerator=_accelerator(out_dir))
+    assert resumed.global_step >= trainer.global_step
+    assert not marker_path.exists(), "resume marker was not cleared"
+    state2 = json.loads((out_dir / "trainer_state.json").read_text())
+    assert state2["stream_state"]["generation"] >= 1
+    rows = [
+        json.loads(line)
+        for line in (out_dir / "stream_ledger.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    assert any(r.get("catalog_hash") == "catalog-gen1" for r in rows)
+    assert any(r.get("sequence") == "seq-7" for r in rows)
+
+
+
+def test_growing_producer_metrics_snapshot_and_trainer_logging(tmp_path):
+    from types import SimpleNamespace
+    from neobert.eeg.trainer import EEGTrainer
+
+    cache_dir, _gen0, _ = _setup_cache(tmp_path)
+    metrics = {
+        "catalog_polls": 7,
+        "catalog_ready": 3,
+        "catalog_pending": 2,
+        "admitted_batches": 4,
+        "admitted_shards": 8,
+        "admitted_windows": 40,
+        "new_windows": 30,
+        "growth_windows": 20,
+        "new_windows_per_hour": 15.5,
+        "growth_windows_per_hour": 10.25,
+        "bytes_admitted": 12345,
+        "validation_windows": 5,
+        "train_windows": 25,
+        "next_generation": 2,
+        "qc_accepted_windows": 100,
+        "admitted_bytes_total": 999,
+        "catalog_sequence": "ignore-non-numeric",
+    }
+    _write_status(cache_dir, state="idle", finished=True, metrics=metrics)
+    cache = ShardCache(cache_dir, quota_bytes=512 * 1024**2)
+    consumer = StreamConsumer(
+        cache, _data_cfg(cache_dir), tmp_path / "ledger.jsonl",
+        growing={"pause_after_idle_seconds": 10},
+    )
+    consumer.open()
+    snap = consumer.status_snapshot()
+    assert snap["catalog/polls"] == 7.0
+    assert snap["catalog/ready"] == 3.0
+    assert snap["catalog/pending"] == 2.0
+    assert snap["growth/admitted_batches"] == 4.0
+    assert snap["growth/admitted_shards"] == 8.0
+    assert snap["growth/admitted_windows"] == 40.0
+    assert snap["growth/new_windows"] == 30.0
+    assert snap["growth/growth_windows"] == 20.0
+    assert snap["growth/new_windows_per_hour"] == 15.5
+    assert snap["growth/growth_windows_per_hour"] == 10.25
+    assert snap["growth/bytes_admitted"] == 12345.0
+    assert snap["growth/validation_windows"] == 5.0
+    assert snap["growth/train_windows"] == 25.0
+    assert snap["stream/next_generation"] == 2.0
+    assert snap["stream/qc_accepted_windows"] == 100.0
+    assert snap["stream/admitted_bytes_total"] == 999.0
+    assert snap["producer_finished"] == 1.0
+    assert snap["producer_heartbeat_age_seconds"] >= 0.0
+    assert "catalog_sequence" not in snap
+
+    fake_trainer = SimpleNamespace(
+        stream_consumer=consumer,
+        _exposure={},
+        _exposure_window_sum=0,
+        exposure_max_valid_tokens=0,
+        max_steps=0,
+    )
+    payload = {}
+    EEGTrainer._stream_log_metrics(fake_trainer, payload)
+    assert payload["catalog/polls"] == 7.0
+    assert payload["growth/admitted_batches"] == 4.0
+    assert payload["growth/bytes_admitted"] == 12345.0
+    assert payload["stream/next_generation"] == 2.0
+    assert payload["stream/producer_finished"] == 1.0
+    assert "stream/catalog/polls" not in payload
+    assert "stream/growth/admitted_batches" not in payload
+    cache.close()
+
+
+def test_legacy_stream_still_replay_pads(tmp_path):
+    cache_dir, _gen0, _ = _setup_cache(tmp_path)
+    _write_status(cache_dir, state="idle", finished=False)
+    cache = ShardCache(cache_dir, quota_bytes=512 * 1024**2)
+    consumer = StreamConsumer(
+        cache, _data_cfg(cache_dir), tmp_path / "legacy_ledger.jsonl",
+    )
+    consumer.open()
+    assert consumer.growing is False
+    cycle_before = consumer.cycle
+    changed = consumer.cycle_end(global_step=0)
+    assert changed is False
+    assert consumer.cycle == cycle_before + 1
+    assert consumer.state == "starved"
+    cache.close()
+
+
+def _load_supervisor():
+    path = Path(__file__).resolve().parents[1] / "scripts" / "rcist" / "growing_supervisor.py"
+    spec = importlib.util.spec_from_file_location("growing_supervisor", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_supervisor_resumes_preexisting_paused_marker(tmp_path, monkeypatch):
+    mod = _load_supervisor()
+    cache_dir, _gen0, _ = _setup_cache(
+        tmp_path, install_gen1=True,
+        gen1_catalog={"catalog_hash": "cat-sup", "sequence": "seq-sup"},
+    )
+    _write_status(cache_dir, state="idle", finished=False)
+    out = tmp_path / "out"
+    checkpoint = out / "checkpoints" / "checkpoint_00000003_test"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "manifest.json").write_text("{}")
+    (checkpoint / "COMMITTED").write_text(
+        __import__("hashlib").sha256(b"{}").hexdigest()
+    )
+    (out / "latest_checkpoint").symlink_to(checkpoint)
+    marker = out / "paused_for_data.json"
+    marker.write_text(json.dumps({
+        "state": "paused_for_data", "generation": 0, "step": 3,
+    }))
+
+    calls = []
+
+    def fake_run(argv):
+        calls.append(list(argv))
+        marker.unlink()  # trainer clears the marker once resume starts
+        return 0
+
+    monkeypatch.setattr(mod, "_run", fake_run)
+    rc = mod.main([
+        "--cache-dir", str(cache_dir),
+        "--output-dir", str(out),
+        "--poll-seconds", "0.01",
+        "--heartbeat-timeout", "5",
+        "--", "/tmp/python", "train.py", "--config", "c.yaml",
+    ])
+    assert rc == 0
+    assert calls == [[
+        "/tmp/python", "train.py", "--config", "c.yaml",
+        "--set", "trainer.resume=true",
+    ]], "pre-existing marker must resume directly, never launch fresh"
+
+
+def test_supervisor_waits_for_generation_then_relaunches(tmp_path, monkeypatch):
+    mod = _load_supervisor()
+    cache_dir, _gen0, _ = _setup_cache(tmp_path)
+    _write_status(cache_dir, state="idle", finished=False)
+    out = tmp_path / "out"
+    checkpoint = out / "checkpoints" / "checkpoint_00000002_test"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "COMMITTED").write_text("ok")
+    (out / "latest_checkpoint").symlink_to(checkpoint)
+    marker = out / "paused_for_data.json"
+    marker.write_text(json.dumps({
+        "state": "paused_for_data", "generation": 0, "step": 2,
+    }))
+
+    polls = {"n": 0}
+
+    def fake_next(cache_root, paused_gen):
+        polls["n"] += 1
+        return 1 if polls["n"] >= 3 else None
+
+    calls = []
+
+    def fake_run(argv):
+        calls.append(list(argv))
+        marker.unlink()
+        return 0
+
+    monkeypatch.setattr(mod, "_next_complete_generation", fake_next)
+    monkeypatch.setattr(mod, "_run", fake_run)
+    rc = mod.main([
+        "--cache-dir", str(cache_dir),
+        "--output-dir", str(out),
+        "--poll-seconds", "0.01",
+        "--heartbeat-timeout", "5",
+        "--", "trainer", "--x", "1",
+    ])
+    assert rc == 0
+    assert polls["n"] >= 3
+    assert calls == [["trainer", "--x", "1", "--set", "trainer.resume=true"]]
+
+
+def test_supervisor_rejects_uncommitted_or_failed_producer(tmp_path, monkeypatch):
+    mod = _load_supervisor()
+    cache_dir, _gen0, _ = _setup_cache(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    marker = out / "paused_for_data.json"
+    marker.write_text(json.dumps({
+        "state": "paused_for_data", "generation": 0, "step": 1,
+    }))
+    called = []
+    monkeypatch.setattr(mod, "_run", lambda argv: called.append(argv) or 0)
+    with pytest.raises(RuntimeError, match="latest checkpoint"):
+        mod.main([
+            "--cache-dir", str(cache_dir), "--output-dir", str(out),
+            "--", "trainer",
+        ])
+    assert not called
+
+    checkpoint = out / "checkpoints" / "checkpoint_00000001_test"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "COMMITTED").write_text("ok")
+    (out / "latest_checkpoint").symlink_to(checkpoint)
+    _write_status(cache_dir, state="failed", finished=False, error="dead")
+    with pytest.raises(RuntimeError, match="producer failed"):
+        mod.main([
+            "--cache-dir", str(cache_dir), "--output-dir", str(out),
+            "--poll-seconds", "0.01", "--heartbeat-timeout", "0.1", "--", "trainer",
+        ])
+    assert not called

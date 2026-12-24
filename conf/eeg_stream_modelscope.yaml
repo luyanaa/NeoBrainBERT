@@ -1,0 +1,84 @@
+# ModelScope growing EEG stream — local-mirror / public-repo config.
+# Publisher: python -m neobert.eeg.shard_catalog audit --mirror data/eeg_modelscope/mirror
+#            python -m neobert.eeg.shard_catalog seal  --mirror data/eeg_modelscope/mirror --campaign eeg-pretrain-v1
+# Producer : python -m neobert.eeg.producer --config conf/eeg_stream_modelscope.yaml
+# Trainer  : python -m neobert.eeg.train --stream-config conf/eeg_stream_modelscope.yaml \
+#              --set trainer.output_dir=logs/eeg_modelscope --set trainer.log_with=tensorboard
+# Pilot only. Respect ModelScope terms; cite luyanaa/Data upstream. See GROWING_EEG.md.
+stream:
+  mode: growing
+  cache_dir: data/eeg_modelscope/cache
+  staging_dir: data/eeg_modelscope/staging
+  quota_bytes: 25769803776          # 24 GiB store
+  physical_high_watermark: 0.80
+  physical_low_watermark: 0.65
+  eof_policy: stop
+  heartbeat_interval_seconds: 10
+  disk_reserve_bytes: 10737418240
+  generation_max_bytes: 4294967296  # 4 GiB per train generation
+  max_shard_bytes: 2147483648   # 2 GiB, matches real writer shard size
+  generation_target_hours: 2
+  val_target_hours: 0.25
+  max_prefetch_ahead: 2
+  backpressure_poll_seconds: 10
+  startup_timeout_seconds: 3600
+  validation_first: true
+  val_fraction: 0.05
+  skip_heldout: true
+  continue_on_error: false
+  manifest_format: parquet
+  preprocess:
+    target_sfreq: 256.0
+    window_seconds: 15.0
+    window_stride_seconds: 15.0
+  constraints:
+    min_channels: 19
+    min_sfreq: 200.0
+    min_record_seconds: 15.0
+  growing:
+    campaign: eeg-pretrain-v1
+    validation_datasets: [ds002778, nmt, lemon]
+    history_generations: 1
+    pause_after_idle_seconds: 1800
+    validation_max_bytes: 1073741824
+    # replay_dir: data/eeg_modelscope/replay   # save cache/catalog_ledger.jsonl + output/stream_ledger.jsonl here for fresh-cache replay
+    # Explicit legacy-metadata policy for the current audited ModelScope uploader
+    # pipeline (all existing build_meta.json files predate preprocess_fingerprint
+    # and some predate governance_fingerprint). The wildcard applies ONLY to
+    # datasets published by that audited pipeline. Replace with an explicit
+    # per-dataset list (see GROWING_EEG.md) if stricter approval is desired.
+    # Structural checks (partial/pending ingest_report, metadata SHA-256, shard
+    # sizes, geometry, split/subject leakage) still quarantine invalid data.
+    approvals:
+      - protocol: legacy-layer2-v2-metadata-review
+        audit_ref: metadata-audit-4a721037-2026-12-24
+        datasets: ['*']
+        allow_missing_preprocess_fingerprint: true
+        allow_missing_governance_fingerprint: true
+  starvation:
+    policy: bounded_replay
+    max_replay_cycles: 2
+    after_limit: wait
+    poll_seconds: 10
+  cycle_budget:
+    max_optimizer_steps: 100
+  sampling:
+    mix_unit: valid_tokens
+    new_data_fraction: 0.30
+    historical_fraction: 0.70
+    exposure_aware: true
+    max_window_exposure: 4
+
+sources:
+  - kind: modelscope_shards
+    repo_id: luyanaa/Data
+    # mirror_dir: data/eeg_modelscope/mirror   # uncomment to use a local mirror instead of HTTP
+    discovery:
+      mode: follow
+      branch: master
+      campaign: eeg-pretrain-v1
+      poll_seconds: 180
+    download:
+      workers: 4
+      resume: true
+      retries: 5

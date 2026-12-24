@@ -1,0 +1,1312 @@
+"""Shard catalog for local mirrors and the public ModelScope repository API.
+
+The catalog exposes the small interface consumed by :class:`GrowingProducer`:
+
+* :meth:`ShardCatalog.poll` discovers complete dataset batches and pins a revision.
+* :meth:`ShardCatalog.metadata` loads and verifies ``build_meta`` / splits /
+  shard index / recordings.
+* :meth:`ShardCatalog.fetch` atomically stages a file locally or over HTTP.
+
+No credentials are used.  Local mirrors contain ``corpus/<dataset>/`` roots
+written by :class:`neobert.eeg.shards.ShardWriter`; remote discovery follows
+the public ModelScope dataset API and resolves files through
+``/datasets/<repo>/resolve/<revision>/<path>``.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import logging
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import time
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+import urllib.error
+import urllib.parse
+import urllib.request
+
+log = logging.getLogger("neobert.eeg.shard_catalog")
+
+__all__ = [
+    "ShardCatalog",
+    "CatalogError",
+    "audit_mirror",
+    "seal_mirror",
+    "main",
+]
+
+_CHUNK = 1 << 20
+_PARTIAL_STATES = {"partial", "interrupted", "pending", "running", "failed", "incomplete", "uploading"}
+
+
+class CatalogError(RuntimeError):
+    """Catalog discovery/fetch failure."""
+
+
+# ---------------------------------------------------------------------------
+# small helpers
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(_CHUNK), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _safe_rel(value: str) -> str:
+    rel = str(value).replace("\\", "/").lstrip("/")
+    parts = Path(rel).parts
+    if not rel or any(part in ("..", ".", "") for part in parts):
+        raise CatalogError(f"invalid relative path: {value!r}")
+    return rel
+
+
+def _fmt_for(path: str, meta: Optional[Mapping[str, Any]] = None) -> str:
+    if meta and meta.get("manifest_format") in ("parquet", "jsonl"):
+        return str(meta["manifest_format"])
+    return "parquet" if str(path).lower().endswith(".parquet") else "jsonl"
+
+
+def _read_table_path(path: Path, fmt: str) -> List[Dict[str, Any]]:
+    if fmt == "jsonl":
+        rows: List[Dict[str, Any]] = []
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if line:
+                    rows.append(json.loads(line))
+        return rows
+    try:
+        import pyarrow.parquet as pq  # type: ignore
+    except ImportError as exc:  # pragma: no cover - depends on environment
+        raise CatalogError(f"pyarrow is required to read {path}") from exc
+    table = pq.read_table(path)
+    return [] if table.num_rows == 0 else table.to_pylist()
+
+
+def _read_table_bytes(data: bytes, fmt: str, name: str) -> List[Dict[str, Any]]:
+    if fmt == "jsonl":
+        rows: List[Dict[str, Any]] = []
+        for line in data.decode("utf-8").splitlines():
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+        return rows
+    try:
+        import pyarrow.parquet as pq  # type: ignore
+    except ImportError as exc:  # pragma: no cover
+        raise CatalogError(f"pyarrow is required to read {name}") from exc
+    table = pq.read_table(io.BytesIO(data))
+    return [] if table.num_rows == 0 else table.to_pylist()
+
+
+def _read_json_file(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _entry_size(entry: Mapping[str, Any]) -> Optional[int]:
+    for key in ("size", "Size", "file_size", "FileSize", "length", "Length"):
+        value = entry.get(key)
+        if value is not None:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _entry_sha(entry: Mapping[str, Any]) -> Optional[str]:
+    for key in ("sha256", "Sha256", "SHA256", "hash", "Hash", "content_sha256"):
+        value = entry.get(key)
+        if isinstance(value, str) and value.strip():
+            digest = value.strip().strip('"')
+            if ":" in digest:
+                digest = digest.split(":", 1)[1]
+            return digest.lower()
+    lfs = entry.get("lfs") or entry.get("Lfs")
+    if isinstance(lfs, Mapping):
+        return _entry_sha(lfs)
+    return None
+
+
+def _entry_path(entry: Mapping[str, Any], default_prefix: str = "") -> Optional[str]:
+    for key in ("Path", "path", "FullPath", "full_path", "FilePath", "Name", "name"):
+        value = entry.get(key)
+        if isinstance(value, str) and value.strip():
+            path = value.strip().replace("\\", "/").lstrip("/")
+            if default_prefix and not path.startswith(default_prefix.rstrip("/") + "/"):
+                path = f"{default_prefix.rstrip('/')}/{path}"
+            return path
+    return None
+
+
+def _is_dir_entry(entry: Mapping[str, Any]) -> bool:
+    kind = str(entry.get("Type") or entry.get("type") or entry.get("kind") or "").lower()
+    if kind in ("tree", "dir", "directory", "folder"):
+        return True
+    return bool(entry.get("IsDir") or entry.get("is_dir") or entry.get("isdir"))
+
+
+def _parse_report_status(payload: Any) -> Tuple[str, Optional[str]]:
+    if not isinstance(payload, Mapping):
+        return "partial", "ingest_report.json is not a JSON object"
+    status = str(payload.get("status") or "").lower()
+    if not status:
+        return "partial", "ingest_report.json has no status"
+    if payload.get("interrupted") or payload.get("partial") is True:
+        return status if status in _PARTIAL_STATES else "partial", "report marks partial/interrupted"
+    if status != "ok" or status in _PARTIAL_STATES:
+        return status, f"ingest_report status is {status!r}"
+    if payload.get("errors"):
+        return "partial", "ingest_report contains errors"
+    return "ok", None
+
+
+def _check_local_report(root: Path) -> Tuple[bool, str, Optional[str]]:
+    report_path = root / "ingest_report.json"
+    if report_path.is_file():
+        try:
+            status, reason = _parse_report_status(_read_json_file(report_path))
+        except Exception as exc:
+            return False, "partial", f"unreadable ingest_report.json: {exc}"
+        if status != "ok":
+            return False, status, reason
+    for marker in ("INTERRUPTED", "PARTIAL", ".partial", "upload.part", "READY.part"):
+        if (root / marker).exists():
+            return False, "partial", f"marker {marker} present"
+    return True, "ok", None
+
+
+def _file_exists_nonempty(path: Path, expected_size: Optional[int] = None) -> Optional[str]:
+    if not path.is_file():
+        return f"missing file {path.name}"
+    size = path.stat().st_size
+    if expected_size is not None and size != int(expected_size):
+        return f"size mismatch for {path.name}: {size} != {expected_size}"
+    if size <= 0:
+        return f"empty file {path.name}"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# catalog
+
+
+class ShardCatalog:
+    """Discover, verify and fetch layer2_v2 shard batches."""
+
+    def __init__(self, source: Mapping[str, Any], cache_dir: Path):
+        self.source = dict(source or {})
+        self.cache_dir = Path(cache_dir)
+        self.kind = str(self.source.get("kind", "modelscope_shards"))
+        self.repo_id = str(self.source.get("repo_id", "") or "")
+        self.discovery = dict(self.source.get("discovery") or {})
+        self.download = dict(self.source.get("download") or {})
+        branch = self.source.get("revision") or self.discovery.get("revision") or self.discovery.get("branch")
+        self.branch = str(branch or "master")
+        self.api_base = str(
+            self.source.get("api_base")
+            or self.source.get("endpoint")
+            or self.source.get("base_url")
+            or "https://modelscope.cn"
+        ).rstrip("/")
+        mirror = self.source.get("mirror_dir")
+        if not mirror:
+            acq = self.source.get("acquire")
+            if isinstance(acq, Mapping):
+                mirror = acq.get("mirror_dir")
+        self.mirror_dir = Path(os.path.expandvars(str(mirror))).expanduser() if mirror else None
+        self._lock = __import__("threading").Lock()
+        self._known_batches: Dict[str, Dict[str, Any]] = {}
+        self._remote_meta_cache: Dict[str, Dict[str, Any]] = {}
+        self._remote_revision: Optional[str] = None
+        self._dataset_id: Optional[str] = None
+        self._timeout = float(self.download.get("timeout", 60.0))
+        self._retries = max(0, int(self.download.get("retries", 3)))
+        self._resume = bool(self.download.get("resume", True))
+
+    @property
+    def dataset(self) -> str:
+        return self.repo_id.split("/")[-1] if self.repo_id else ""
+
+    @property
+    def local(self) -> bool:
+        return self.mirror_dir is not None
+
+    # ------------------------------------------------------------------
+    # discovery
+
+    def poll(self) -> Dict[str, Any]:
+        if self.local:
+            return self._poll_local()
+        return self._poll_remote()
+
+    def _local_roots(self) -> List[Tuple[str, Path, Path]]:
+        """Return ``(dataset, relative_root, absolute_root)`` sorted."""
+        mirror = self.mirror_dir
+        if mirror is None:
+            return []
+        corpus = mirror / "corpus"
+        if not corpus.is_dir():
+            return []
+        roots: List[Tuple[str, Path, Path]] = []
+        for ds_dir in sorted((p for p in corpus.iterdir() if p.is_dir()), key=lambda p: p.name):
+            if (ds_dir / "build_meta.json").is_file():
+                roots.append((ds_dir.name, ds_dir.relative_to(mirror), ds_dir))
+            else:
+                for child in sorted((p for p in ds_dir.iterdir() if p.is_dir()), key=lambda p: p.name):
+                    if (child / "build_meta.json").is_file():
+                        roots.append((ds_dir.name, child.relative_to(mirror), child))
+        roots.sort(key=lambda item: (item[0].lower(), item[1].as_posix()))
+        return roots
+
+    def _sealed_info(self) -> Tuple[bool, Optional[str], Optional[str], Optional[List[Dict[str, Any]]]]:
+        if self.mirror_dir is None:
+            return False, None, None, None
+        path = self.mirror_dir / "catalog" / "SEALED.json"
+        if not path.is_file():
+            return False, None, None, None
+        try:
+            payload = _read_json_file(path)
+        except Exception:
+            return False, None, None, None
+        if not isinstance(payload, Mapping) or payload.get("sealed") is False:
+            return False, None, None, None
+        seq = payload.get("sequence")
+        rev = payload.get("revision")
+        descs = payload.get("descriptors") or payload.get("batches")
+        return (
+            True,
+            str(seq) if seq is not None else None,
+            str(rev) if rev is not None else None,
+            list(descs) if isinstance(descs, list) else None,
+        )
+
+    def _local_revision(self) -> Optional[str]:
+        if self.mirror_dir is None:
+            return None
+        for name in (
+            "catalog/REVISION", "catalog/revision", "catalog/COMMIT",
+            "catalog/COMMIT_SHA", "REVISION", ".revision",
+        ):
+            path = self.mirror_dir / name
+            if path.is_file():
+                value = path.read_text(encoding="utf-8").strip()
+                if value:
+                    return value
+        return None
+
+    def _poll_local(self) -> Dict[str, Any]:
+        mirror = self.mirror_dir
+        pending: List[Dict[str, Any]] = []
+        raw_batches: List[Dict[str, Any]] = []
+        meta_hashes: List[str] = []
+        if mirror is not None:
+            for dataset, rel_root, abs_root in self._local_roots():
+                ok, status, reason = _check_local_report(abs_root)
+                if not ok:
+                    pending.append({
+                        "dataset": dataset, "root": rel_root.as_posix(),
+                        "status": status, "reason": reason,
+                    })
+                    continue
+                try:
+                    loaded = self._load_local_metadata(abs_root)
+                    descriptors = self._descriptors_from_metadata(
+                        dataset=dataset, root=rel_root.as_posix(),
+                        meta=loaded["meta"], index=loaded["index"],
+                        revision="pending",
+                        computed_meta_sha=_sha256_file(abs_root / "build_meta.json"),
+                        meta_size=(abs_root / "build_meta.json").stat().st_size,
+                        sizes=self._local_global_sizes(abs_root, loaded["meta"]),
+                        base_batch_id=self._base_batch_id(dataset, rel_root, loaded["meta"]),
+                    )
+                    meta_hashes.append(descriptors[0]["meta_sha256"])
+                    raw_batches.extend(descriptors)
+                except Exception as exc:
+                    pending.append({
+                        "dataset": dataset, "root": rel_root.as_posix(),
+                        "status": "invalid",
+                        "reason": f"{type(exc).__name__}: {exc}",
+                    })
+        sealed, sealed_seq, sealed_rev, sealed_descs = self._sealed_info()
+        marker_rev = self._local_revision()
+        if sealed_rev:
+            revision = sealed_rev
+        elif marker_rev:
+            revision = marker_rev
+        else:
+            revision = _sha256_bytes(
+                json.dumps(sorted(meta_hashes)).encode("utf-8")
+            ) if meta_hashes else ""
+        raw_batches.sort(key=self._descriptor_sort_key)
+        sequence = sealed_seq or self._sequence_for(raw_batches)
+        for desc in raw_batches:
+            desc["revision"] = revision
+            desc["sequence"] = sequence
+            desc["catalog_sequence"] = sequence
+            self._remember_batch(desc)
+        return {
+            "revision": revision,
+            "sequence": sequence,
+            "sealed": bool(sealed),
+            "pending": pending,
+            "batches": raw_batches,
+        }
+
+    @staticmethod
+    def _descriptor_sort_key(desc: Mapping[str, Any]) -> Tuple[str, str, str, str]:
+        return (
+            str(desc.get("dataset", "")).lower(),
+            str(desc.get("root", "")),
+            str(desc.get("split", "")),
+            str(desc.get("batch_id", "")),
+        )
+
+    @staticmethod
+    def _base_batch_id(dataset: str, rel_root: Path, meta: Mapping[str, Any]) -> str:
+        if meta.get("batch_id"):
+            return str(meta["batch_id"])
+        parts = rel_root.parts
+        if len(parts) > 2 and parts[-1] != dataset:
+            return str(parts[-1])
+        return str(dataset)
+
+    @staticmethod
+    def _sequence_for(descriptors: Iterable[Mapping[str, Any]]) -> str:
+        identities = sorted(
+            [
+                str(d.get("dataset", "")),
+                str(d.get("batch_id", "")),
+                str(d.get("split", "")),
+                str(d.get("meta_sha256", "")),
+            ]
+            for d in descriptors
+        )
+        return hashlib.sha256(
+            json.dumps(identities, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:16]
+
+    def _local_global_sizes(self, root: Path, meta: Mapping[str, Any]) -> Dict[str, int]:
+        sizes: Dict[str, int] = {}
+        for key in ("shard_index_file", "recordings_file", "splits_file"):
+            name = meta.get(key)
+            if name and (root / str(name)).is_file():
+                sizes[str(name)] = (root / str(name)).stat().st_size
+        return sizes
+
+    def _descriptors_from_metadata(
+        self,
+        *,
+        dataset: str,
+        root: str,
+        meta: Mapping[str, Any],
+        index: Sequence[Mapping[str, Any]],
+        revision: str,
+        computed_meta_sha: str,
+        meta_size: int,
+        sizes: Mapping[str, int],
+        base_batch_id: str,
+    ) -> List[Dict[str, Any]]:
+        by_split: Dict[str, List[Mapping[str, Any]]] = {}
+        for row in index:
+            split_id = int(row.get("split", 0))
+            if split_id == 0:
+                by_split.setdefault("train", []).append(row)
+            elif split_id == 1:
+                by_split.setdefault("val", []).append(row)
+        if not by_split:
+            raise CatalogError("shard index has no train or val rows")
+        files: Dict[str, Dict[str, Any]] = {
+            "build_meta.json": {"size": int(meta_size), "sha256": computed_meta_sha}
+        }
+        for key, sha_key in (
+            ("shard_index_file", "shard_index_sha256"),
+            ("recordings_file", "recordings_sha256"),
+            ("splits_file", "splits_sha256"),
+        ):
+            name = meta.get(key)
+            if name:
+                entry: Dict[str, Any] = {}
+                if name in sizes:
+                    entry["size"] = int(sizes[name])
+                if meta.get(sha_key):
+                    entry["sha256"] = str(meta[sha_key]).lower()
+                if entry:
+                    files[str(name)] = entry
+        descriptors: List[Dict[str, Any]] = []
+        for split in sorted(by_split, key=lambda s: 0 if s == "train" else 1):
+            rows = by_split[split]
+            desc: Dict[str, Any] = {
+                "dataset": dataset,
+                "batch_id": base_batch_id,
+                "revision": revision,
+                "root": root,
+                "meta_sha256": computed_meta_sha,
+                "meta_size": int(meta_size),
+                "split": split,
+                "shard_index_size": int(sizes.get(str(meta.get("shard_index_file")), 0)),
+                "recordings_size": int(sizes.get(str(meta.get("recordings_file")), 0)),
+                "splits_size": int(sizes.get(str(meta.get("splits_file")), 0)),
+                "files": dict(files),
+                "shard_count": len(rows),
+                "window_count": sum(int(r.get("n_rows", 0) or 0) for r in rows),
+                "total_bytes": sum(
+                    int(r.get("size_bytes", 0) or 0) + int(r.get("manifest_size", 0) or 0)
+                    for r in rows
+                ),
+                "generation": meta.get("generation"),
+            }
+            descriptors.append(desc)
+        return descriptors
+
+    def _remember_batch(self, desc: Mapping[str, Any]) -> None:
+        batch = dict(desc)
+        self._known_batches[str(batch.get("batch_id", ""))] = batch
+        self._known_batches[
+            f"{str(batch.get('dataset', '')).lower()}:{batch.get('batch_id', '')}:{batch.get('split', '')}"
+        ] = batch
+
+    # ------------------------------------------------------------------
+    # local metadata / validation
+
+    def _load_local_metadata(self, root: Path) -> Dict[str, Any]:
+        meta_path = root / "build_meta.json"
+        if not meta_path.is_file():
+            raise CatalogError(f"missing build_meta.json in {root}")
+        meta = _read_json_file(meta_path)
+        if not isinstance(meta, Mapping):
+            raise CatalogError("build_meta.json is not an object")
+        fmt = _fmt_for(str(meta.get("shard_index_file", "")), meta)
+        loaded: Dict[str, Any] = {"meta": dict(meta)}
+        for key, file_key, sha_key in (
+            ("splits", "splits_file", "splits_sha256"),
+            ("index", "shard_index_file", "shard_index_sha256"),
+            ("recordings", "recordings_file", "recordings_sha256"),
+        ):
+            name = meta.get(file_key)
+            if not name:
+                raise CatalogError(f"build_meta missing {file_key}")
+            rel = _safe_rel(str(name))
+            path = root / rel
+            if not path.is_file() or path.stat().st_size <= 0:
+                raise CatalogError(f"missing or empty global file {rel}")
+            expected = meta.get(sha_key)
+            if expected and _sha256_file(path).lower() != str(expected).lower():
+                raise CatalogError(f"metadata sha256 mismatch for {rel}")
+            if key == "splits":
+                payload = _read_json_file(path)
+                if not isinstance(payload, Mapping):
+                    raise CatalogError("splits file is not an object")
+                loaded["splits"] = payload
+            elif key == "index":
+                rows = _read_table_path(path, _fmt_for(rel, meta))
+                if not isinstance(rows, list):
+                    raise CatalogError("shard index is not a row table")
+                loaded["index"] = rows
+            else:
+                rows = _read_table_path(path, _fmt_for(rel, meta))
+                if not isinstance(rows, list):
+                    raise CatalogError("recordings table is not a row table")
+                loaded["recordings"] = rows
+        index = loaded.get("index") or []
+        if not index:
+            raise CatalogError("shard index is empty")
+        for row in index:
+            shard_rel = _safe_rel(str(row.get("shard_relpath") or ""))
+            manifest_rel = _safe_rel(str(row.get("manifest_relpath") or ""))
+            expected_shard = row.get("size_bytes")
+            expected_manifest = row.get("manifest_size")
+            if expected_shard is None or expected_manifest is None:
+                raise CatalogError(f"index row {shard_rel} lacks sizes")
+            err = _file_exists_nonempty(root / shard_rel, int(expected_shard))
+            if err:
+                raise CatalogError(f"shard invalid: {err}")
+            err = _file_exists_nonempty(root / manifest_rel, int(expected_manifest))
+            if err:
+                raise CatalogError(f"manifest invalid: {err}")
+        return loaded
+
+    # ------------------------------------------------------------------
+    # metadata(batch)
+
+    def _resolve_batch(self, batch: Any) -> Dict[str, Any]:
+        if isinstance(batch, Mapping):
+            return dict(batch)
+        key = str(batch)
+        if key in self._known_batches:
+            return dict(self._known_batches[key])
+        for candidate in self._known_batches.values():
+            if str(candidate.get("batch_id")) == key:
+                return dict(candidate)
+        raise CatalogError(f"unknown batch descriptor: {batch!r}")
+
+    def metadata(self, batch: Any) -> Dict[str, Any]:
+        desc = self._resolve_batch(batch)
+        if self.local and self.mirror_dir is not None:
+            root_rel = _safe_rel(str(desc.get("root") or f"corpus/{desc.get('dataset')}"))
+            root = self.mirror_dir / root_rel
+            loaded = self._load_local_metadata(root)
+            meta = loaded["meta"]
+            meta_path = root / "build_meta.json"
+            expected_meta = desc.get("meta_sha256")
+            if expected_meta and _sha256_file(meta_path).lower() != str(expected_meta).lower():
+                raise CatalogError("build_meta.json sha256 differs from descriptor")
+            return {
+                "meta": dict(meta),
+                "splits": dict(loaded["splits"]),
+                "index": [dict(r) for r in loaded["index"]],
+                "recordings": [dict(r) for r in loaded["recordings"]],
+            }
+        return self._remote_metadata(desc)
+
+    # ------------------------------------------------------------------
+    # ModelScope remote API
+
+    def _http_get_json(self, url: str) -> Any:
+        last: Optional[Exception] = None
+        attempts = self._retries + 1
+        for attempt in range(attempts):
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": "neobert-eeg-catalog/1", "Accept": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=self._timeout) as response:
+                    raw = response.read()
+                return json.loads(raw.decode("utf-8"))
+            except Exception as exc:  # urllib errors / JSON errors
+                last = exc
+                if attempt + 1 < attempts:
+                    time.sleep(min(1.0 * (attempt + 1), 5.0))
+        raise CatalogError(f"GET {url} failed: {last}")
+
+    @staticmethod
+    def _data_payload(payload: Any) -> Any:
+        if isinstance(payload, Mapping):
+            if "Data" in payload:
+                return payload["Data"]
+            if "data" in payload:
+                return payload["data"]
+        return payload
+
+    @staticmethod
+    def _extract_revision(payload: Any) -> Optional[str]:
+        if not isinstance(payload, Mapping):
+            return None
+        holders = (payload, payload.get("Data"), payload.get("data"))
+        candidates: List[str] = []
+        for holder in holders:
+            if not isinstance(holder, Mapping):
+                continue
+            for key in (
+                "Revision", "revision", "CommitId", "commit_id",
+                "LatestRevision", "latest_revision",
+            ):
+                value = holder.get(key)
+                if isinstance(value, str) and value.strip():
+                    candidates.append(value.strip())
+            # Data.LatestCommitter may be an object {ShortId, Id, CommitId, ...}.
+            for key in (
+                "LatestCommitter", "latest_committer", "LatestCommit", "latest_commit",
+            ):
+                value = holder.get(key)
+                if isinstance(value, str) and value.strip():
+                    candidates.append(value.strip())
+                if isinstance(value, Mapping):
+                    for subkey in ("Id", "id", "CommitId", "commit_id", "ShortId", "short_id"):
+                        sub = value.get(subkey)
+                        if isinstance(sub, str) and sub.strip():
+                            candidates.append(sub.strip())
+        if not candidates:
+            return None
+        for candidate in candidates:
+            text = str(candidate)
+            if len(text) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in text):
+                return text
+        return candidates[0]
+
+    @staticmethod
+    def _entry_revision(entry: Mapping[str, Any]) -> Optional[str]:
+        for key in ("Revision", "revision", "CommitId", "commit_id"):
+            value = entry.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    @staticmethod
+    def _looks_immutable_revision(value: Any) -> bool:
+        text = str(value or "").strip()
+        return len(text) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in text)
+
+    def _tree_page_revision(self, revision: Optional[str], page: int) -> str:
+        if page == 1:
+            return self._initial_tree_revision(revision)
+        return str(revision or self.branch)
+
+    def _initial_tree_revision(self, revision: Optional[str]) -> str:
+        """Revision used for the first tree page.
+
+        Full commit SHAs are immutable and used as-is.  A short committer
+        hint or the configured branch is only a lookup handle for page 1; the
+        full file Revision returned there becomes the pinned revision for all
+        subsequent pages and resolve URLs.
+        """
+        if revision and self._looks_immutable_revision(revision):
+            return str(revision)
+        return str(self.branch)
+
+    def _dataset_info(self) -> Dict[str, Any]:
+        if not self.repo_id:
+            raise CatalogError("source.repo_id is required for remote discovery")
+        url = f"{self.api_base}/api/v1/datasets/{urllib.parse.quote(self.repo_id, safe='/')}"
+        payload = self._http_get_json(url)
+        data = self._data_payload(payload)
+        if isinstance(data, Mapping):
+            for key in ("Id", "id", "DatasetId", "dataset_id"):
+                value = data.get(key)
+                if value is not None:
+                    self._dataset_id = str(value)
+                    break
+        if self._dataset_id is None:
+            raise CatalogError("dataset info response lacks Data.Id")
+        return data if isinstance(data, Mapping) else {}
+
+    def _remote_tree(self) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+        info = self._dataset_info()
+        explicit = self.source.get("revision") or self.discovery.get("revision")
+        revision = str(explicit) if explicit else self._extract_revision(
+            {"Data": info}
+        )
+        page_size = 100
+        page = 1
+        entries: List[Dict[str, Any]] = []
+        seen_paths = set()
+        while page <= 1000:
+            params = urllib.parse.urlencode({
+                "Revision": self._tree_page_revision(revision, page),
+                "Root": "corpus",
+                "Recursive": "true",
+                "PageNumber": str(page),
+                "PageSize": str(page_size),
+            })
+            url = (
+                f"{self.api_base}/api/v1/datasets/"
+                f"{urllib.parse.quote(str(self._dataset_id), safe='')}/repo/tree?{params}"
+            )
+            payload = self._http_get_json(url)
+            response_rev = self._extract_revision(payload) or self._extract_revision(
+                {"Data": self._data_payload(payload)}
+            )
+            data = self._data_payload(payload)
+            files: List[Any] = []
+            total: Optional[int] = None
+            if isinstance(data, list):
+                files = data
+            elif isinstance(data, Mapping):
+                for key in ("Files", "files", "Items", "items", "FileList", "file_list"):
+                    value = data.get(key)
+                    if isinstance(value, list):
+                        files = value
+                        break
+                for key in ("Total", "total", "TotalCount", "total_count"):
+                    if data.get(key) is not None:
+                        try:
+                            total = int(data[key])
+                        except (TypeError, ValueError):
+                            total = None
+                        break
+                if total is None:
+                    for key in ("Total", "total", "TotalCount", "total_count"):
+                        if isinstance(payload, Mapping) and payload.get(key) is not None:
+                            try:
+                                total = int(payload[key])
+                            except (TypeError, ValueError):
+                                total = None
+                            break
+            # File entries carry the immutable full Revision.  Prefer it over
+            # short branch/committer hints, which may be mutable or ambiguous.
+            file_revision = None
+            for entry in files:
+                if isinstance(entry, Mapping):
+                    candidate = self._entry_revision(entry)
+                    if candidate:
+                        file_revision = candidate
+                        break
+            if explicit:
+                candidate = str(explicit)
+                if response_rev and response_rev != candidate and revision is None:
+                    revision = response_rev
+            elif page == 1:
+                pinned = file_revision or response_rev or revision
+                if pinned:
+                    revision = pinned
+            else:
+                observed = file_revision or response_rev
+                if observed and revision and observed != revision:
+                    raise CatalogError(
+                        "repository HEAD moved during tree listing: "
+                        f"pinned revision {revision} vs observed {observed}"
+                    )
+            if not files:
+                break
+            new_on_page = 0
+            for entry in files:
+                if not isinstance(entry, Mapping) or _is_dir_entry(entry):
+                    continue
+                path = _entry_path(entry)
+                if not path:
+                    continue
+                if path in seen_paths:
+                    continue
+                seen_paths.add(path)
+                new_on_page += 1
+                entries.append(entry)
+            if len(files) < page_size and (total is None or len(seen_paths) >= total):
+                break
+            if total is not None and len(seen_paths) >= total:
+                break
+            if new_on_page == 0:
+                break
+            page += 1
+        revision = self._pinned_revision_candidate(revision)
+        if not explicit and (revision == self.branch or not revision):
+            # Never silently fall back to a mutable branch name.
+            raise CatalogError(
+                f"could not pin an immutable revision for {self.repo_id} "
+                f"from ModelScope tree metadata (branch {self.branch!r})"
+            )
+        return entries, revision
+
+    def _pinned_revision_candidate(self, revision: Optional[str]) -> str:
+        return str(revision or self.branch)
+
+    def _remote_groups(self, entries: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str, Mapping[str, Any]]]:
+        groups: Dict[str, Dict[str, Mapping[str, Any]]] = {}
+        for entry in entries:
+            path = _entry_path(entry)
+            if not path:
+                continue
+            if path.endswith("/build_meta.json"):
+                root = path[: -len("/build_meta.json")]
+            else:
+                continue
+            root_entries: Dict[str, Mapping[str, Any]] = {}
+            prefix = root.rstrip("/") + "/"
+            for item in entries:
+                ipath = _entry_path(item)
+                if ipath and ipath.startswith(prefix):
+                    root_entries[ipath[len(prefix):]] = item
+            groups[root] = root_entries
+        return groups
+
+    def _remote_url(self, revision: str, path: str) -> str:
+        return (
+            f"{self.api_base}/datasets/"
+            f"{urllib.parse.quote(self.repo_id, safe='/')}/resolve/"
+            f"{urllib.parse.quote(str(revision), safe='')}/"
+            f"{urllib.parse.quote(_safe_rel(path), safe='/')}"
+        )
+
+    def _remote_download_bytes(
+        self,
+        url: str,
+        expected_size: Optional[int],
+        expected_sha: Optional[str],
+        *,
+        raise_on_404: bool = False,
+    ) -> bytes:
+        last: Optional[Exception] = None
+        for attempt in range(self._retries + 1):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "neobert-eeg-catalog/1"})
+                try:
+                    with urllib.request.urlopen(req, timeout=self._timeout) as response:
+                        data = response.read()
+                except urllib.error.HTTPError as http_error:
+                    if int(getattr(http_error, "code", 0)) == 404 and not raise_on_404:
+                        return b""
+                    raise
+                if expected_size is not None and len(data) != int(expected_size):
+                    raise CatalogError(
+                        f"remote size mismatch for {url}: {len(data)} != {expected_size}"
+                    )
+                if expected_sha and _sha256_bytes(data).lower() != str(expected_sha).lower():
+                    raise CatalogError(f"remote sha256 mismatch for {url}")
+                return data
+            except urllib.error.HTTPError as exc:
+                if int(getattr(exc, "code", 0)) == 404 and not raise_on_404:
+                    return b""
+                if int(getattr(exc, "code", 0)) == 404 and raise_on_404:
+                    raise CatalogError(f"remote GET {url} failed: 404") from exc
+                last = exc
+                if attempt < self._retries:
+                    time.sleep(min(1.0 * (attempt + 1), 5.0))
+            except Exception as exc:
+                last = exc
+                if attempt < self._retries:
+                    time.sleep(min(1.0 * (attempt + 1), 5.0))
+        if isinstance(last, CatalogError):
+            raise last
+        raise CatalogError(f"remote GET {url} failed: {last}")
+
+    def _remote_revision_value(self, entries: Sequence[Mapping[str, Any]], tree_rev: Optional[str]) -> str:
+        explicit = self.source.get("revision") or self.discovery.get("revision")
+        if explicit:
+            return str(explicit)
+        if tree_rev:
+            return str(tree_rev)
+        return self.branch
+
+    def _poll_remote(self) -> Dict[str, Any]:
+        entries, tree_rev = self._remote_tree()
+        revision = self._remote_revision_value(entries, tree_rev)
+        self._remote_revision = revision
+        path_entries: Dict[str, Mapping[str, Any]] = {}
+        for entry in entries:
+            path = _entry_path(entry)
+            if path:
+                path_entries[path] = entry
+        groups = self._remote_groups(entries)
+        pending: List[Dict[str, Any]] = []
+        descriptors: List[Dict[str, Any]] = []
+        meta_hashes: List[str] = []
+
+        # Optional remote seal marker.  The corpus listing is rooted at
+        # `corpus`, so catalog/SEALED.json is fetched directly at the pinned
+        # revision; a 404/absent marker simply means not sealed.
+        sealed = False
+        sealed_seq: Optional[str] = None
+        sealed_rev: Optional[str] = None
+        seal_candidates = [
+            ("catalog/SEALED.json", path_entries.get("catalog/SEALED.json")),
+            ("corpus/SEALED.json", path_entries.get("corpus/SEALED.json")),
+        ]
+        for seal_path, seal_entry in seal_candidates:
+            try:
+                data = self._remote_download_bytes(
+                    self._remote_url(revision, seal_path),
+                    _entry_size(seal_entry) if seal_entry else None,
+                    _entry_sha(seal_entry) if seal_entry else None,
+                    raise_on_404=True,
+                )
+            except CatalogError:
+                continue
+            try:
+                payload = json.loads(data.decode("utf-8"))
+            except Exception:
+                continue
+            if isinstance(payload, Mapping) and payload.get("sealed") is not False:
+                sealed = True
+                if payload.get("sequence") is not None:
+                    sealed_seq = str(payload["sequence"])
+                if payload.get("revision"):
+                    sealed_rev = str(payload["revision"])
+                break
+
+        for root, files in sorted(groups.items(), key=lambda item: item[0]):
+            parts = root.split("/")
+            if len(parts) < 2 or parts[0] != "corpus":
+                continue
+            dataset = parts[1]
+            root_entries = files
+            report = root_entries.get("ingest_report.json")
+            if report is not None:
+                try:
+                    raw = self._remote_download_bytes(
+                        self._remote_url(revision, f"{root}/ingest_report.json"),
+                        _entry_size(report), _entry_sha(report),
+                    )
+                    status, reason = _parse_report_status(json.loads(raw.decode("utf-8")))
+                except Exception as exc:
+                    status, reason = "partial", f"cannot read ingest_report: {exc}"
+                if status != "ok":
+                    pending.append({
+                        "dataset": dataset, "root": root,
+                        "status": status, "reason": reason,
+                    })
+                    continue
+            try:
+                meta_entry = root_entries.get("build_meta.json")
+                if meta_entry is None:
+                    raise CatalogError("missing build_meta.json entry")
+                meta_path = f"{root}/build_meta.json"
+                meta_raw = self._remote_download_bytes(
+                    self._remote_url(revision, meta_path),
+                    _entry_size(meta_entry), _entry_sha(meta_entry),
+                )
+                meta = json.loads(meta_raw.decode("utf-8"))
+                if not isinstance(meta, Mapping):
+                    raise CatalogError("build_meta.json is not an object")
+                meta_sha = _sha256_bytes(meta_raw)
+                globals_data: Dict[str, Any] = {}
+                sizes: Dict[str, int] = {"build_meta.json": len(meta_raw)}
+                for key, file_key, sha_key, json_only in (
+                    ("splits", "splits_file", "splits_sha256", True),
+                    ("index", "shard_index_file", "shard_index_sha256", False),
+                    ("recordings", "recordings_file", "recordings_sha256", False),
+                ):
+                    name = meta.get(file_key)
+                    if not name:
+                        raise CatalogError(f"build_meta missing {file_key}")
+                    rel = _safe_rel(str(name))
+                    entry = root_entries.get(rel)
+                    if entry is None:
+                        raise CatalogError(f"missing global file entry {rel}")
+                    raw = self._remote_download_bytes(
+                        self._remote_url(revision, f"{root}/{rel}"),
+                        _entry_size(entry),
+                        meta.get(sha_key),
+                    )
+                    if not raw:
+                        raise CatalogError(f"empty global file {rel}")
+                    expected = meta.get(sha_key)
+                    if expected and _sha256_bytes(raw).lower() != str(expected).lower():
+                        raise CatalogError(f"metadata sha256 mismatch for {rel}")
+                    sizes[rel] = len(raw)
+                    if json_only:
+                        payload = json.loads(raw.decode("utf-8"))
+                        if not isinstance(payload, Mapping):
+                            raise CatalogError("splits file is not an object")
+                        globals_data["splits"] = payload
+                    else:
+                        globals_data[key] = _read_table_bytes(raw, _fmt_for(rel, meta), rel)
+                index = globals_data.get("index") or []
+                if not index:
+                    raise CatalogError("shard index is empty")
+                for row in index:
+                    shard_rel = _safe_rel(str(row.get("shard_relpath") or ""))
+                    manifest_rel = _safe_rel(str(row.get("manifest_relpath") or ""))
+                    expected_shard = int(row.get("size_bytes", 0) or 0)
+                    expected_manifest = int(row.get("manifest_size", 0) or 0)
+                    if expected_shard <= 0 or expected_manifest <= 0:
+                        raise CatalogError("index row has zero/negative sizes")
+                    for rel, expected in ((shard_rel, expected_shard), (manifest_rel, expected_manifest)):
+                        entry = root_entries.get(rel)
+                        if entry is None:
+                            raise CatalogError(f"missing referenced file {rel}")
+                        esize = _entry_size(entry)
+                        if esize is not None and int(esize) != expected:
+                            raise CatalogError(
+                                f"size mismatch for {rel}: {esize} != {expected}"
+                            )
+                        if esize is not None and int(esize) <= 0:
+                            raise CatalogError(f"empty referenced file {rel}")
+                base_batch_id = str(meta.get("batch_id") or (
+                    parts[-1] if len(parts) > 2 else dataset
+                ))
+                descs = self._descriptors_from_metadata(
+                    dataset=dataset, root=root, meta=meta, index=index,
+                    revision=revision, computed_meta_sha=meta_sha,
+                    meta_size=len(meta_raw), sizes=sizes,
+                    base_batch_id=base_batch_id,
+                )
+                meta_hashes.append(meta_sha)
+                descriptors.extend(descs)
+                self._remote_meta_cache[f"{root}|{revision}|{meta_sha}"] = {
+                    "meta": dict(meta),
+                    "splits": dict(globals_data.get("splits") or {}),
+                    "index": [dict(r) for r in (globals_data.get("index") or [])],
+                    "recordings": [dict(r) for r in (globals_data.get("recordings") or [])],
+                }
+            except Exception as exc:
+                pending.append({
+                    "dataset": dataset, "root": root, "status": "invalid",
+                    "reason": f"{type(exc).__name__}: {exc}",
+                })
+        if sealed_rev:
+            revision = sealed_rev
+        descriptors.sort(key=self._descriptor_sort_key)
+        sequence = sealed_seq or self._sequence_for(descriptors)
+        for desc in descriptors:
+            desc["revision"] = revision
+            desc["sequence"] = sequence
+            desc["catalog_sequence"] = sequence
+            self._remember_batch(desc)
+        return {
+            "revision": revision,
+            "sequence": sequence,
+            "sealed": bool(sealed),
+            "pending": pending,
+            "batches": descriptors,
+        }
+
+    def _remote_metadata(self, desc: Mapping[str, Any]) -> Dict[str, Any]:
+        root = _safe_rel(str(desc.get("root") or f"corpus/{desc.get('dataset')}"))
+        revision = str(desc.get("revision") or self._remote_revision or self.branch)
+        meta_sha = str(desc.get("meta_sha256") or "")
+        cache_key = f"{root}|{revision}|{meta_sha}"
+        cached = self._remote_meta_cache.get(cache_key)
+        if cached is not None:
+            return json.loads(json.dumps(cached))
+        with tempfile.TemporaryDirectory(dir=str(self._ensure_cache_dir())) as tmp:
+            base = Path(tmp)
+            meta_dest = base / "build_meta.json"
+            self.fetch(desc, "build_meta.json", meta_dest, None, meta_sha or None)
+            meta = _read_json_file(meta_dest)
+            if not isinstance(meta, Mapping):
+                raise CatalogError("build_meta.json is not an object")
+            loaded: Dict[str, Any] = {"meta": dict(meta)}
+            for key, file_key, sha_key, json_only in (
+                ("splits", "splits_file", "splits_sha256", True),
+                ("index", "shard_index_file", "shard_index_sha256", False),
+                ("recordings", "recordings_file", "recordings_sha256", False),
+            ):
+                name = meta.get(file_key)
+                if not name:
+                    raise CatalogError(f"build_meta missing {file_key}")
+                rel = _safe_rel(str(name))
+                dest = base / rel
+                self.fetch(desc, rel, dest, None, meta.get(sha_key))
+                if json_only:
+                    payload = _read_json_file(dest)
+                    if not isinstance(payload, Mapping):
+                        raise CatalogError("splits file is not an object")
+                    loaded[key] = payload
+                else:
+                    loaded[key] = _read_table_path(dest, _fmt_for(rel, meta))
+            result = {
+                "meta": dict(loaded["meta"]),
+                "splits": dict(loaded["splits"]),
+                "index": [dict(r) for r in loaded["index"]],
+                "recordings": [dict(r) for r in loaded["recordings"]],
+            }
+            self._remote_meta_cache[cache_key] = result
+            return json.loads(json.dumps(result))
+
+    def _ensure_cache_dir(self) -> Path:
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        return self.cache_dir
+
+    # ------------------------------------------------------------------
+    # fetch
+
+    def fetch(
+        self,
+        batch: Any,
+        relpath: str,
+        dest: Path,
+        size: Optional[int],
+        sha256: Optional[str],
+    ) -> Path:
+        desc = self._resolve_batch(batch)
+        dest = Path(dest)
+        rel = _safe_rel(relpath)
+        expected_size = None if size is None else int(size)
+        expected_sha = str(sha256).strip().lower() if sha256 else None
+        if dest.exists() and dest.is_file() and self._matches(dest, expected_size, expected_sha):
+            return dest
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if self.local and self.mirror_dir is not None:
+            src = self._local_source_path(desc, rel)
+            return self._copy_local(src, dest, expected_size, expected_sha)
+        return self._fetch_remote(desc, rel, dest, expected_size, expected_sha)
+
+    @staticmethod
+    def _matches(path: Path, expected_size: Optional[int], expected_sha: Optional[str]) -> bool:
+        try:
+            if expected_size is not None and path.stat().st_size != expected_size:
+                return False
+            if expected_sha is not None and _sha256_file(path).lower() != expected_sha:
+                return False
+            return True
+        except OSError:
+            return False
+
+    def _local_source_path(self, desc: Mapping[str, Any], rel: str) -> Path:
+        assert self.mirror_dir is not None
+        root_rel = _safe_rel(str(desc.get("root") or f"corpus/{desc.get('dataset')}"))
+        root = self.mirror_dir / root_rel
+        if rel.startswith(root_rel.rstrip("/") + "/"):
+            rel = rel[len(root_rel.rstrip("/")) + 1:]
+        src = root / _safe_rel(rel)
+        if not src.is_file():
+            raise CatalogError(f"local source file missing: {src}")
+        return src
+
+    def _copy_local(
+        self,
+        src: Path,
+        dest: Path,
+        expected_size: Optional[int],
+        expected_sha: Optional[str],
+    ) -> Path:
+        part = dest.with_name(dest.name + ".part")
+        try:
+            part.unlink(missing_ok=True)
+            with src.open("rb") as inp, part.open("wb") as out:
+                shutil.copyfileobj(inp, out, _CHUNK)
+            if expected_size is not None and part.stat().st_size != expected_size:
+                raise CatalogError(
+                    f"size mismatch for {src.name}: {part.stat().st_size} != {expected_size}"
+                )
+            if expected_sha is not None and _sha256_file(part) != expected_sha:
+                raise CatalogError(f"sha256 mismatch for {src.name}")
+            if part.stat().st_size <= 0:
+                raise CatalogError(f"empty source file {src.name}")
+            os.replace(part, dest)
+            return dest
+        except Exception:
+            part.unlink(missing_ok=True)
+            raise
+
+    def _fetch_remote(
+        self,
+        desc: Mapping[str, Any],
+        rel: str,
+        dest: Path,
+        expected_size: Optional[int],
+        expected_sha: Optional[str],
+    ) -> Path:
+        root = _safe_rel(str(desc.get("root") or f"corpus/{desc.get('dataset')}"))
+        path = rel if rel.startswith(root.rstrip("/") + "/") else f"{root}/{rel}"
+        revision = str(desc.get("revision") or self._remote_revision or self.branch)
+        url = self._remote_url(revision, path)
+        part = dest.with_name(dest.name + ".part")
+        attempts = self._retries + 1
+        last: Optional[Exception] = None
+        for attempt in range(attempts):
+            try:
+                if part.exists() and not self._resume:
+                    part.unlink()
+                existing = part.stat().st_size if part.exists() else 0
+                headers = {"User-Agent": "neobert-eeg-catalog/1", "Accept-Encoding": "identity"}
+                if existing > 0:
+                    headers["Range"] = f"bytes={existing}-"
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=self._timeout) as response:
+                    status = getattr(response, "status", None) or response.getcode()
+                    mode = "ab" if (existing > 0 and status == 206) else "wb"
+                    with part.open(mode) as out:
+                        while True:
+                            chunk = response.read(_CHUNK)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                actual_size = part.stat().st_size
+                if expected_size is not None and actual_size != expected_size:
+                    raise CatalogError(
+                        f"size mismatch for {path}: {actual_size} != {expected_size}"
+                    )
+                if actual_size <= 0:
+                    raise CatalogError(f"empty remote file {path}")
+                if expected_sha is not None and _sha256_file(part).lower() != expected_sha:
+                    raise CatalogError(f"sha256 mismatch for {path}")
+                os.replace(part, dest)
+                return dest
+            except Exception as exc:
+                last = exc
+                if isinstance(exc, CatalogError) and ("mismatch" in str(exc) or "empty remote" in str(exc)):
+                    part.unlink(missing_ok=True)
+                if attempt + 1 < attempts:
+                    time.sleep(min(1.0 * (attempt + 1), 5.0))
+        if isinstance(last, CatalogError):
+            raise last
+        raise CatalogError(f"fetch {url} failed after {attempts} attempts: {last}")
+
+
+# ---------------------------------------------------------------------------
+# CLI helpers
+
+
+def audit_mirror(mirror: Path) -> Dict[str, Any]:
+    mirror = Path(mirror)
+    catalog = ShardCatalog({"kind": "modelscope_shards", "mirror_dir": str(mirror)}, mirror)
+    result = catalog.poll()
+    summary = {
+        "mirror": str(mirror),
+        "revision": result.get("revision"),
+        "sequence": result.get("sequence"),
+        "sealed": bool(result.get("sealed")),
+        "pending": result.get("pending", []),
+        "batches": result.get("batches", []),
+        "counts": {
+            "batches": len(result.get("batches", [])),
+            "pending": len(result.get("pending", [])),
+            "shards": sum(int(b.get("shard_count", 0)) for b in result.get("batches", [])),
+            "windows": sum(int(b.get("window_count", 0)) for b in result.get("batches", [])),
+            "bytes": sum(int(b.get("total_bytes", 0)) for b in result.get("batches", [])),
+        },
+    }
+    return summary
+
+
+def seal_mirror(
+    mirror: Path,
+    campaign: Optional[str],
+    output_file: Optional[Path] = None,
+) -> Path:
+    mirror = Path(mirror)
+    summary = audit_mirror(mirror)
+    if summary["pending"]:
+        raise CatalogError(
+            f"cannot seal mirror with pending/invalid datasets: "
+            f"{[p.get('dataset') for p in summary['pending']]}"
+        )
+    out_path = Path(output_file) if output_file else mirror / "catalog" / "SEALED.json"
+    payload = {
+        "version": 1,
+        "sealed": True,
+        "campaign": campaign,
+        "sequence": summary["sequence"],
+        "revision": summary["revision"],
+        "sealed_at": time.time(),
+        "descriptors": summary["batches"],
+        "batches": summary["batches"],
+        "pending": summary["pending"],
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(out_path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, out_path)
+    return out_path
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="neobert.eeg.shard_catalog")
+    sub = parser.add_subparsers(dest="command")
+    audit = sub.add_parser("audit", help="verify and summarize a local mirror")
+    audit.add_argument("--mirror", type=Path, required=True)
+    audit.add_argument("--output-file", type=Path, default=None)
+    seal = sub.add_parser("seal", help="write catalog/SEALED.json atomically")
+    seal.add_argument("--mirror", type=Path, required=True)
+    seal.add_argument("--campaign", required=True)
+    seal.add_argument("--output-file", type=Path, default=None)
+    args = parser.parse_args(argv)
+    if args.command == "audit":
+        try:
+            summary = audit_mirror(args.mirror)
+        except Exception as exc:
+            print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}), file=sys.stderr)
+            return 1
+        text = json.dumps(summary, indent=2, sort_keys=True)
+        if args.output_file:
+            args.output_file.parent.mkdir(parents=True, exist_ok=True)
+            args.output_file.write_text(text + "\n", encoding="utf-8")
+        print(text)
+        return 1 if summary["pending"] else 0
+    if args.command == "seal":
+        try:
+            path = seal_mirror(args.mirror, args.campaign, args.output_file)
+        except Exception as exc:
+            print(f"seal failed: {exc}", file=sys.stderr)
+            return 1
+        print(str(path))
+        return 0
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

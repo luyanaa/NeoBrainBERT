@@ -38,7 +38,7 @@ from .shards import DistributedChannelBucketSampler, ShardedEEGDataset
 
 log = logging.getLogger(__name__)
 
-__all__ = ["StreamConsumer", "StreamStateError"]
+__all__ = ["StreamConsumer", "StreamPausedForData", "StreamStateError"]
 
 
 class StreamStateError(RuntimeError):
@@ -50,6 +50,14 @@ class StreamEOF(Exception):
     Raised by the trainer AFTER the final checkpoint is saved: catching it
     ends the training loop cleanly instead of replay-padding data the
     exposure accounting already counts.
+    """
+
+
+class StreamPausedForData(Exception):
+    """Growing stream idle past its grace: a clean, NON-terminal pause.
+
+    The trainer checkpoints first, writes ``paused_for_data.json`` and exits
+    so a supervisor can wait for the next complete generation and resume.
     """
 
 
@@ -80,6 +88,7 @@ class StreamConsumer:
         eof_policy: str = "stop",
         eof_epochs: int = 1,
         recover_terminal: bool = False,
+        growing: Optional[Mapping[str, Any]] = None,
     ) -> None:
         self.cache = cache
         from .pipeline import EEGDataConfig  # lazy: pipeline imports streaming
@@ -170,6 +179,21 @@ class StreamConsumer:
         # A repaired producer should not require a fresh output_dir: an
         # explicitly recovered terminal error resumes the same generation.
         self.recover_terminal = bool(recover_terminal)
+        self.growing = growing is not None and growing is not False
+        grow = dict(growing) if isinstance(growing, Mapping) else {}
+        self.growing_cfg = grow
+        self.pause_after_idle_seconds = float(
+            grow.get("pause_after_idle_seconds", 1800.0)
+        )
+        if self.pause_after_idle_seconds < 0:
+            raise ValueError("pause_after_idle_seconds must be >= 0")
+        history = grow.get("history_generations")
+        self.history_generations = None if history is None else int(history)
+        if self.history_generations is not None and self.history_generations < 0:
+            raise ValueError("history_generations must be >= 0")
+        self.replay_dir = grow.get("replay_dir")
+        self._idle_since: Optional[float] = None
+        self._paused_for_data = False
         self.exhausted = False
         self._replay_count = 0
         # Explicit stream state (P0-5): training | starved | eof | stop | error.
@@ -188,6 +212,47 @@ class StreamConsumer:
     # ------------------------------------------------------------------
     # ledger
 
+    def _metadata_context(self, generation: Optional[int] = None) -> Dict[str, Any]:
+        """Catalog/hash/sequence provenance from cache metadata if present."""
+        gen = self.generation if generation is None else int(generation)
+        try:
+            row = self.cache.db.execute(
+                "SELECT config_json, shards_json FROM metadata WHERE generation = ?",
+                (gen,),
+            ).fetchone()
+            if row is None:
+                return {}
+            cfg = json.loads(row[0] or "{}")
+            shards = json.loads(row[1]) if row[1] else []
+        except Exception:
+            return {}
+        out: Dict[str, Any] = {}
+        for key in ("catalog_hash", "sequence", "catalog_sequence"):
+            if key in cfg:
+                out[key] = cfg[key]
+        if "catalog_sequence" in cfg and "sequence" not in out:
+            out["sequence"] = cfg["catalog_sequence"]
+        if "campaign" in cfg:
+            out["campaign"] = cfg["campaign"]
+        rows = self.cache.db.execute(
+            """SELECT payload_sha256, manifest_sha256 FROM shards
+                 WHERE state = 'resident' AND split = 0 AND generation = ?""",
+            (gen,),
+        ).fetchall()
+        if rows:
+            import hashlib
+            digest = hashlib.sha256()
+            for payload, manifest in sorted(rows):
+                digest.update(str(payload).encode("ascii"))
+                digest.update(b":")
+                digest.update(str(manifest).encode("ascii"))
+                digest.update(b"\n")
+            out.setdefault("members_sha256", digest.hexdigest())
+            out.setdefault("member_count", len(rows))
+        if shards and not out.get("member_count"):
+            out["member_count"] = len(shards)
+        return out
+
     def _append_ledger(self, event: Dict[str, Any]) -> None:
         if not self.manages_cache:
             # Ledger is single-writer: non-managing ranks rebuild loaders but
@@ -196,6 +261,8 @@ class StreamConsumer:
         event.setdefault("time", time.time())
         event.setdefault("generation", self.generation)
         event.setdefault("cycle", self.cycle)
+        for key, value in self._metadata_context().items():
+            event.setdefault(key, value)
         with open(self.ledger_path, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(event, sort_keys=True) + "\n")
 
@@ -357,10 +424,10 @@ class StreamConsumer:
                 continue
         else:
             return {}
+        if state.get("state") in ("failed", "error") or state.get("error"):
+            return {"action": "error", "reason": f"producer failed: {state.get('error') or state.get('state')}"}
         if state.get("finished"):
             return {"action": "eof"}
-        if state.get("state") in ("failed", "error") or state.get("error"):
-            return {"action": "error", "reason": f"producer failed: {state.get('error')}"}
         now = time.time()
         hb, progress = state.get("heartbeat_at"), state.get("last_progress_at")
         if hb is not None and now - float(hb) >= self.producer_heartbeat_timeout:
@@ -428,15 +495,39 @@ class StreamConsumer:
             return self._final_decision()
         view = self.cache.try_advance()
         if view is not None:
+            self._idle_since = None
             return {"action": "advance", "generation": self.cache.current_generation}
         status = self._producer_status()
         if status:
             # EOF may race the final metadata commit after try_advance.
             if status["action"] == "eof" and self.cache.try_advance() is not None:
+                self._idle_since = None
                 return {"action": "advance", "generation": self.cache.current_generation}
             if status["action"] == "eof":
+                self._idle_since = None
                 return self._final_decision()
+            if status["action"] == "error":
+                self._idle_since = None
+                return status
             return status
+        if self.growing:
+            now = time.monotonic()
+            if self._idle_since is None:
+                self._idle_since = now
+            elapsed = now - self._idle_since
+            if elapsed >= self.pause_after_idle_seconds:
+                return {
+                    "action": "paused_for_data",
+                    "reason": (
+                        f"growing stream idle for {elapsed:.1f}s with no complete "
+                        f"generation beyond {self.generation}"
+                    ),
+                    "generation": self.generation,
+                    "idle_seconds": round(elapsed, 3),
+                }
+            remaining = self.pause_after_idle_seconds - elapsed
+            poll = float(self.starvation_poll_seconds or 1.0)
+            return {"action": "wait", "seconds": max(0.01, min(poll, remaining, 30.0))}
         if self.strict_determinism:
             raise GenerationStarvationError("strict determinism: no next generation available")
         policy = self.starvation_policy
@@ -534,6 +625,23 @@ class StreamConsumer:
                 self._sampler.set_step_offset(0)
             return False
 
+        if action == "paused_for_data":
+            # Clean non-terminal pause: coordinates stay intact so the
+            # checkpoint resumes exactly when new data arrives.
+            self._paused_for_data = True
+            self._idle_since = None
+            self._append_ledger(
+                {
+                    "event": "paused_for_data",
+                    "step": int(global_step),
+                    "generation": self.generation,
+                    "cycle": self.cycle,
+                    "reason": decision.get("reason"),
+                    "waited_seconds": decision.get("waited_seconds"),
+                }
+            )
+            return False
+
         # Terminal states — eof / stop / error.  Sticky on every rank; an
         # already-terminal consumer applying the same decision again is a
         # no-op rather than a second ledger row.
@@ -591,6 +699,58 @@ class StreamConsumer:
             )
         return changed
 
+    def status_snapshot(self) -> Dict[str, Any]:
+        """Flat runtime status for logging (never raises)."""
+        out: Dict[str, Any] = {
+            "generation": int(self.generation),
+            "cycle": int(self.cycle),
+            "step_offset": int(self.step_offset),
+            "state": str(self.state),
+            "growing": bool(self.growing),
+        }
+        if self._idle_since is not None:
+            out["idle_seconds"] = max(0.0, time.monotonic() - self._idle_since)
+        try:
+            out["cache_usage_bytes"] = int(self.cache.usage_bytes())
+            out["cache_quota_bytes"] = int(self.cache.quota_bytes)
+            out["cache_fill_fraction"] = (
+                out["cache_usage_bytes"] / out["cache_quota_bytes"]
+                if out["cache_quota_bytes"] else 0.0
+            )
+        except Exception:
+            pass
+        for name in ("producer_status.json", "producer_state.json"):
+            try:
+                st = json.loads((self.cache.root_dir / name).read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            hb = st.get("heartbeat_at")
+            if hb is not None:
+                out["producer_heartbeat_age_seconds"] = max(0.0, time.time() - float(hb))
+            out["producer_finished"] = 1.0 if st.get("finished") else 0.0
+            metrics = st.get("metrics")
+            if isinstance(metrics, Mapping):
+                for raw_key, value in metrics.items():
+                    if isinstance(value, bool) or not isinstance(value, (int, float)):
+                        continue
+                    key = str(raw_key)
+                    if key.startswith("catalog_"):
+                        out[f"catalog/{key[len('catalog_'):]}"] = float(value)
+                    elif key.startswith("next_") or key in (
+                        "qc_accepted_windows", "admitted_bytes_total", "bytes_received",
+                    ):
+                        out[f"stream/{key}"] = float(value)
+                    elif (
+                        key.startswith(("admitted_", "new_windows", "growth_windows"))
+                        or key.endswith("_per_hour")
+                        or key in ("bytes_admitted", "validation_windows", "train_windows")
+                    ):
+                        out[f"growth/{key}"] = float(value)
+                    else:
+                        out[f"growth/{key}"] = float(value)
+            break
+        return out
+
     # ------------------------------------------------------------------
     # checkpointing
 
@@ -609,6 +769,8 @@ class StreamConsumer:
             "mix_origin": self._mix_origin,
             "plan_token_debt": self._plan_debt,
             "stream_state": str(self.state),
+            "paused_for_data": bool(self._paused_for_data),
+            "growing": bool(self.growing),
         }
 
     def load_state_dict(self, state: Mapping[str, Any], *, global_step: int = 0) -> None:
@@ -625,6 +787,8 @@ class StreamConsumer:
         self._mix_origin = state.get("mix_origin")
         self._plan_debt = float(state.get("plan_token_debt", 0.0))
         restored_state = str(state.get("stream_state", "training"))
+        self._paused_for_data = False
+        self._idle_since = None
         cache_generation = self.cache.current_generation
         self._set_final_cycles(int(state.get("final_cycles", 0)))
         if cache_generation != generation and (
@@ -648,7 +812,11 @@ class StreamConsumer:
                 self.state = restored_state
                 self._terminal_decision = {"action": restored_state}
         else:
-            self.state = "training" if restored_state == "training" else "starved"
+            self.state = (
+                "training"
+                if restored_state in ("training", "paused_for_data")
+                else "starved"
+            )
 
         if cache_generation > generation:
             message = (

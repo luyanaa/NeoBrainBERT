@@ -72,7 +72,14 @@ class AcquisitionSession:
             "CREATE TABLE IF NOT EXISTS recording_revisions (logical_uid TEXT PRIMARY KEY, uid TEXT NOT NULL)"
         )
         self.db.commit()
-        self.status = dict(state="starting", last_progress_at=time.time(), bytes_received=0)
+        self.growing = (
+            str(cfg.get("mode", "")).lower() == "growing"
+            or cfg.get("growing") is not None
+        )
+        self.status = dict(
+            state="starting", last_progress_at=time.time(), bytes_received=0,
+            finished=False,
+        )
         self.error = None
         self.lock = threading.Lock()
         self.stopped = threading.Event()
@@ -207,12 +214,41 @@ class AcquisitionSession:
                 self.status["last_progress_at"] = time.time()
             self.status.update(state=state, **fields)
 
-    def _beat(self):
+    def _status_payload(self) -> dict:
         with self.lock:
-            data = dict(self.status, heartbeat_at=time.time())
+            data = dict(self.status)
+        metrics = dict(data.pop("metrics", {}) or {})
+        metrics["bytes_received"] = int(data.get("bytes_received", 0))
+        try:
+            persisted = json.loads(self.producer.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            persisted = {}
+        for key in (
+            "next_generation", "next_recording_id", "next_window_uid",
+            "qc_accepted_windows", "admitted_bytes_total",
+        ):
+            if key in persisted:
+                metrics[key] = int(persisted[key])
+        if persisted.get("error"):
+            data["error"] = str(persisted["error"])
+        if persisted.get("finished") and not data.get("error"):
+            data["finished"] = True
+            data["state"] = "idle"
+        else:
+            data.setdefault("finished", False)
+        if data.get("finished"):
+            data["state"] = "idle"
+        data["metrics"] = metrics
+        data["heartbeat_at"] = time.time()
+        return data
+
+    def _write_status(self, data: dict) -> None:
         tmp = self.path.with_suffix(".heartbeat")
-        tmp.write_text(json.dumps(data))
+        tmp.write_text(json.dumps(data), encoding="utf-8")
         os.replace(tmp, self.path)
+
+    def _beat(self):
+        self._write_status(self._status_payload())
 
     def _pulse(self):
         while not self.stopped.wait(self.interval):
@@ -229,15 +265,33 @@ class AcquisitionSession:
         self._beat()
         thread = threading.Thread(target=self._pulse, name="producer-heartbeat", daemon=True)
         thread.start()
+        failure = None
         try:
             self.release_committed()
             yield
             if self.error:
                 raise self.error
+        except BaseException as exc:
+            failure = exc
+            raise
         finally:
             self.stopped.set()
             thread.join()
-            self.path.unlink(missing_ok=True)
+            if self.growing:
+                data = self._status_payload()
+                if failure is not None:
+                    data.update(
+                        state="failed", finished=False,
+                        error=f"{type(failure).__name__}: {failure}",
+                    )
+                else:
+                    data.update(state="idle")
+                try:
+                    self._write_status(data)
+                except OSError:
+                    pass
+            else:
+                self.path.unlink(missing_ok=True)
 
     # ------------------------------------------------------------------
     # network quota and transfer

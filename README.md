@@ -42,7 +42,9 @@ accelerate launch --config_file conf/accelerate_deepspeed_zero2.yaml train.py mo
 ## EEG model card
 
 The EEG backbone family and its scaling/evaluation policy are documented in
-[`MODEL_CARD.md`](MODEL_CARD.md).
+[`MODEL_CARD.md`](MODEL_CARD.md). The ModelScope growing-stream runbook
+(catalog audit/seal, producer, trainer follow, supervisor, resume/replay) is in
+[`GROWING_EEG.md`](GROWING_EEG.md).
 
 ## License and Citation
 

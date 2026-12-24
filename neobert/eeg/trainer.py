@@ -33,7 +33,7 @@ from .cache import GenerationStarvationError
 from .exposure import ExposureTracker, load_sidecar, merge_fragments, summarize
 from .ema import gather_fp32_master_params
 from . import checkpoint
-from .streaming import StreamEOF
+from .streaming import StreamEOF, StreamPausedForData
 
 __all__ = ["EEGTrainer", "build_trainer", "trainer"]
 
@@ -296,6 +296,7 @@ class EEGTrainer:
         self._interval_step_times: list = []
         self._optimizer_step_start: Optional[float] = None
         self._exposure_stop_reason_text: Optional[str] = None  # unmerged per-step valid tokens, all ranks unknown — used only for the cheap scalar check
+        self.exited_paused = False
         os.makedirs(self.output_dir, exist_ok=True)
 
     def _prepare_batch(self, batch: Any) -> EEGBatch:
@@ -552,6 +553,8 @@ class EEGTrainer:
         self._interval_step_times = []
         self._interval_loader_wait = 0.0
         self._interval_start = now
+        if self.stream_consumer is not None:
+            self._stream_log_metrics(payload)
         self.accelerator.log(payload, step=self.global_step)
         if self.verbose and self.accelerator.is_main_process:
             print(
@@ -748,6 +751,55 @@ class EEGTrainer:
         self._exposure_stop_reason_text = reason
         return True
 
+    def _write_paused_for_data(self) -> None:
+        consumer = self.stream_consumer
+        payload = {
+            "state": "paused_for_data",
+            "generation": int(consumer.generation),
+            "step": int(self.global_step),
+        }
+        path = os.path.join(self.output_dir, "paused_for_data.json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, sort_keys=True)
+        os.replace(tmp, path)
+
+    def _clear_paused_for_data(self) -> None:
+        path = os.path.join(self.output_dir, "paused_for_data.json")
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+    def _stream_log_metrics(self, payload: Dict[str, Any]) -> None:
+        consumer = self.stream_consumer
+        if consumer is None or not hasattr(consumer, "status_snapshot"):
+            return
+        try:
+            snap = consumer.status_snapshot()
+        except Exception:
+            return
+        for key, value in snap.items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                name = str(key)
+                if "/" not in name:
+                    name = f"stream/{name}"
+                payload[name] = float(value)
+        limit = getattr(self, "exposure_max_valid_tokens", 0)
+        rate = float(payload.get("performance/global_valid_tokens_per_sec", 0.0) or 0.0)
+        if limit:
+            current = int(self._exposure.get("valid_tokens", 0)) + int(self._exposure_window_sum)
+            remaining_tokens = max(0, int(limit) - current)
+            payload["stream/exposure_remaining_tokens"] = float(remaining_tokens)
+            if rate > 0:
+                payload["stream/estimated_remaining_seconds"] = remaining_tokens / rate
+        if "stream/estimated_remaining_seconds" not in payload and self.max_steps > 0:
+            p50 = float(payload.get("performance/step_seconds_p50", 0.0) or 0.0)
+            remaining_steps = max(0, int(self.max_steps) - int(self.global_step))
+            payload["stream/remaining_steps"] = float(remaining_steps)
+            if p50 > 0:
+                payload["stream/estimated_remaining_seconds"] = remaining_steps * p50
+
     def _stream_cycle_end(self) -> bool:
         """Advance the streaming consumer one cycle; True if the loader changed.
 
@@ -766,6 +818,18 @@ class EEGTrainer:
         decision = consumer.synchronized_decision(self.global_step)
         changed = consumer.apply_cycle_decision(decision, self.global_step)
 
+        if decision["action"] == "paused_for_data":
+            # Clean non-terminal pause: checkpoint on every rank, then the
+            # main process writes the marker the supervisor watches.
+            self._save_state()
+            if self.accelerator.num_processes > 1:
+                self.accelerator.wait_for_everyone()
+            if self.accelerator.is_main_process:
+                self._write_paused_for_data()
+            self.exited_paused = True
+            raise StreamPausedForData(
+                decision.get("reason") or "growing stream idle: paused for data"
+            )
         if decision["action"] in ("eof", "stop", "error"):
             # Checkpoint BEFORE interrupting the loop, on EVERY rank —
             # accelerator.save_state is collective, so guarding it behind
@@ -955,6 +1019,17 @@ class EEGTrainer:
         terminal = streaming and self.stream_consumer.state in ("eof", "error", "stop")
         if terminal and self.stream_consumer.state != "eof":
             raise GenerationStarvationError("checkpoint records a terminal stream failure")
+        # A resumed growing run has consumed the pause; drop the stale marker
+        # only after the checkpoint and consumer state loaded successfully.
+        if (
+            streaming
+            and getattr(self.stream_consumer, "growing", False)
+            and self.resume
+            and state is not None
+            and not terminal
+            and self.accelerator.is_main_process
+        ):
+            self._clear_paused_for_data()
         self.objective.train()
         self._interval_start = time.perf_counter()
         self.accelerator.wait_for_everyone()
@@ -1221,6 +1296,11 @@ class EEGTrainer:
                     except StreamEOF:
                         terminal = True
                         break
+                    except StreamPausedForData as exc:
+                        if self.accelerator.is_main_process:
+                            print(f"[stream] paused_for_data: {exc}", flush=True)
+                        terminal = True
+                        break
                     self.epoch = self.stream_consumer.cycle
                     self.epoch_step = self.stream_consumer.step_offset
                     cycle_due = self._begin_cycle()
@@ -1243,6 +1323,17 @@ class EEGTrainer:
             self._save_state()
         if self._exposure_stop_reason_text is not None and self.accelerator.is_main_process:
             print(f"[exposure] training stopped: {self._exposure_stop_reason_text}")
+        if (
+            self.stream_consumer is not None
+            and getattr(self.stream_consumer, "growing", False)
+            and self.resume
+            and self.accelerator.is_main_process
+            and not self.exited_paused
+        ):
+            # A resumed run completed without pausing again: never leave a
+            # stale marker behind.  Fresh runs do not delete a pre-existing
+            # marker (it may carry a legitimate pause for the supervisor).
+            self._clear_paused_for_data()
         self.accelerator.end_training()
         return self.global_step
 

@@ -152,6 +152,15 @@ def stratified_window_indices(
 class Producer:
     """Rolling corpus producer.  One instance = one streaming campaign."""
 
+    def __new__(cls, config, *args, **kwargs):
+        if cls is Producer:
+            stream = _get(config, "stream", config)
+            if str(_get(stream, "mode", "") or "").lower() == "growing":
+                from .growing import GrowingProducer
+
+                return super().__new__(GrowingProducer)
+        return super().__new__(cls)
+
     def __init__(
         self,
         config: Mapping[str, Any],
@@ -741,6 +750,12 @@ class Producer:
         # (same SQLite transaction): a crash either preserves both or neither,
         # so committed work is never duplicated and uncommitted work is never
         # lost — exactly-once at recording granularity (P0-2).
+        growing = _get(self.stream_cfg, "growing") or {}
+        catalog = {
+            key: growing[key]
+            for key in ("catalog_hash", "catalog_sequence", "sequence", "campaign")
+            if isinstance(growing, Mapping) and key in growing
+        }
         self.cache.register_metadata(
             generation,
             recordings_rows=writer.recordings_rows,
@@ -751,6 +766,7 @@ class Producer:
                 "window_seconds": meta["window_seconds"],
                 "window_samples": meta["window_samples"],
                 "max_abs_uv": meta["max_abs_uv"],
+                **catalog,
             },
             shard_relpaths=[r["shard_relpath"] for r in writer.shard_index_rows],
             record_keys=list(record_keys) if record_keys else None,
@@ -1222,7 +1238,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except ImportError as error:  # pragma: no cover
         raise ImportError("reading stream YAML requires PyYAML") from error
     config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+    mode = str(_get(_get(config, "stream", config), "mode", "") or "").lower()
     try:
+        if mode == "growing":
+            from .growing import GrowingProducer
+
+            with GrowingProducer(config) as producer:
+                produced = producer.run()
+            log.info("growing producer exiting after %d generations", produced)
+            return 0
         with Producer(config) as producer:
             produced = producer.run()
     except ProducerError as error:
@@ -1234,3 +1258,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 if __name__ == "__main__":  # pragma: no cover
     sys.exit(main())
+
+
+def __getattr__(name):
+    if name == "GrowingProducer":
+        from .growing import GrowingProducer
+
+        return GrowingProducer
+    raise AttributeError(name)
