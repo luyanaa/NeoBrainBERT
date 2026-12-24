@@ -7,14 +7,21 @@ The catalog exposes the small interface consumed by :class:`GrowingProducer`:
   shard index / recordings.
 * :meth:`ShardCatalog.fetch` atomically stages a file locally or over HTTP.
 
-No credentials are used.  Local mirrors contain ``corpus/<dataset>/`` roots
-written by :class:`neobert.eeg.shards.ShardWriter`; remote discovery follows
-the public ModelScope dataset API and resolves files through
+Authentication is optional: a ModelScope bearer token is sent only over HTTPS to
+trusted ModelScope domains and stripped on cross-origin redirects, HTTPS->HTTP
+downgrades are refused, and only http(s) schemes are allowed.  Manifest-last
+publishing treats ``build_meta.json`` as the commit marker that becomes visible
+only after all payload and metadata files are already committed remotely.
+
+Local mirrors contain ``corpus/<dataset>/`` roots written by
+:class:`neobert.eeg.shards.ShardWriter`; remote discovery follows the ModelScope
+dataset API and resolves files through
 ``/datasets/<repo>/resolve/<revision>/<path>``.
 """
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import http.client
 import io
@@ -38,6 +45,12 @@ __all__ = [
     "CatalogError",
     "RetryableCatalogError",
     "RemoteNotFoundError",
+    "IncompleteBatchError",
+    "RedirectSecurityError",
+    "SafeRedirectHandler",
+    "resolve_modelscope_token",
+    "plan_manifest_last_phases",
+    "upload_manifest_last",
     "audit_mirror",
     "seal_mirror",
     "main",
@@ -45,6 +58,10 @@ __all__ = [
 
 _CHUNK = 1 << 20
 _PARTIAL_STATES = {"partial", "interrupted", "pending", "running", "failed", "incomplete", "uploading"}
+_PARTIAL_MARKERS = ("INTERRUPTED", "PARTIAL", ".partial", "upload.part", "READY.part")
+_SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "x-auth-token", "x-access-token"})
+_DEFAULT_TRUSTED_DOMAINS = ("modelscope.cn",)
+_ORIGINAL_URLOPEN = urllib.request.urlopen
 
 
 class CatalogError(RuntimeError):
@@ -55,10 +72,167 @@ class RetryableCatalogError(CatalogError):
     """Transient HTTP/network/business failure; back off and retry later."""
 
 
+class IncompleteBatchError(CatalogError):
+    """Manifest visible but referenced files not yet committed (still uploading)."""
+
+
+class RedirectSecurityError(CatalogError):
+    """Non-retryable URL scheme / redirect security policy violation."""
+
+
 class RemoteNotFoundError(CatalogError):
     """Remote object returned HTTP 404."""
 
     status_code = 404
+
+
+def _strip_sensitive_headers(req: urllib.request.Request) -> None:
+    for holder in (getattr(req, "headers", {}), getattr(req, "unredirected_hdrs", {})):
+        for key in list(holder.keys()):
+            if str(key).lower() in _SENSITIVE_HEADERS:
+                holder.pop(key, None)
+
+
+def _url_origin(parsed: urllib.parse.SplitResult) -> Tuple[str, str, Optional[int]]:
+    scheme = parsed.scheme.lower()
+    default_port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+    port = parsed.port if parsed.port is not None else default_port
+    return scheme, (parsed.hostname or "").lower().rstrip("."), port
+
+
+def resolve_modelscope_token(source: Optional[Mapping[str, Any]] = None) -> Optional[str]:
+    """Resolve ModelScope bearer token from public config or standard env vars.
+
+    Precedence: ``source.token`` > ``source.auth.token`` > ``source.token_env`` /
+    ``source.auth.token_env`` env var > ``MODELSCOPE_API_TOKEN`` env > ``MS_TOKEN``
+    env.  Never logs or returns token fragments.
+    """
+    cfg = dict(source or {})
+    auth = cfg.get("auth") if isinstance(cfg.get("auth"), Mapping) else {}
+    for value in (cfg.get("token"), auth.get("token")):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    token_env = cfg.get("token_env") or auth.get("token_env")
+    env_names: List[str] = []
+    if token_env and str(token_env).strip():
+        env_names.append(str(token_env).strip())
+    env_names.extend(["MODELSCOPE_API_TOKEN", "MS_TOKEN"])
+    for name in env_names:
+        value = os.environ.get(name)
+        if value and value.strip():
+            return value.strip()
+    return None
+
+
+def _is_trusted_auth_host(host: Optional[str], trusted_domains: Iterable[str]) -> bool:
+    h = str(host or "").lower().rstrip(".")
+    if not h:
+        return False
+    for raw_domain in trusted_domains:
+        domain = str(raw_domain).strip().lower().lstrip("*").lstrip(".").rstrip(".")
+        if domain and (h == domain or h.endswith("." + domain)):
+            return True
+    return False
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """HTTP(S)-only redirect handler with cross-origin credential stripping.
+
+    - Never follows redirects to non-http(s) schemes (``file:``, ``ftp:``, ...).
+    - Never follows ``https://`` -> ``http://`` downgrades unless explicitly
+      allowed by public config (and strips credentials even then).
+    - On cross-origin redirects (scheme, host, or effective port changes) strips
+      ``Authorization`` / ``Cookie`` / token headers while keeping normal headers
+      such as ``User-Agent``, ``Accept`` and ``Range``.
+    - Caps total redirect hops and per-URL repeat count.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_redirects: int = 10,
+        max_repeats: int = 4,
+        allow_insecure_redirect: bool = False,
+    ) -> None:
+        super().__init__()
+        self.max_redirections = max(1, int(max_redirects))
+        self.max_repeats = max(1, int(max_repeats))
+        self.allow_insecure_redirect = bool(allow_insecure_redirect)
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Optional[urllib.request.Request]:
+        src = urllib.parse.urlsplit(req.full_url)
+        dst = urllib.parse.urlsplit(newurl)
+        if src.scheme.lower() not in ("http", "https") or dst.scheme.lower() not in ("http", "https"):
+            raise RedirectSecurityError(
+                f"redirect scheme not allowed: {src.scheme!r} -> {dst.scheme!r} ({newurl})"
+            )
+        is_downgrade = src.scheme.lower() == "https" and dst.scheme.lower() == "http"
+        if is_downgrade and not self.allow_insecure_redirect:
+            raise RedirectSecurityError(
+                f"refusing HTTPS->HTTP downgrade redirect: {req.full_url} -> {newurl}"
+            )
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        cross_origin = _url_origin(src) != _url_origin(dst)
+        if cross_origin or is_downgrade or dst.scheme.lower() != "https":
+            _strip_sensitive_headers(new)
+        return new
+
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+    ) -> Any:
+        location = None
+        if hasattr(headers, "items"):
+            for key, value in headers.items():
+                if str(key).lower() in ("location", "uri") and value:
+                    location = value
+                    break
+        if not location:
+            return None
+        target = urllib.parse.urljoin(req.full_url, str(location).strip()).replace(" ", "%20")
+        parsed = urllib.parse.urlsplit(target)
+        if parsed.scheme.lower() not in ("http", "https"):
+            raise RedirectSecurityError(f"redirect to disallowed URL scheme: {target!r}")
+        hops = int(getattr(req, "_safe_redirect_hops", 0)) + 1
+        if hops > self.max_redirections:
+            raise RedirectSecurityError(
+                f"redirect limit exceeded ({self.max_redirections} hops) at {target}"
+            )
+        new = self.redirect_request(req, fp, code, msg, headers, target)
+        if new is None:
+            return None
+        visited = dict(getattr(req, "_safe_redirect_urls", {}))
+        visited[target] = int(visited.get(target, 0)) + 1
+        if visited[target] > self.max_repeats:
+            raise RedirectSecurityError(f"redirect loop detected at {target}")
+        new._safe_redirect_hops = hops
+        new._safe_redirect_urls = visited
+        try:
+            fp.read()
+            fp.close()
+        except Exception:
+            pass
+        timeout = getattr(req, "timeout", None)
+        return self.parent.open(new, timeout=60.0 if timeout is None else timeout)
+
+    http_error_301 = http_error_302
+    http_error_303 = http_error_302
+    http_error_307 = http_error_302
+    http_error_308 = http_error_302
 
 
 def _retry_after_seconds(exc: BaseException) -> Optional[float]:
@@ -275,11 +449,70 @@ class ShardCatalog:
         self._timeout = float(self.download.get("timeout", 60.0))
         self._retries = max(0, int(self.download.get("retries", 3)))
         self._resume = bool(self.download.get("resume", True))
+        self.workers = int(self.download.get("workers", 1))
+        if self.workers < 1:
+            raise ValueError(f"download.workers must be >= 1, got {self.workers}")
+        self._max_redirects = int(self.download.get("max_redirects", 10))
+        if self._max_redirects < 1:
+            raise ValueError(f"download.max_redirects must be >= 1, got {self._max_redirects}")
+        self._allow_insecure_redirect = bool(self.download.get("allow_insecure_redirect", False))
         self._backoff_base = max(0.0, float(self.download.get("backoff_base_seconds", 1.0)))
         self._backoff_max = max(0.0, float(self.download.get("backoff_max_seconds", 30.0)))
+        self._token = resolve_modelscope_token(self.source)
+        auth_cfg = self.source.get("auth") if isinstance(self.source.get("auth"), Mapping) else {}
+        raw_trusted = self.source.get("trusted_domains") or auth_cfg.get("trusted_domains")
+        if isinstance(raw_trusted, str):
+            raw_trusted = [raw_trusted]
+        self._trusted_domains = tuple(
+            str(d).strip() for d in (raw_trusted or _DEFAULT_TRUSTED_DOMAINS) if str(d).strip()
+        )
+        self._opener = urllib.request.build_opener(
+            SafeRedirectHandler(
+                max_redirects=self._max_redirects,
+                allow_insecure_redirect=self._allow_insecure_redirect,
+            )
+        )
         self._lookup_branch = self.branch
         # Optional byte-progress hook installed by GrowingProducer for liveness.
         self.on_progress: Optional[Callable[[int], None]] = None
+
+    def _build_request(
+        self,
+        url: str,
+        extra_headers: Optional[Mapping[str, str]] = None,
+        *,
+        accept_json: bool = False,
+    ) -> urllib.request.Request:
+        """Build a Request with optional ModelScope Bearer auth on trusted https hosts.
+
+        Token is only attached to ``https://`` URLs on ``trusted_domains``
+        (default ``modelscope.cn`` and subdomains, dot-boundary matched); custom
+        ``api_base`` hosts must be explicitly listed in ``trusted_domains``.
+        """
+        parsed = urllib.parse.urlsplit(str(url))
+        if parsed.scheme.lower() not in ("http", "https"):
+            raise RedirectSecurityError(f"disallowed URL scheme: {url!r}")
+        headers: Dict[str, str] = {
+            "User-Agent": "neobert-eeg-catalog/1",
+            "Accept-Encoding": "identity",
+        }
+        if accept_json:
+            headers["Accept"] = "application/json"
+        if extra_headers:
+            headers.update(dict(extra_headers))
+        if self._token and parsed.scheme.lower() == "https" and _is_trusted_auth_host(
+            parsed.hostname, self._trusted_domains
+        ):
+            if not any(k.lower() == "authorization" for k in headers):
+                headers["Authorization"] = f"Bearer {self._token}"
+        return urllib.request.Request(url, headers=headers)
+
+    def _open_url(self, req: urllib.request.Request) -> Any:
+        # Preserve direct urllib.request.urlopen monkeypatch seams in offline
+        # tests/embedders; real traffic goes through our hardened opener.
+        if urllib.request.urlopen is not _ORIGINAL_URLOPEN:
+            return urllib.request.urlopen(req, timeout=self._timeout)
+        return self._opener.open(req, timeout=self._timeout)
 
     def _notify_progress(self, nbytes: int) -> None:
         cb = self.on_progress
@@ -391,13 +624,65 @@ class ShardCatalog:
                     return value
         return None
 
+    def _local_uncommitted_roots(self) -> List[Tuple[str, Path, Path]]:
+        """Local dataset roots that have files on disk but no build_meta.json.
+
+        Under manifest-last publication ``build_meta.json`` is written/renamed
+        last; directories containing shards/manifests/reports but no committed
+        manifest are in-flight uploads and must be reported as pending.
+        """
+        mirror = self.mirror_dir
+        if mirror is None:
+            return []
+        corpus = mirror / "corpus"
+        if not corpus.is_dir():
+            return []
+        out: List[Tuple[str, Path, Path]] = []
+        for ds_dir in sorted((p for p in corpus.iterdir() if p.is_dir()), key=lambda p: p.name):
+            if ds_dir.name.startswith("."):
+                continue
+            if self.include_datasets and ds_dir.name.lower() not in self.include_datasets:
+                continue
+            if (ds_dir / "build_meta.json").is_file():
+                continue
+            direct_files = [
+                p for p in ds_dir.iterdir() if p.is_file() and not p.name.startswith(".")
+            ]
+            known_subdirs = [
+                d for d in ds_dir.iterdir()
+                if d.is_dir() and not d.name.startswith(".") and d.name not in ("shards", "manifests")
+            ]
+            has_payload_subdir = any(
+                (ds_dir / name).is_dir() for name in ("shards", "manifests")
+            )
+            if direct_files or has_payload_subdir or not known_subdirs:
+                if any(p.is_file() for p in ds_dir.rglob("*")):
+                    out.append((ds_dir.name, ds_dir.relative_to(mirror), ds_dir))
+                    continue
+            for child in sorted(known_subdirs, key=lambda p: p.name):
+                if (child / "build_meta.json").is_file():
+                    continue
+                if any(p.is_file() for p in child.rglob("*")):
+                    out.append((ds_dir.name, child.relative_to(mirror), child))
+        return out
+
     def _poll_local(self) -> Dict[str, Any]:
         mirror = self.mirror_dir
         pending: List[Dict[str, Any]] = []
         raw_batches: List[Dict[str, Any]] = []
         meta_hashes: List[str] = []
         if mirror is not None:
+            for dataset, rel_root, abs_root in self._local_uncommitted_roots():
+                pending.append({
+                    "dataset": dataset,
+                    "root": rel_root.as_posix(),
+                    "status": "pending",
+                    "retryable": True,
+                    "reason": "build_meta.json not published yet (manifest-last upload in progress)",
+                })
+            found_local_datasets = set()
             for dataset, rel_root, abs_root in self._local_roots():
+                found_local_datasets.add(str(dataset).lower())
                 ok, status, reason = _check_local_report(abs_root)
                 if not ok:
                     pending.append({
@@ -424,6 +709,15 @@ class ShardCatalog:
                         "status": "invalid",
                         "reason": f"{type(exc).__name__}: {exc}",
                     })
+            covered_local_ds = {
+                str(p.get("dataset", "")).lower() for p in pending
+            } | found_local_datasets
+            for missing_ds in sorted(self.include_datasets - covered_local_ds):
+                pending.append({
+                    "dataset": missing_ds, "root": f"corpus/{missing_ds}",
+                    "status": "pending", "retryable": True,
+                    "reason": "dataset root not published yet (no build_meta.json)",
+                })
         sealed, sealed_seq, sealed_rev, sealed_descs = self._sealed_info()
         marker_rev = self._local_revision()
         if sealed_rev:
@@ -697,20 +991,23 @@ class ShardCatalog:
         attempts = self._retries + 1
         for attempt in range(attempts):
             try:
-                req = urllib.request.Request(
-                    url,
-                    headers={"User-Agent": "neobert-eeg-catalog/1", "Accept": "application/json"},
-                )
-                with urllib.request.urlopen(req, timeout=self._timeout) as response:
+                req = self._build_request(url, accept_json=True)
+                with self._open_url(req) as response:
                     raw = self._read_response(response)
                 payload = json.loads(raw.decode("utf-8"))
                 self._validate_envelope(payload, url)
                 return payload
+            except RedirectSecurityError:
+                raise
             except urllib.error.HTTPError as exc:
                 code = int(getattr(exc, "code", 0) or 0)
                 last = exc
                 if code == 404:
                     raise RemoteNotFoundError(f"GET {url} failed: HTTP 404") from exc
+                if code in (401, 403):
+                    raise CatalogError(
+                        f"GET {url} failed: HTTP {code} (ModelScope authentication/permission failed)"
+                    ) from exc
                 if code in (408, 425, 429) or code >= 500:
                     last_retryable = True
                     if attempt + 1 < attempts:
@@ -1019,8 +1316,8 @@ class ShardCatalog:
         attempts = self._retries + 1
         for attempt in range(attempts):
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "neobert-eeg-catalog/1"})
-                with urllib.request.urlopen(req, timeout=self._timeout) as response:
+                req = self._build_request(url)
+                with self._open_url(req) as response:
                     data = self._read_response_with_progress(response)
                 if expected_size is not None and len(data) != int(expected_size):
                     raise CatalogError(
@@ -1029,6 +1326,8 @@ class ShardCatalog:
                 if expected_sha and _sha256_bytes(data).lower() != str(expected_sha).lower():
                     raise CatalogError(f"remote sha256 mismatch for {url}")
                 return data
+            except RedirectSecurityError:
+                raise
             except urllib.error.HTTPError as exc:
                 code = int(getattr(exc, "code", 0) or 0)
                 if code == 404:
@@ -1193,14 +1492,14 @@ class ShardCatalog:
                     rel = _safe_rel(str(name))
                     entry = root_entries.get(rel)
                     if entry is None:
-                        raise CatalogError(f"missing global file entry {rel}")
+                        raise IncompleteBatchError(f"missing global file entry {rel}")
                     raw = self._remote_download_bytes(
                         self._remote_url(revision, f"{root}/{rel}"),
                         _entry_size(entry),
                         meta.get(sha_key),
                     )
                     if not raw:
-                        raise CatalogError(f"empty global file {rel}")
+                        raise IncompleteBatchError(f"empty or 404 global file {rel}")
                     expected = meta.get(sha_key)
                     if expected and _sha256_bytes(raw).lower() != str(expected).lower():
                         raise CatalogError(f"metadata sha256 mismatch for {rel}")
@@ -1225,7 +1524,7 @@ class ShardCatalog:
                     for rel, expected in ((shard_rel, expected_shard), (manifest_rel, expected_manifest)):
                         entry = root_entries.get(rel)
                         if entry is None:
-                            raise CatalogError(f"missing referenced file {rel}")
+                            raise IncompleteBatchError(f"missing referenced file {rel}")
                         esize = _entry_size(entry)
                         if esize is not None and int(esize) != expected:
                             raise CatalogError(
@@ -1250,6 +1549,13 @@ class ShardCatalog:
                     "index": [dict(r) for r in (globals_data.get("index") or [])],
                     "recordings": [dict(r) for r in (globals_data.get("recordings") or [])],
                 }
+            except IncompleteBatchError as exc:
+                pending.append({
+                    "dataset": dataset, "root": root,
+                    "status": "pending",
+                    "retryable": True,
+                    "reason": f"referenced files not yet committed at pinned revision: {exc}",
+                })
             except Exception as exc:
                 retryable = isinstance(
                     exc, (RetryableCatalogError, TimeoutError, ConnectionError)
@@ -1273,6 +1579,39 @@ class ShardCatalog:
                 "dataset": missing_ds, "root": f"corpus/{missing_ds}",
                 "status": "missing", "retryable": True,
                 "reason": "no corpus root found at pinned revision",
+            })
+        # Manifest-last: any files under corpus/<ds> that are not covered by a
+        # visible build_meta.json root belong to an upload still in progress and
+        # must be reported as pending (never silently invisible or finished).
+        grouped_prefixes = sorted(groups.keys())
+        uncommitted_ds: Dict[str, str] = {}
+        for path in sorted(path_entries.keys()):
+            parts = path.split("/")
+            if len(parts) < 3 or parts[0] != "corpus" or parts[1].startswith("."):
+                continue
+            ds_lower = parts[1].lower()
+            if self.include_datasets and ds_lower not in self.include_datasets:
+                continue
+            if any(path.startswith(gp.rstrip("/") + "/") for gp in grouped_prefixes):
+                continue
+            if any(seg.startswith(".") for seg in parts[2:]):
+                continue
+            ds_root = f"corpus/{parts[1]}"
+            uncommitted_ds.setdefault(ds_lower, ds_root)
+        pending_roots = {str(p.get("root")) for p in pending}
+        for ds_lower in sorted(uncommitted_ds):
+            root = uncommitted_ds[ds_lower]
+            if any(
+                r == root or r.startswith(root.rstrip("/") + "/")
+                for r in pending_roots
+            ):
+                continue
+            pending.append({
+                "dataset": root.split("/")[1],
+                "root": root,
+                "status": "pending",
+                "retryable": True,
+                "reason": "files present without build_meta.json (manifest-last upload in progress)",
             })
         # Never overwrite transport git commit with SEALED.json.revision:
         # seal_mirror writes a content/meta hash there, which 404s on resolve.
@@ -1438,11 +1777,11 @@ class ShardCatalog:
                 if part.exists() and not self._resume:
                     part.unlink()
                 existing = part.stat().st_size if part.exists() else 0
-                headers = {"User-Agent": "neobert-eeg-catalog/1", "Accept-Encoding": "identity"}
+                headers = {"Accept-Encoding": "identity"}
                 if existing > 0:
                     headers["Range"] = f"bytes={existing}-"
-                req = urllib.request.Request(url, headers=headers)
-                with urllib.request.urlopen(req, timeout=self._timeout) as response:
+                req = self._build_request(url, headers)
+                with self._open_url(req) as response:
                     status = getattr(response, "status", None) or response.getcode()
                     mode = "ab" if (existing > 0 and status == 206) else "wb"
                     with part.open(mode) as out:
@@ -1463,6 +1802,8 @@ class ShardCatalog:
                     raise CatalogError(f"sha256 mismatch for {path}")
                 os.replace(part, dest)
                 return dest
+            except RedirectSecurityError:
+                raise
             except urllib.error.HTTPError as exc:
                 code = int(getattr(exc, "code", 0) or 0)
                 last = exc
@@ -1488,6 +1829,241 @@ class ShardCatalog:
             raise last
         cls = RetryableCatalogError if last_retryable else CatalogError
         raise cls(f"fetch {url} failed after {attempts} attempts: {last}") from last
+
+
+# ---------------------------------------------------------------------------
+# manifest-last upload protocol
+
+
+def _matches_any_pattern(rel: str, patterns: Iterable[str]) -> bool:
+    path = Path(rel)
+    for pat in patterns:
+        p = str(pat).strip()
+        if not p:
+            continue
+        if fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(path.name, p) or path.match(p):
+            return True
+    return False
+
+
+def plan_manifest_last_phases(
+    root: Path,
+    *,
+    include: Optional[Sequence[str]] = None,
+    exclude: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Validate a sealed dataset and plan manifest-last upload phases.
+
+    Returns three ordered phases:
+      1. ``payload``: shard payloads and per-shard manifests.
+      2. ``metadata``: global shard index, recordings, splits and ``ingest_report.json``.
+      3. ``manifest``: ``build_meta.json`` ONLY (the commit marker, uploaded last).
+
+    Refuses partial/interrupted datasets, corrupt global SHA-256s, or missing/
+    size-mismatched referenced shard files before any upload starts.
+    """
+    root = Path(root)
+    if not root.is_dir():
+        raise CatalogError(f"dataset root does not exist: {root}")
+    for marker in _PARTIAL_MARKERS:
+        if (root / marker).exists():
+            raise CatalogError(f"cannot publish {root}: incomplete marker {marker} present")
+    meta_path = root / "build_meta.json"
+    if not meta_path.is_file():
+        raise CatalogError(f"missing build_meta.json in {root} (nothing sealed to publish)")
+    meta = _read_json_file(meta_path)
+    if not isinstance(meta, Mapping):
+        raise CatalogError("build_meta.json is not a JSON object")
+    report_path = root / "ingest_report.json"
+    metadata_rels: List[str] = []
+    for key, sha_key in (
+        ("shard_index_file", "shard_index_sha256"),
+        ("recordings_file", "recordings_sha256"),
+        ("splits_file", "splits_sha256"),
+    ):
+        name = meta.get(key)
+        if not name:
+            raise CatalogError(f"build_meta missing {key}")
+        rel = _safe_rel(str(name))
+        path = root / rel
+        err = _file_exists_nonempty(path)
+        if err:
+            raise CatalogError(err)
+        expected = meta.get(sha_key)
+        if expected and _sha256_file(path).lower() != str(expected).lower():
+            raise CatalogError(f"metadata sha256 mismatch for {rel}")
+        metadata_rels.append(rel)
+    if report_path.is_file():
+        status, reason = _parse_report_status(_read_json_file(report_path))
+        if status != "ok":
+            raise CatalogError(f"refusing manifest-last upload of non-ok ingest_report: {reason}")
+        metadata_rels.append("ingest_report.json")
+
+    index_rel = _safe_rel(str(meta["shard_index_file"]))
+    index_rows = _read_table_path(root / index_rel, _fmt_for(index_rel, meta))
+    for row in index_rows:
+        srel = _safe_rel(str(row.get("shard_relpath") or ""))
+        mrel = _safe_rel(str(row.get("manifest_relpath") or ""))
+        for rel, size_key in ((srel, "size_bytes"), (mrel, "manifest_size")):
+            fp = root / rel
+            if not fp.is_file():
+                raise CatalogError(f"missing referenced file before upload: {rel}")
+            exp = row.get(size_key)
+            if exp is not None and fp.stat().st_size != int(exp):
+                raise CatalogError(f"size mismatch for {rel} before upload")
+
+    def _selected(rel: str) -> bool:
+        parts = Path(rel).parts
+        if any(part.startswith(".") for part in parts) or rel.endswith((".part", ".tmp")):
+            return False
+        if include and not _matches_any_pattern(rel, include):
+            return False
+        if exclude and _matches_any_pattern(rel, exclude):
+            return False
+        return True
+
+    all_files = sorted(
+        p.relative_to(root).as_posix()
+        for p in root.rglob("*")
+        if p.is_file() and _selected(p.relative_to(root).as_posix())
+    )
+    commit_set = {"build_meta.json"}
+    meta_set = set(metadata_rels) & set(all_files)
+    payload_files = sorted(f for f in all_files if f not in meta_set and f not in commit_set)
+    metadata_files = sorted(meta_set)
+    if not (commit_set & set(all_files)):
+        raise CatalogError("build_meta.json excluded by include/exclude patterns")
+    if not payload_files:
+        raise CatalogError(f"no shard payload files found under {root}")
+    return [
+        {
+            "phase": "payload",
+            "files": payload_files,
+            "allow_patterns": None,
+            "ignore_patterns": sorted(
+                meta_set | commit_set | {".*", "*/.*", "*.part", "*.tmp", "*/*.part", "*/*.tmp"}
+            ),
+        },
+        {
+            "phase": "metadata",
+            "files": metadata_files,
+            "allow_patterns": list(metadata_files),
+            "ignore_patterns": None,
+        },
+        {
+            "phase": "manifest",
+            "files": ["build_meta.json"],
+            "allow_patterns": ["build_meta.json"],
+            "ignore_patterns": None,
+        },
+    ]
+
+
+def _remote_file_sizes(
+    api: Any, repo_id: Optional[str], path_in_repo: Optional[str]
+) -> Optional[Dict[str, int]]:
+    if not repo_id or not hasattr(api, "get_dataset_files"):
+        return None
+    root_path = str(path_in_repo or "").strip("/")
+    kwargs: Dict[str, Any] = {"recursive": True, "page_size": 500, "root_path": root_path}
+    try:
+        files = api.get_dataset_files(repo_id, **kwargs)
+    except Exception:
+        return None
+    prefix = root_path + "/" if root_path else ""
+    sizes: Dict[str, int] = {}
+    for entry in files or []:
+        if not isinstance(entry, Mapping):
+            continue
+        kind = str(entry.get("Type") or entry.get("type") or "blob").lower()
+        if kind in ("tree", "dir", "directory", "folder"):
+            continue
+        p = _entry_path(entry) or ""
+        if prefix and p.startswith(prefix):
+            p = p[len(prefix):]
+        elif root_path and p == root_path:
+            continue
+        if p:
+            sizes[p] = int(_entry_size(entry) or 0)
+    return sizes
+
+
+def upload_manifest_last(
+    api: Any,
+    folder_path: Path,
+    path_in_repo: Optional[str] = None,
+    *,
+    repo_id: Optional[str] = None,
+    repo_type: str = "dataset",
+    max_workers: Optional[int] = None,
+    commit_message: Optional[str] = None,
+    include: Optional[Sequence[str]] = None,
+    exclude: Optional[Sequence[str]] = None,
+    verify: bool = True,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """Upload a dataset folder to ModelScope under the manifest-last protocol.
+
+    Phases 1 (payload) and 2 (metadata) are uploaded and verified remotely BEFORE
+    phase 3 uploads ``build_meta.json``.  Because ModelScope is git-backed, the
+    commit that introduces ``build_meta.json`` then contains every referenced
+    payload and metadata file at its pinned revision.
+    """
+    root = Path(folder_path)
+    phases = plan_manifest_last_phases(root, include=include, exclude=exclude)
+    base_msg = commit_message or f"upload {root.name}"
+    results: List[Any] = []
+    phase_summaries: List[Dict[str, Any]] = []
+    cumulative: List[str] = []
+
+    for idx, phase in enumerate(phases):
+        kwargs: Dict[str, Any] = {
+            "folder_path": str(root),
+            "repo_type": repo_type,
+            "commit_message": f"{base_msg} [{phase['phase']}]",
+        }
+        if repo_id is not None:
+            kwargs["repo_id"] = repo_id
+        if path_in_repo is not None and str(path_in_repo) != "":
+            kwargs["path_in_repo"] = str(path_in_repo)
+        if max_workers:
+            kwargs["max_workers"] = int(max_workers)
+        if phase.get("allow_patterns") is not None:
+            kwargs["allow_patterns"] = list(phase["allow_patterns"])
+        if phase.get("ignore_patterns") is not None:
+            kwargs["ignore_patterns"] = list(phase["ignore_patterns"])
+        if log_fn is not None:
+            log_fn(
+                f"manifest-last [{phase['phase']}] uploading {len(phase['files'])} file(s) "
+                f"to {repo_id or ''}:{path_in_repo or ''}"
+            )
+        results.append(api.upload_folder(**kwargs))
+        cumulative.extend(phase["files"])
+        verified = False
+        is_last = idx == len(phases) - 1
+        if verify and not is_last:
+            sizes = _remote_file_sizes(api, repo_id, path_in_repo)
+            if sizes is not None:
+                missing: List[str] = []
+                for rel in cumulative:
+                    expected = (root / rel).stat().st_size
+                    if rel not in sizes or int(sizes[rel]) != int(expected):
+                        missing.append(rel)
+                if missing:
+                    raise CatalogError(
+                        f"manifest-last abort before build_meta.json: {len(missing)} "
+                        f"file(s) not verified remotely (e.g. {missing[:3]})"
+                    )
+                verified = True
+        phase_summaries.append({
+            "phase": phase["phase"], "files": len(phase["files"]), "verified": verified,
+        })
+    return {
+        "manifest_committed": True,
+        "protocol": "manifest-last",
+        "phases": phase_summaries,
+        "results": results,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1557,6 +2133,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     seal.add_argument("--mirror", type=Path, required=True)
     seal.add_argument("--campaign", required=True)
     seal.add_argument("--output-file", type=Path, default=None)
+    upload = sub.add_parser("upload", help="upload dataset with manifest-last protocol")
+    upload.add_argument("--root", type=Path, required=True, help="local dataset root directory")
+    upload.add_argument("--repo-id", required=True, help="ModelScope dataset repo id, e.g. org/Data")
+    upload.add_argument("--path-in-repo", default=None, help="target prefix in repo (e.g. corpus/<ds>)")
+    upload.add_argument("--workers", type=int, default=None)
+    upload.add_argument("--token-env", default=None, help="env var name holding ModelScope token")
     args = parser.parse_args(argv)
     if args.command == "audit":
         try:
@@ -1577,6 +2159,32 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"seal failed: {exc}", file=sys.stderr)
             return 1
         print(str(path))
+        return 0
+    if args.command == "upload":
+        try:
+            from modelscope.hub.api import HubApi  # type: ignore
+        except ImportError:
+            print("modelscope package is required for upload", file=sys.stderr)
+            return 2
+        token = resolve_modelscope_token({"token_env": args.token_env} if args.token_env else {})
+        if not token:
+            print("no ModelScope token: set MODELSCOPE_API_TOKEN or --token-env", file=sys.stderr)
+            return 2
+        api = HubApi()
+        api.login(token)
+        try:
+            summary = upload_manifest_last(
+                api,
+                args.root,
+                args.path_in_repo,
+                repo_id=args.repo_id,
+                max_workers=args.workers,
+                log_fn=lambda msg: print(msg, file=sys.stderr, flush=True),
+            )
+        except Exception as exc:
+            print(f"upload failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(summary["phases"], indent=2, sort_keys=True))
         return 0
     parser.print_help()
     return 2

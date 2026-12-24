@@ -16,6 +16,12 @@ import time
 import subprocess
 from pathlib import Path
 
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from neobert.eeg.shard_catalog import upload_manifest_last  # noqa: E402
+
 WORK = Path("/home/debian/data/eeg_work")
 CORPUS = WORK / "corpus"
 STATE = WORK / "logs" / "ms_upload_state.json"
@@ -52,7 +58,7 @@ def log(msg):
 
 
 def get_token():
-    tok = os.environ.get("MS_TOKEN", "").strip()
+    tok = os.environ.get("MS_TOKEN", "").strip() or os.environ.get("MODELSCOPE_API_TOKEN", "").strip()
     if tok:
         return tok
     tf = WORK / ".ms_token"
@@ -93,7 +99,7 @@ def local_stats(p):
     count = 0
     total = 0
     for f in Path(p).rglob("*"):
-        if f.is_file() and not f.name.startswith("."):
+        if f.is_file() and not any(part.startswith(".") for part in f.relative_to(p).parts):
             count += 1
             total += f.stat().st_size
     return count, total
@@ -103,7 +109,7 @@ def local_file_count(p):
     # exclude modelscope's own .ms_upload_cache (created in source dir during upload)
     # and any hidden dotfiles — they are not uploaded to the repo
     return sum(1 for f in Path(p).rglob("*")
-               if f.is_file() and not f.name.startswith("."))
+               if f.is_file() and not any(part.startswith(".") for part in f.relative_to(p).parts))
 
 
 def main():
@@ -144,10 +150,12 @@ def main():
         prefix = f"{PREFIX}/{ds}"
         log(f"=== {ds} ({size/1e6:.0f} MB) -> {prefix} ===")
         try:
-            r = api.upload_folder(repo_id=REPO, folder_path=str(src),
-                                  path_in_repo=prefix, repo_type="dataset",
-                                  commit_message=f"corpus {ds}",
-                                  max_workers=workers)
+            summary = upload_manifest_last(
+                api, src, prefix, repo_id=REPO, repo_type="dataset",
+                commit_message=f"corpus {ds}", max_workers=workers,
+                verify=True, log_fn=log,
+            )
+            r = summary.get("results", [])
             nl, lb = local_stats(src)
             nr, rb = remote_stats(api, ds)
             ok = (nr == nl) and (rb == lb) and nr > 0

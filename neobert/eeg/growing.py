@@ -8,6 +8,7 @@ recording/window identities into the cache-global id space, and never calls
 """
 from __future__ import annotations
 
+import concurrent.futures
 from dataclasses import asdict
 import errno
 import hashlib
@@ -27,7 +28,7 @@ from .cache import CachePressureError, InfraError, VAL_METADATA_GENERATION, prep
 from .ingest import _get
 from .producer import Producer, ProducerError
 from .shards import IdAllocator, _read_table, _write_table, _sha256_file
-from .stream_config import resolve_growing_config
+from .stream_config import resolve_growing_config, resolve_token_buffer_config
 
 log = logging.getLogger("neobert.eeg.growing")
 
@@ -81,6 +82,31 @@ def _approx_equal(a: Any, b: Any, tol: float = 1e-6) -> bool:
         return abs(float(a) - float(b)) <= tol * max(1.0, abs(float(b)))
     except (TypeError, ValueError):
         return False
+
+
+class _ShardDownloadPool:
+    """Bounded thread pool for staging downloads only (no SQLite on workers).
+
+    On failure cancels queued-but-unstarted downloads so the producer stops
+    hammering the network immediately; in-flight downloads finish atomically
+    via ``os.replace`` so staging remains valid for resume.
+    """
+
+    def __init__(self, workers: int) -> None:
+        self.workers = max(1, int(workers))
+        self._pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
+
+    def __enter__(self) -> concurrent.futures.ThreadPoolExecutor:
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self.workers, thread_name_prefix="eeg-shard-dl"
+        )
+        return self._pool
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        pool = self._pool
+        self._pool = None
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=exc_type is not None)
 
 
 class GrowingProducer(Producer):
@@ -197,10 +223,32 @@ class GrowingProducer(Producer):
                 "admitted_windows", "new_windows", "growth_windows",
                 "new_windows_per_hour", "growth_windows_per_hour",
                 "bytes_admitted", "validation_windows", "train_windows",
-                "batches_per_hour",
+                "batches_per_hour", "admitted_valid_tokens",
+                "admitted_valid_tokens_per_second", "ready_buffer_tokens",
+                "ready_buffer_generations", "consumed_valid_tokens_per_second",
+                "buffer_remaining_seconds", "low_watermark_tokens",
+                "high_watermark_tokens", "buffer_paused_high_watermark",
+                "prefetch_priority_low_watermark",
             )
         }
+        self.token_buffer_cfg = resolve_token_buffer_config(self.stream_cfg)
+        stream_dl = self.stream_cfg.get("download") if isinstance(self.stream_cfg.get("download"), Mapping) else {}
+        default_workers = stream_dl.get("workers", 1)
+        self._source_download_workers: Dict[str, int] = {}
+        for sid, spec in self._sources:
+            src_dl = spec.get("download") if isinstance(spec.get("download"), Mapping) else {}
+            raw_w = src_dl.get("workers", default_workers)
+            try:
+                workers = int(raw_w)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"sources[{sid}].download.workers must be an integer, got {raw_w!r}") from exc
+            if workers < 1 or (isinstance(raw_w, bool)):
+                raise ValueError(f"sources[{sid}].download.workers must be >= 1, got {raw_w!r}")
+            self._source_download_workers[sid] = workers
+        self._buffer_paused = False
+        self._last_priority_ledger_sig: Optional[Tuple[Any, ...]] = None
         self._state = self._load_state()
+        self._buffer_paused = bool(self._state.get("buffer_paused", False))
         self._val_panel = self._load_validation_panel()
         self._normalize_state()
         self._load_metrics()
@@ -687,6 +735,13 @@ class GrowingProducer(Producer):
             "source_batch_id": desc.get("source_batch_id") or batch_id,
             "shard_relpaths": list(desc["shard_relpaths"]) if desc.get("shard_relpaths") is not None else None,
         }
+        if self.token_buffer_cfg.get("enabled"):
+            plan["token_buffer"] = {
+                "ready_buffer_tokens": int(self._metrics.get("ready_buffer_tokens", 0)),
+                "low_watermark_tokens": int(self.token_buffer_cfg.get("low_watermark_tokens", 0)),
+                "high_watermark_tokens": int(self.token_buffer_cfg.get("high_watermark_tokens", 0)),
+                "priority_low_watermark": bool(self._metrics.get("prefetch_priority_low_watermark", 0)),
+            }
         prior_row = self.cache.db.execute(
             "SELECT retry_count FROM growing_batches WHERE batch_key = ?", (key,)
         ).fetchone()
@@ -995,6 +1050,267 @@ class GrowingProducer(Producer):
             chunks.append(cur)
         return chunks
 
+    # ------------------------------------------------------------------
+    # token-buffer watermarks (public stream.buffer config)
+
+    def _time_tokens_per_window(self) -> int:
+        cfg = self.config if isinstance(self.config, Mapping) else {}
+        data_cfg = cfg.get("data") if isinstance(cfg.get("data"), Mapping) else {}
+        model_cfg = cfg.get("model") if isinstance(cfg.get("model"), Mapping) else {}
+        patch = (
+            data_cfg.get("patch_samples") or data_cfg.get("patch_len")
+            or model_cfg.get("patch_len") or model_cfg.get("patch_samples")
+        )
+        stride = data_cfg.get("patch_stride") or model_cfg.get("patch_stride") or patch
+        ws = int(self.preprocess.window_samples)
+        try:
+            p = int(patch) if patch else 0
+            st = max(1, int(stride)) if stride else 1
+        except (TypeError, ValueError):
+            p, st = 0, 1
+        if p <= 0 or ws <= 0 or ws < p:
+            return 1
+        return max(1, 1 + (ws - p) // st)
+
+    def _window_valid_tokens(self, n_channels: Any) -> int:
+        override = self.token_buffer_cfg.get("tokens_per_window")
+        if override is not None:
+            return max(1, int(override))
+        try:
+            ch = int(n_channels)
+        except (TypeError, ValueError):
+            ch = 0
+        return max(1, ch) * self._time_tokens_per_window()
+
+    def _batch_rows_valid_tokens(
+        self, selected: Sequence[Mapping[str, Any]], rec_by_ext: Mapping[int, Mapping[str, Any]]
+    ) -> int:
+        """Estimate valid tokens of index rows using per-recording channel counts.
+
+        Recordings carry ``n_channels`` so 19-channel and 128-channel batches
+        with identical window counts are weighted by their real token cost.
+        """
+        total = 0
+        default_chs = [
+            int(r["n_channels"]) for r in rec_by_ext.values() if r.get("n_channels")
+        ]
+        default_ch = int(round(sum(default_chs) / len(default_chs))) if default_chs else 19
+        for row in selected:
+            w = int(row.get("n_rows", 0) or 0)
+            if "n_channels" in row and row.get("n_channels"):
+                ch = int(row["n_channels"])
+            else:
+                ch = default_ch
+            total += w * self._window_valid_tokens(ch)
+        return int(total)
+
+    def _metadata_tokens_map(self) -> Tuple[Dict[int, int], set]:
+        tokens_map: Dict[int, int] = {}
+        resident_gens: set = set()
+        rows_by_gen = {
+            int(g): int(n or 0)
+            for g, n in self.cache.db.execute(
+                "SELECT generation, SUM(n_rows) FROM shards "
+                "WHERE generation >= 0 AND split = 0 GROUP BY generation"
+            ).fetchall()
+        }
+        for gen, n in self.cache.db.execute(
+            "SELECT generation, SUM(n_rows) FROM shards "
+            "WHERE generation >= 0 AND split = 0 AND state = 'resident' GROUP BY generation"
+        ).fetchall():
+            if int(n or 0) > 0:
+                resident_gens.add(int(gen))
+        for gen, recs_json, cfg_json in self.cache.db.execute(
+            "SELECT generation, recordings_json, config_json FROM metadata WHERE generation >= 0"
+        ).fetchall():
+            g = int(gen)
+            try:
+                cfg = json.loads(cfg_json or "{}")
+            except ValueError:
+                cfg = {}
+            val = cfg.get("valid_tokens")
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and int(val) > 0:
+                tokens_map[g] = int(val)
+                continue
+            try:
+                recs = json.loads(recs_json or "[]")
+            except ValueError:
+                recs = []
+            chs = [int(r["n_channels"]) for r in recs if isinstance(r, Mapping) and r.get("n_channels")]
+            avg_ch = sum(chs) / len(chs) if chs else 19.0
+            tokens_map[g] = int(round(rows_by_gen.get(g, 0) * avg_ch * self._time_tokens_per_window()))
+        return tokens_map, resident_gens
+
+    def _observe_token_consumption(
+        self, tokens_map: Mapping[int, int]
+    ) -> Tuple[float, int]:
+        now = time.time()
+        cur_gen = int(self.cache.current_generation)
+        report_tps = 0.0
+        report_tokens = 0
+        try:
+            data = json.loads(
+                (self.cache_dir / "consumer_status.json").read_text(encoding="utf-8")
+            )
+            if isinstance(data, Mapping):
+                updated = float(data.get("updated_at", 0) or 0)
+                timeout = float(
+                    self.token_buffer_cfg.get("consumer_status_timeout_seconds", 3600.0)
+                )
+                if now - updated <= timeout:
+                    report_tps = max(0.0, float(data.get("global_valid_tokens_per_sec", 0.0) or 0.0))
+                    report_tokens = max(0, int(data.get("valid_tokens_consumed", 0) or 0))
+        except (OSError, ValueError, TypeError):
+            pass
+
+        st_raw = self._state.get("token_consumption")
+        st = dict(st_raw) if isinstance(st_raw, Mapping) else {}
+        prev_gen = st.get("generation")
+        if prev_gen is None or cur_gen < int(prev_gen):
+            st = {"generation": cur_gen, "ts": now, "total_tokens": 0, "rate_tps": 0.0}
+            self._state["token_consumption"] = st
+        elif cur_gen > int(prev_gen):
+            delta = sum(
+                int(t) for g, t in tokens_map.items() if int(prev_gen) < int(g) <= cur_gen
+            )
+            dt = max(now - float(st.get("ts", now)), 1e-3)
+            obs_tps = float(st.get("rate_tps", 0.0) or 0.0)
+            if delta > 0:
+                obs_tps = delta / dt
+            st.update({
+                "generation": cur_gen, "ts": now,
+                "total_tokens": int(st.get("total_tokens", 0) or 0) + delta,
+                "rate_tps": obs_tps,
+            })
+            self._state["token_consumption"] = st
+        obs_tps = float(st.get("rate_tps", 0.0) or 0.0)
+        total_tokens = int(st.get("total_tokens", 0) or 0)
+        measured_tps = report_tps if report_tps > 0 else max(0.0, obs_tps)
+        return measured_tps, max(total_tokens, report_tokens)
+
+    def _token_watermark_decision(
+        self, *, is_val: bool, forced_generation: Optional[int] = None
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """Single token-watermark gate and metrics snapshot entry.
+
+        High watermark pauses NEW train downloads once ready tokens exceed the
+        high watermark and keeps them paused until ready tokens drop strictly
+        below the low watermark (hysteresis).  Validation, replay and explicit
+        ``force=True`` never block on token watermarks; ``max_prefetch_ahead``
+        and ``quota_bytes`` remain independent hard caps.
+        """
+        enabled = bool(self.token_buffer_cfg.get("enabled", False))
+        ready_tokens = 0
+        n_ready = 0
+        measured_tps = 0.0
+        low_t = 0
+        high_t = 0
+        if enabled:
+            tokens_map, resident_gens = self._metadata_tokens_map()
+            current = int(self.cache.current_generation)
+            min_gen = max(0, current + 1)
+            ready_gens = [
+                g for g in sorted(tokens_map)
+                if g >= min_gen and g in resident_gens and tokens_map[g] > 0
+            ]
+            ready_tokens = sum(tokens_map[g] for g in ready_gens)
+            n_ready = len(ready_gens)
+            measured_tps, _ = self._observe_token_consumption(tokens_map)
+            low_t = int(self.token_buffer_cfg["low_watermark_tokens"])
+            high_t = int(self.token_buffer_cfg["high_watermark_tokens"])
+
+        ref_tps = float(self.token_buffer_cfg.get("reference_tokens_per_second", 20000.0))
+        eff_tps = measured_tps if measured_tps > 0 else ref_tps
+        bypass = (
+            not enabled or is_val or forced_generation is not None
+            or self._force_once or self._replay_mode
+        )
+        block = False
+        if not bypass:
+            if self._buffer_paused:
+                if ready_tokens < low_t:
+                    self._buffer_paused = False
+                else:
+                    block = True
+            elif ready_tokens >= high_t:
+                self._buffer_paused = True
+                block = True
+        if self._state.get("buffer_paused") != self._buffer_paused:
+            self._state["buffer_paused"] = self._buffer_paused
+
+        low_active = bool(enabled and ready_tokens < low_t)
+        elapsed_s = max(time.monotonic() - self._started_at, 1e-3)
+        self._metrics.update(
+            ready_buffer_tokens=int(ready_tokens),
+            ready_buffer_generations=int(n_ready),
+            consumed_valid_tokens_per_second=round(eff_tps, 3) if enabled else 0,
+            buffer_remaining_seconds=round(ready_tokens / eff_tps, 3) if enabled else 0,
+            low_watermark_tokens=int(low_t),
+            high_watermark_tokens=int(high_t),
+            buffer_paused_high_watermark=int(self._buffer_paused),
+            prefetch_priority_low_watermark=int(low_active),
+            admitted_valid_tokens_per_second=round(
+                float(self._metrics.get("admitted_valid_tokens", 0)) / elapsed_s, 3
+            ),
+        )
+        return block, {
+            "ready_buffer_tokens": int(ready_tokens),
+            "low_watermark_tokens": int(low_t),
+            "high_watermark_tokens": int(high_t),
+            "buffer_paused": bool(self._buffer_paused),
+        }
+
+    def _prioritize_low_watermark_ready(
+        self, ready: List[Tuple[str, Any, Mapping[str, Any]]]
+    ) -> Tuple[bool, List[str]]:
+        """Reorder non-validation descriptors to complete generations fastest.
+
+        Validation items keep their exact front positions.  Among train batches,
+        prefer ones that fit a single logical generation (so ``max_prefetch_ahead``
+        never strands a partial split batch) and then smaller byte footprints.
+        Stable tie-break preserves original catalog order.
+        """
+        # _ready_priority puts configured validation datasets first; preserve
+        # their priority tier explicitly too.
+        non_val_positions = [
+            i for i, item in enumerate(ready)
+            if not (
+                str(item[2].get("dataset") or "").lower() in self.validation_datasets
+                and self._normalize_split(item[2].get("split")) == "val"
+            )
+        ]
+        non_val_items = [ready[i] for i in non_val_positions]
+        before = [self._desc_sort_identity(d) for _, _, d in non_val_items]
+        quota = int(self.cache.quota_bytes)
+        byte_cap = quota if self.generation_max_bytes is None else min(int(self.generation_max_bytes), quota)
+
+        def _key(pair):
+            pos, item = pair
+            desc = item[2]
+            w = int(desc.get("window_count") or 0)
+            b = int(desc.get("total_bytes") or 0)
+            fits = w <= int(self.generation_target_windows) and b <= byte_cap
+            return (0 if fits else 1, b, pos)
+
+        ordered = [
+            item for _, item in sorted(enumerate(non_val_items), key=_key)
+        ]
+        after = [self._desc_sort_identity(d) for _, _, d in ordered]
+        new_ready = list(ready)
+        for idx, item in zip(non_val_positions, ordered):
+            new_ready[idx] = item
+        ready[:] = new_ready
+        return before != after, before
+
+    @staticmethod
+    def _desc_sort_identity(desc: Mapping[str, Any]) -> str:
+        return "|".join([
+            str(desc.get("dataset") or ""),
+            str(desc.get("root") or ""),
+            str(desc.get("split") or ""),
+            str(desc.get("batch_id") or ""),
+        ])
+
     def _val_dataset_admitted(self, dataset: str) -> bool:
         ds = str(dataset).lower()
         if ds in (self._val_panel.get("datasets") or {}):
@@ -1005,6 +1321,102 @@ class GrowingProducer(Producer):
             (str(dataset).lower(),),
         ).fetchone()
         return row is not None
+
+    def _parse_checked_manifest(
+        self,
+        mrel: str,
+        raw_path: Path,
+        row: Mapping[str, Any],
+        rec_by_ext: Mapping[int, Mapping[str, Any]],
+        windows_by_rec: Dict[int, Dict[int, int]],
+    ) -> List[Dict[str, Any]]:
+        fmt = "parquet" if mrel.endswith(".parquet") else "jsonl"
+        try:
+            rows = _read_table(raw_path, fmt)
+        except Exception as exc:
+            raise QuarantineError(f"cannot read manifest {mrel}: {exc}") from exc
+        if len(rows) != int(row.get("n_rows", len(rows))):
+            raise QuarantineError(
+                f"manifest {mrel} row count {len(rows)} != index n_rows "
+                f"{row.get('n_rows')}"
+            )
+        for pos, win in enumerate(rows):
+            try:
+                ext_rec = int(win["recording_id"])
+                ext_uid = int(win["window_uid"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise QuarantineError(f"manifest {mrel} missing ids") from exc
+            if ext_rec not in rec_by_ext:
+                raise QuarantineError(
+                    f"manifest {mrel} references unknown recording {ext_rec}"
+                )
+            if "window_samples" in win and not _approx_equal(
+                win["window_samples"], self.preprocess.window_samples
+            ):
+                raise QuarantineError(f"manifest {mrel} window_samples mismatch")
+            offset = int(win.get("window_index", pos))
+            if offset < 0:
+                raise QuarantineError(f"manifest {mrel} negative window_index")
+            rec_windows = windows_by_rec.setdefault(ext_rec, {})
+            if ext_uid in rec_windows and rec_windows[ext_uid] != offset:
+                raise QuarantineError(
+                    f"manifest {mrel} conflicting window_uid {ext_uid}"
+                )
+            rec_windows[ext_uid] = offset
+        return rows
+
+    def _build_admission_row(
+        self,
+        seq: int,
+        irow: Mapping[str, Any],
+        manifest_rows: Mapping[str, List[Dict[str, Any]]],
+        rec_map: Mapping[int, Tuple[Dict[str, Any], Dict[int, int]]],
+        *,
+        dataset: str,
+        batch_hash: str,
+        generation: int,
+        is_val: bool,
+        rewritten_dir: Path,
+        payload_path: Path,
+    ) -> Tuple[Dict[str, Any], str, Path, Path]:
+        mrel = str(irow["manifest_relpath"])
+        fmt = "parquet" if mrel.endswith(".parquet") else "jsonl"
+        rewritten: List[Dict[str, Any]] = []
+        for win in manifest_rows[mrel]:
+            ext_rec = int(win["recording_id"])
+            ext_uid = int(win["window_uid"])
+            new_rec, uid_map = rec_map[ext_rec]
+            new_win = dict(win)
+            new_win["recording_id"] = int(new_rec["recording_id"])
+            new_win["dataset_index"] = int(new_rec["dataset_index"])
+            new_win["subject_index"] = int(new_rec["subject_index"])
+            new_win["window_uid"] = int(uid_map[ext_uid])
+            rewritten.append(new_win)
+        rewritten_path = rewritten_dir / f"manifest_{seq:05d}.{fmt}"
+        _write_table(rewritten, rewritten_path, fmt)
+        msize = rewritten_path.stat().st_size
+        msha = _sha256_file(rewritten_path)
+        raw_shard = str(irow.get("shard_relpath") or "")
+        if not raw_shard:
+            raise QuarantineError("shard index row missing shard_relpath")
+        shard_rel = self._deterministic_relpath(
+            raw_shard, dataset=dataset, batch_hash=batch_hash,
+            subdir="shards", seq=seq,
+        )
+        manifest_rel = self._deterministic_relpath(
+            mrel, dataset=dataset, batch_hash=batch_hash,
+            subdir="manifests", seq=seq,
+        )
+        row = dict(irow)
+        row.update(
+            generation=int(generation),
+            split=1 if is_val else int(irow.get("split", 0)),
+            shard_relpath=shard_rel,
+            manifest_relpath=manifest_rel,
+            manifest_size=msize,
+            manifest_sha256=msha,
+        )
+        return row, raw_shard, Path(payload_path), rewritten_path
 
     # ------------------------------------------------------------------
     # batch admission
@@ -1193,6 +1605,22 @@ class GrowingProducer(Producer):
                         "generation": generation, "split": split_name,
                     }
 
+            if not is_val:
+                wm_block, wm_snap = self._token_watermark_decision(
+                    is_val=False, forced_generation=forced_generation
+                )
+                if wm_block:
+                    return {
+                        "status": "buffer_paused", "batch_key": key,
+                        "generation": generation, "split": split_name,
+                        "ready_buffer_tokens": wm_snap["ready_buffer_tokens"],
+                        "low_watermark_tokens": wm_snap["low_watermark_tokens"],
+                        "high_watermark_tokens": wm_snap["high_watermark_tokens"],
+                        "reason": "token buffer high watermark: new train downloads paused",
+                    }
+            else:
+                self._token_watermark_decision(is_val=True)
+
             if is_val:
                 selected = [
                     row for row in index_rows if int(row.get("split", 0)) == 1
@@ -1251,9 +1679,10 @@ class GrowingProducer(Producer):
                             })
                             break
                         rels = [str(r["shard_relpath"]) for r in chunk]
-                        sub_results.append(
-                            self._process_batch(source_id, desc, shard_relpaths=rels)
-                        )
+                        sub_res = self._process_batch(source_id, desc, shard_relpaths=rels)
+                        sub_results.append(sub_res)
+                        if sub_res.get("status") == "buffer_paused":
+                            break
                     return {
                         "status": "split", "batch_key": key, "dataset": dataset,
                         "batch_id": batch_id, "split": split_name, "sub_results": sub_results,
@@ -1326,53 +1755,53 @@ class GrowingProducer(Producer):
                     dataset, batch_id, selected_bytes, self.generation_max_bytes,
                 )
 
+            workers = int(self._source_download_workers.get(source_id, 1))
+            for row in selected:
+                if not str(row.get("manifest_relpath") or ""):
+                    raise QuarantineError("shard index row missing manifest_relpath")
+                if not str(row.get("shard_relpath") or ""):
+                    raise QuarantineError("shard index row missing shard_relpath")
+
             self._maybe_fetch_globals(catalog, desc, meta, desc, stage_dir)
             manifest_rows: Dict[str, List[Dict[str, Any]]] = {}
             windows_by_rec: Dict[int, Dict[int, int]] = {}
             manifests_dir = stage_dir / "remote"
-            for row in selected:
-                mrel = str(row.get("manifest_relpath") or "")
-                if not mrel:
-                    raise QuarantineError("shard index row missing manifest_relpath")
-                fmt = "parquet" if mrel.endswith(".parquet") else "jsonl"
-                raw_path = self._fetch_file(
-                    catalog, desc, mrel, manifests_dir,
-                    int(row.get("manifest_size", 0)),
-                    str(row.get("manifest_sha256") or ""),
-                )
-                try:
-                    rows = _read_table(raw_path, fmt)
-                except Exception as exc:
-                    raise QuarantineError(f"cannot read manifest {mrel}: {exc}") from exc
-                if len(rows) != int(row.get("n_rows", len(rows))):
-                    raise QuarantineError(
-                        f"manifest {mrel} row count {len(rows)} != index n_rows "
-                        f"{row.get('n_rows')}"
+            rows_to_admit: List[Tuple[Dict[str, Any], str, Path, Path]] = []
+            rewritten_dir = stage_dir / "rewritten"
+            rewritten_dir.mkdir(parents=True, exist_ok=True)
+            batch_hash = self._batch_content_hash(selected)
+
+            if workers <= 1:
+                # Serial path (default when download.workers is unset or 1).
+                for row in selected:
+                    mrel = str(row.get("manifest_relpath") or "")
+                    raw_path = self._fetch_file(
+                        catalog, desc, mrel, manifests_dir,
+                        int(row.get("manifest_size", 0)),
+                        str(row.get("manifest_sha256") or ""),
                     )
-                manifest_rows[mrel] = rows
-                for pos, win in enumerate(rows):
-                    try:
-                        ext_rec = int(win["recording_id"])
-                        ext_uid = int(win["window_uid"])
-                    except (KeyError, TypeError, ValueError) as exc:
-                        raise QuarantineError(f"manifest {mrel} missing ids") from exc
-                    if ext_rec not in rec_by_ext:
-                        raise QuarantineError(
-                            f"manifest {mrel} references unknown recording {ext_rec}"
+                    manifest_rows[mrel] = self._parse_checked_manifest(
+                        mrel, Path(raw_path), row, rec_by_ext, windows_by_rec
+                    )
+            else:
+                # Bounded concurrent manifest download; parse/validate on the
+                # main thread in deterministic order as each future completes.
+                with _ShardDownloadPool(workers) as pool:
+                    manifest_futs = [
+                        pool.submit(
+                            self._fetch_file, catalog, desc,
+                            str(row["manifest_relpath"]), manifests_dir,
+                            int(row.get("manifest_size", 0)),
+                            str(row.get("manifest_sha256") or ""),
                         )
-                    if "window_samples" in win and not _approx_equal(
-                        win["window_samples"], self.preprocess.window_samples
-                    ):
-                        raise QuarantineError(f"manifest {mrel} window_samples mismatch")
-                    offset = int(win.get("window_index", pos))
-                    if offset < 0:
-                        raise QuarantineError(f"manifest {mrel} negative window_index")
-                    rec_windows = windows_by_rec.setdefault(ext_rec, {})
-                    if ext_uid in rec_windows and rec_windows[ext_uid] != offset:
-                        raise QuarantineError(
-                            f"manifest {mrel} conflicting window_uid {ext_uid}"
+                        for row in selected
+                    ]
+                    for row, fut in zip(selected, manifest_futs):
+                        mrel = str(row["manifest_relpath"])
+                        raw_path = fut.result()
+                        manifest_rows[mrel] = self._parse_checked_manifest(
+                            mrel, Path(raw_path), row, rec_by_ext, windows_by_rec
                         )
-                    rec_windows[ext_uid] = offset
 
             used_subjects: set = set()
             rec_map: Dict[int, Tuple[Dict[str, Any], Dict[int, int]]] = {}
@@ -1468,55 +1897,48 @@ class GrowingProducer(Producer):
                         f"train batch contains subjects marked val in splits: {sorted(overlap)[:3]}"
                     )
 
-            batch_hash = self._batch_content_hash(selected)
-            rewritten_dir = stage_dir / "rewritten"
-            rewritten_dir.mkdir(parents=True, exist_ok=True)
-            rows_to_admit: List[Tuple[Dict[str, Any], str, Path, Path]] = []
-            for seq, irow in enumerate(selected):
-                mrel = str(irow["manifest_relpath"])
-                fmt = "parquet" if mrel.endswith(".parquet") else "jsonl"
-                rewritten: List[Dict[str, Any]] = []
-                for win in manifest_rows[mrel]:
-                    ext_rec = int(win["recording_id"])
-                    ext_uid = int(win["window_uid"])
-                    new_rec, uid_map = rec_map[ext_rec]
-                    new_win = dict(win)
-                    new_win["recording_id"] = int(new_rec["recording_id"])
-                    new_win["dataset_index"] = int(new_rec["dataset_index"])
-                    new_win["subject_index"] = int(new_rec["subject_index"])
-                    new_win["window_uid"] = int(uid_map[ext_uid])
-                    rewritten.append(new_win)
-                rewritten_path = rewritten_dir / f"manifest_{seq:05d}.{fmt}"
-                _write_table(rewritten, rewritten_path, fmt)
-                msize = rewritten_path.stat().st_size
-                msha = _sha256_file(rewritten_path)
-                raw_shard = str(irow.get("shard_relpath") or "")
-                if not raw_shard:
-                    raise QuarantineError("shard index row missing shard_relpath")
-                shard_rel = self._deterministic_relpath(
-                    raw_shard, dataset=dataset, batch_hash=batch_hash,
-                    subdir="shards", seq=seq,
-                )
-                manifest_rel = self._deterministic_relpath(
-                    mrel, dataset=dataset, batch_hash=batch_hash,
-                    subdir="manifests", seq=seq,
-                )
-                row = dict(irow)
-                row.update(
-                    generation=int(generation),
-                    split=1 if is_val else int(irow.get("split", 0)),
-                    shard_relpath=shard_rel,
-                    manifest_relpath=manifest_rel,
-                    manifest_size=msize,
-                    manifest_sha256=msha,
-                )
-                payload_dest = stage_dir / "payloads"
-                payload_path = self._fetch_file(
-                    catalog, desc, raw_shard, payload_dest,
-                    int(irow.get("size_bytes", 0)),
-                    str(irow.get("payload_sha256") or ""),
-                )
-                rows_to_admit.append((row, raw_shard, Path(payload_path), rewritten_path))
+            if workers <= 1:
+                for seq, irow in enumerate(selected):
+                    payload_path = self._fetch_file(
+                        catalog, desc, str(irow["shard_relpath"]), stage_dir / "payloads",
+                        int(irow.get("size_bytes", 0)),
+                        str(irow.get("payload_sha256") or ""),
+                    )
+                    rows_to_admit.append(
+                        self._build_admission_row(
+                            seq, irow, manifest_rows, rec_map,
+                            dataset=dataset, batch_hash=batch_hash,
+                            generation=int(generation), is_val=is_val,
+                            rewritten_dir=rewritten_dir,
+                            payload_path=Path(payload_path),
+                        )
+                    )
+            else:
+                # Payload download pipeline (download.workers): worker threads
+                # only fetch/verify payload bytes into staging while the main
+                # thread rewrites manifests in order; SQLite admission below
+                # still runs serially on the main thread in ``selected`` order.
+                with _ShardDownloadPool(workers) as pool:
+                    payload_futs = [
+                        pool.submit(
+                            self._fetch_file, catalog, desc,
+                            str(irow["shard_relpath"]), stage_dir / "payloads",
+                            int(irow.get("size_bytes", 0)),
+                            str(irow.get("payload_sha256") or ""),
+                        )
+                        for irow in selected
+                    ]
+                    for seq, (irow, fut) in enumerate(zip(selected, payload_futs)):
+                        payload_path = fut.result()
+                        rows_to_admit.append(
+                            self._build_admission_row(
+                                seq, irow, manifest_rows, rec_map,
+                                dataset=dataset, batch_hash=batch_hash,
+                                generation=int(generation), is_val=is_val,
+                                rewritten_dir=rewritten_dir,
+                                payload_path=Path(payload_path),
+                            )
+                        )
 
             admitted: List[str] = []
             for row, _raw_shard, payload_path, rewritten_path in rows_to_admit:
@@ -1532,6 +1954,7 @@ class GrowingProducer(Producer):
                     ) from exc
                 admitted.append(str(row["shard_relpath"]))
 
+            batch_valid_tokens = self._batch_rows_valid_tokens(selected, rec_by_ext)
             reg_config = {
                 **asdict(self.preprocess),
                 "target_sfreq": float(meta.get("target_sfreq", self.preprocess.target_sfreq)),
@@ -1549,6 +1972,7 @@ class GrowingProducer(Producer):
                 "batch_key": key,
                 "source_batch_id": str(desc.get("source_batch_id") or batch_id),
                 "split": split_name,
+                "valid_tokens": int(batch_valid_tokens),
             }
             subjects = sorted(used_subjects)
             record_keys = [
@@ -1666,6 +2090,7 @@ class GrowingProducer(Producer):
             else:
                 self._metrics["growth_windows"] += windows
                 self._metrics["train_windows"] += windows
+                self._metrics["admitted_valid_tokens"] += int(batch_valid_tokens)
                 self._state["next_generation"] = max(
                     int(self._state.get("next_generation", 0)), int(generation) + 1
                 )
@@ -1766,6 +2191,37 @@ class GrowingProducer(Producer):
             )
 
         ready.sort(key=_ready_priority)
+        self._metrics["prefetch_priority_low_watermark"] = 0
+        if self.token_buffer_cfg.get("enabled") and not self._replay_mode:
+            _wb, wm_snap = self._token_watermark_decision(is_val=True)
+            ready_tokens = int(wm_snap["ready_buffer_tokens"])
+            low_t = int(wm_snap["low_watermark_tokens"])
+            if ready_tokens < low_t:
+                changed, _before = self._prioritize_low_watermark_ready(ready)
+                if changed:
+                    order_keys = [
+                        self._batch_key(
+                            sid, d,
+                            str(d.get("dataset") or d.get("dataset_id") or "").lower(),
+                            str(d.get("batch_id") or d.get("id") or ""),
+                        )
+                        for sid, _cat, d in ready
+                    ]
+                    sig = (str(self._current_sequence or ""), tuple(order_keys))
+                    if sig != self._last_priority_ledger_sig:
+                        self._append_ledger({
+                            "event": "prefetch_priority",
+                            "version": 1,
+                            "time": time.time(),
+                            "reason": "token_low_watermark",
+                            "sequence": self._current_sequence,
+                            "ready_buffer_tokens": ready_tokens,
+                            "low_watermark_tokens": low_t,
+                            "high_watermark_tokens": int(wm_snap["high_watermark_tokens"]),
+                            "order": order_keys,
+                        })
+                        self._last_priority_ledger_sig = sig
+                    self._metrics["prefetch_priority_low_watermark"] = 1
         splits_seen: Dict[str, set] = {}
         for _sid, _cat, desc in ready:
             ds = str(desc.get("dataset") or desc.get("dataset_id") or "").lower()
@@ -1783,6 +2239,7 @@ class GrowingProducer(Producer):
         admitted: List[Dict[str, Any]] = []
         quarantined: List[Dict[str, Any]] = []
         blocked = False
+        buffer_paused_poll = False
         unprocessed_ready = 0
         incomplete_desc = 0
         for source_id, _catalog, desc in ready:
@@ -1848,11 +2305,19 @@ class GrowingProducer(Producer):
                         quarantined.append(sub)
                     elif sub_status == "blocked":
                         sub_blocked = True
+                    elif sub_status == "buffer_paused":
+                        sub_blocked = True
+                        buffer_paused_poll = True
                     elif sub_status == "retry_wait" and sub.get("backpressure"):
                         sub_blocked = True
                 if sub_blocked:
                     blocked = True
                     unprocessed_ready += 1
+                continue
+            if result.get("status") == "buffer_paused":
+                buffer_paused_poll = True
+                blocked = True
+                unprocessed_ready += 1
                 continue
             if result.get("status") == "blocked":
                 blocked = True
@@ -1912,6 +2377,7 @@ class GrowingProducer(Producer):
             self._state.pop("last_error", None)
         else:
             self._state["last_error"] = last_error
+        self._token_watermark_decision(is_val=True)
         self._save_state()
         status = self._write_status(
             state_name, finished=finished, pending_count=pending_effective,
@@ -1919,6 +2385,8 @@ class GrowingProducer(Producer):
         )
         status.update(
             admitted=admitted, quarantined=quarantined, blocked=bool(blocked),
+            buffer_paused=bool(buffer_paused_poll or self._buffer_paused),
+            ready_buffer_tokens=int(self._metrics.get("ready_buffer_tokens", 0)),
             unprocessed_ready=unprocessed_ready,
             retry_after_seconds=max(0.01, float(retry_after)),
         )

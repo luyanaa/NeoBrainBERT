@@ -57,9 +57,22 @@ stream:
         allow_missing_governance_fingerprint: true
   starvation:
     policy: bounded_replay
-    max_replay_cycles: 2
+    max_replay_cycles: 1
     after_limit: wait
-    poll_seconds: 10
+    poll_seconds: 30
+  recovery:
+    pin_checkpoint_generation: true
+    exact_resume: true
+  # Token-watermark prefetch backpressure alongside max_prefetch_ahead/quota.
+  # Low watermark prioritizes batches that quickly complete a full generation
+  # (recorded in catalog_ledger.jsonl); high watermark stops new train downloads
+  # until ready buffer tokens fall below the low watermark (hysteresis).
+  buffer:
+    unit: valid_tokens
+    startup_seconds: 1800
+    low_watermark_seconds: 600
+    high_watermark_seconds: 5400
+    reference_tokens_per_second: 68000
   cycle_budget:
     max_optimizer_steps: 100
   sampling:
@@ -72,6 +85,10 @@ stream:
 sources:
   - kind: modelscope_shards
     repo_id: luyanaa/Data
+    # Auth (optional): sources[].token / auth.token, or token_env; defaults to
+    # MODELSCOPE_API_TOKEN (or MS_TOKEN) env. Sent only as https Bearer token to
+    # trusted ModelScope domains and never forwarded across origins on redirect.
+    # token_env: MODELSCOPE_API_TOKEN
     # mirror_dir: data/eeg_modelscope/mirror   # uncomment to use a local mirror instead of HTTP
     # include_datasets: [ds002778]            # optional bounded remote smoke/scope
     discovery:
@@ -83,3 +100,4 @@ sources:
       workers: 4
       resume: true
       retries: 5
+      max_redirects: 10

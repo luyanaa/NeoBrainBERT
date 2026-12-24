@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -20,13 +21,18 @@ from neobert.eeg.preprocess import PreprocessConfig
 from neobert.eeg.producer import Producer
 from neobert.eeg.shard_catalog import (
     CatalogError,
+    RedirectSecurityError,
     RetryableCatalogError,
+    SafeRedirectHandler,
     ShardCatalog,
     audit_mirror,
     main as catalog_main,
+    plan_manifest_last_phases,
+    resolve_modelscope_token,
     seal_mirror,
+    upload_manifest_last,
 )
-from neobert.eeg.stream_config import resolve_growing_config
+from neobert.eeg.stream_config import resolve_growing_config, resolve_token_buffer_config
 from neobert.eeg.shards import ShardWriter
 from .test_eeg_shards import CH19, _make_clean_eeg
 
@@ -1435,4 +1441,849 @@ def test_fixed_validation_panel_cumulative_byte_cap(tmp_path):
             "SELECT value FROM cache_meta WHERE key = 'validation_panel'"
         ).fetchone()[0])
         assert list(panel["datasets"]) == ["ds_a"]
+
+
+# ---------------------------------------------------------------------------
+# ModelScope auth token and safe redirect opener
+
+
+class _ScriptedResp(io.BytesIO):
+    def __init__(self, url: str, code: int, body: bytes = b"", headers=None) -> None:
+        super().__init__(body)
+        self.url = url
+        self.code = int(code)
+        self.status = int(code)
+        self.msg = f"HTTP {code}"
+        self._headers = dict(headers or {})
+
+    def getcode(self) -> int:
+        return self.code
+
+    def info(self):
+        return self._headers
+
+    def close(self) -> None:
+        super().close()
+
+
+class _ScriptedTransport(urllib.request.BaseHandler):
+    handler_order = 100
+
+    def __init__(self, script: dict) -> None:
+        self.script = script
+        self.seen: list = []
+
+    def _open(self, req):
+        hdrs = {k.lower(): v for k, v in req.header_items()}
+        self.seen.append((req.full_url, hdrs))
+        entry = self.script.get(req.full_url)
+        if entry is None:
+            raise AssertionError(f"unexpected network request in offline test: {req.full_url}")
+        code, body, rheaders = entry
+        return _ScriptedResp(req.full_url, code, body, rheaders)
+
+    def http_open(self, req):
+        return self._open(req)
+
+    def https_open(self, req):
+        return self._open(req)
+
+
+def _scripted_opener(script: dict, **handler_kwargs):
+    opener = urllib.request.OpenerDirector()
+    transport = _ScriptedTransport(script)
+    opener.add_handler(urllib.request.ProxyHandler({}))
+    opener.add_handler(SafeRedirectHandler(**handler_kwargs))
+    opener.add_handler(transport)
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    return opener, transport
+
+
+def test_modelscope_token_resolution_and_trusted_header_rules(monkeypatch, tmp_path):
+    monkeypatch.delenv("MODELSCOPE_API_TOKEN", raising=False)
+    monkeypatch.delenv("MS_TOKEN", raising=False)
+    monkeypatch.setenv("MS_TOKEN", "env-ms")
+    assert resolve_modelscope_token({}) == "env-ms"
+    monkeypatch.setenv("MODELSCOPE_API_TOKEN", "env-ms-api")
+    assert resolve_modelscope_token({}) == "env-ms-api"
+    monkeypatch.setenv("CUSTOM_TOKEN_VAR", "custom-val")
+    assert resolve_modelscope_token({"token_env": "CUSTOM_TOKEN_VAR"}) == "custom-val"
+    assert resolve_modelscope_token({"auth": {"token": "auth-tok"}}) == "auth-tok"
+    assert resolve_modelscope_token({"token": "top-tok", "auth": {"token": "auth-tok"}}) == "top-tok"
+
+    cat = ShardCatalog(
+        {
+            "kind": "modelscope_shards",
+            "repo_id": "luyanaa/Data",
+            "token": "secret-token",
+        },
+        tmp_path / "cache",
+    )
+    for good_url in (
+        "https://modelscope.cn/api/v1/datasets/luyanaa/Data",
+        "https://www.modelscope.cn/datasets/luyanaa/Data/resolve/master/a.bin",
+    ):
+        req = cat._build_request(good_url, {"Range": "bytes=0-10"})
+        assert req.get_header("Authorization") == "Bearer secret-token"
+        assert req.get_header("User-agent")
+
+    for bad_url in (
+        "http://modelscope.cn/datasets/luyanaa/Data/resolve/master/a.bin",  # cleartext
+        "https://evilmodelscope.cn/x",
+        "https://modelscope.cn.evil.com/x",
+        "https://cdn.aliyuncs.com/lfs-object",  # CDN not trusted for token
+        "https://untrusted-api.example.com/api",
+    ):
+        req = cat._build_request(bad_url)
+        assert req.get_header("Authorization") is None, bad_url
+
+    with pytest.raises(RedirectSecurityError):
+        cat._build_request("file:///etc/passwd")
+
+    # Env token must not be automatically attached to a custom untrusted api_base.
+    monkeypatch.setenv("MODELSCOPE_API_TOKEN", "env-secret")
+    cat2 = ShardCatalog(
+        {
+            "kind": "modelscope_shards",
+            "repo_id": "org/Data",
+            "api_base": "https://untrusted-api.example.com",
+        },
+        tmp_path / "cache2",
+    )
+    req2 = cat2._build_request("https://untrusted-api.example.com/api/v1/datasets/org/Data")
+    assert req2.get_header("Authorization") is None
+    # Unless explicitly trusted via public config:
+    cat3 = ShardCatalog(
+        {
+            "kind": "modelscope_shards",
+            "repo_id": "org/Data",
+            "api_base": "https://untrusted-api.example.com",
+            "trusted_domains": ["untrusted-api.example.com"],
+        },
+        tmp_path / "cache3",
+    )
+    req3 = cat3._build_request("https://untrusted-api.example.com/api/v1/datasets/org/Data")
+    assert req3.get_header("Authorization") == "Bearer env-secret"
+
+
+def test_safe_redirect_handler_cross_origin_and_scheme_rules():
+    script = {
+        "https://modelscope.cn/a": (302, b"", {"Location": "https://modelscope.cn/b"}),
+        "https://modelscope.cn/b": (200, b"same-origin-ok", {}),
+        "https://modelscope.cn/x": (302, b"", {"Location": "https://cdn.third-party.net/blob"}),
+        "https://cdn.third-party.net/blob": (200, b"cdn-bytes", {}),
+        "https://modelscope.cn/lookalike": (302, b"", {"Location": "https://modelscope.cn.evil.com/steal"}),
+        "https://modelscope.cn.evil.com/steal": (200, b"no", {}),
+        "https://modelscope.cn/downgrade": (302, b"", {"Location": "http://modelscope.cn/plain"}),
+        "http://modelscope.cn/plain": (200, b"plain", {}),
+        "https://modelscope.cn/file": (302, b"", {"Location": "file:///etc/passwd"}),
+        "https://modelscope.cn/loop0": (302, b"", {"Location": "https://modelscope.cn/loop1"}),
+        "https://modelscope.cn/loop1": (302, b"", {"Location": "https://modelscope.cn/loop2"}),
+        "https://modelscope.cn/loop2": (302, b"", {"Location": "https://modelscope.cn/loop3"}),
+        "https://modelscope.cn/loop3": (302, b"", {"Location": "https://modelscope.cn/loop4"}),
+        "https://modelscope.cn/loop4": (200, b"too-far", {}),
+    }
+    opener, tr = _scripted_opener(script, max_redirects=3)
+
+    # Same origin: Authorization, User-Agent and Range preserved.
+    req = urllib.request.Request(
+        "https://modelscope.cn/a",
+        headers={"Authorization": "Bearer tok", "User-Agent": "test-agent", "Range": "bytes=1-5"},
+    )
+    with opener.open(req, timeout=5) as resp:
+        assert resp.read() == b"same-origin-ok"
+    assert tr.seen[1][0] == "https://modelscope.cn/b"
+    assert tr.seen[1][1]["authorization"] == "Bearer tok"
+    assert tr.seen[1][1]["user-agent"] == "test-agent"
+    assert tr.seen[1][1]["range"] == "bytes=1-5"
+
+    # Cross-origin CDN: Authorization/Cookie stripped, normal headers kept.
+    tr.seen.clear()
+    req = urllib.request.Request(
+        "https://modelscope.cn/x",
+        headers={
+            "Authorization": "Bearer tok",
+            "Cookie": "session=secret",
+            "User-Agent": "test-agent",
+            "Range": "bytes=10-",
+        },
+    )
+    with opener.open(req, timeout=5) as resp:
+        assert resp.read() == b"cdn-bytes"
+    assert tr.seen[1][0] == "https://cdn.third-party.net/blob"
+    assert "authorization" not in tr.seen[1][1]
+    assert "cookie" not in tr.seen[1][1]
+    assert tr.seen[1][1]["user-agent"] == "test-agent"
+    assert tr.seen[1][1]["range"] == "bytes=10-"
+
+    # Lookalike domain is cross-origin: token stripped.
+    tr.seen.clear()
+    req = urllib.request.Request("https://modelscope.cn/lookalike", headers={"Authorization": "Bearer tok"})
+    opener.open(req, timeout=5).close()
+    assert "authorization" not in tr.seen[1][1]
+
+    # HTTPS -> HTTP downgrade refused before any http request is made.
+    tr.seen.clear()
+    req = urllib.request.Request("https://modelscope.cn/downgrade", headers={"Authorization": "Bearer tok"})
+    with pytest.raises(RedirectSecurityError):
+        opener.open(req, timeout=5)
+    assert len(tr.seen) == 1
+
+    # file:// scheme refused.
+    tr.seen.clear()
+    with pytest.raises(RedirectSecurityError):
+        opener.open(urllib.request.Request("https://modelscope.cn/file"), timeout=5)
+    assert len(tr.seen) == 1
+
+    # Hop limit: max_redirects=3 follows at most 3 hops (4 requests) then fails.
+    tr.seen.clear()
+    with pytest.raises(RedirectSecurityError):
+        opener.open(urllib.request.Request("https://modelscope.cn/loop0"), timeout=5)
+    assert [u for u, _ in tr.seen] == [
+        "https://modelscope.cn/loop0",
+        "https://modelscope.cn/loop1",
+        "https://modelscope.cn/loop2",
+        "https://modelscope.cn/loop3",
+    ]
+
+    # Explicit opt-in insecure redirect still never forwards credentials.
+    opener2, tr2 = _scripted_opener(script, max_redirects=3, allow_insecure_redirect=True)
+    req2 = urllib.request.Request("https://modelscope.cn/downgrade", headers={"Authorization": "Bearer tok"})
+    with opener2.open(req2, timeout=5) as resp:
+        assert resp.read() == b"plain"
+    assert tr2.seen[1][0] == "http://modelscope.cn/plain"
+    assert "authorization" not in tr2.seen[1][1]
+
+
+def test_catalog_fetch_and_json_use_auth_and_non_retryable_security_errors(monkeypatch, tmp_path):
+    data = b"shard-payload-bytes"
+    sha = hashlib.sha256(data).hexdigest()
+    url = "https://modelscope.cn/datasets/luyanaa/Data/resolve/master/corpus/ds/shards/a.bin"
+    script = {
+        url: (302, b"", {"Location": "https://cdn.external-cdn.example.net/lfs-123"}),
+        "https://cdn.external-cdn.example.net/lfs-123": (200, data, {}),
+    }
+    cat = ShardCatalog(
+        {
+            "kind": "modelscope_shards",
+            "repo_id": "luyanaa/Data",
+            "token": "bearer-xyz",
+            "download": {"retries": 5, "backoff_base_seconds": 0.001, "max_redirects": 5},
+        },
+        tmp_path / "cache",
+    )
+    opener, tr = _scripted_opener(script, max_redirects=5)
+    monkeypatch.setattr(cat, "_opener", opener)
+    desc = {"dataset": "ds", "revision": "master"}
+    dest = tmp_path / "dest" / "shards" / "a.bin"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    out = cat._fetch_remote(desc, "shards/a.bin", dest, len(data), sha)
+    assert out.read_bytes() == data
+    assert tr.seen[0][1]["authorization"] == "Bearer bearer-xyz"
+    assert "authorization" not in tr.seen[1][1]
+
+    # Downgrade redirect must raise RedirectSecurityError without inner retries.
+    bad_script = {
+        url: (302, b"", {"Location": "http://modelscope.cn/plain.bin"}),
+        "http://modelscope.cn/plain.bin": (200, data, {}),
+    }
+    opener2, tr2 = _scripted_opener(bad_script, max_redirects=5)
+    cat2 = ShardCatalog(
+        {
+            "kind": "modelscope_shards",
+            "repo_id": "luyanaa/Data",
+            "token": "bearer-xyz",
+            "download": {"retries": 5, "backoff_base_seconds": 0.001},
+        },
+        tmp_path / "cache2",
+    )
+    monkeypatch.setattr(cat2, "_opener", opener2)
+    with pytest.raises(RedirectSecurityError):
+        cat2._fetch_remote(desc, "shards/a.bin", tmp_path / "d2" / "a.bin", len(data), sha)
+    assert len(tr2.seen) == 1
+
+
+_FAKE_REVISION = "0123456789abcdef0123456789abcdef01234567"
+
+
+def _make_fake_remote_urllib(monkeypatch, rel_to_bytes: dict, sizes: dict | None = None, auth_log: list | None = None):
+    sizes = sizes or {k: len(v) for k, v in rel_to_bytes.items()}
+    dataset_id = "42"
+    revision = _FAKE_REVISION
+
+    def fake_urlopen(req, timeout=None):
+        u = req.full_url if hasattr(req, "full_url") else str(req)
+        if auth_log is not None:
+            auth_log.append((u, req.get_header("Authorization")))
+        parsed = urllib.parse.urlparse(u)
+        if parsed.path == "/api/v1/datasets/luyanaa/Data":
+            return _ScriptedResp(u, 200, json.dumps({
+                "Code": 200,
+                "Data": {"Id": dataset_id, "Revision": revision, "Sha256": revision, "LatestCommitter": {"Id": revision}},
+            }).encode(), {"Content-Type": "application/json"})
+        if parsed.path == f"/api/v1/datasets/{dataset_id}/repo/tree":
+            q = urllib.parse.parse_qs(parsed.query)
+            root_filter = q.get("Root", ["corpus"])[0]
+            entries = []
+            for k, sz in sorted(sizes.items()):
+                if root_filter and not (k == root_filter or k.startswith(root_filter.rstrip("/") + "/")):
+                    continue
+                entries.append({"Path": k, "Type": "blob", "Size": sz, "Revision": _FAKE_REVISION})
+            body = json.dumps({
+                "Code": 200,
+                "Data": {"Files": entries, "Total": len(entries), "LatestCommitter": {"Id": revision}},
+            }).encode()
+            return _ScriptedResp(u, 200, body, {"Content-Type": "application/json"})
+        marker = f"/datasets/luyanaa/Data/resolve/{revision}/"
+        if marker in parsed.path:
+            rel = urllib.parse.unquote(parsed.path.split(marker, 1)[1])
+            if rel not in rel_to_bytes:
+                raise urllib.error.HTTPError(u, 404, "not found", {}, None)
+            raw = rel_to_bytes[rel]
+            hdrs = req.headers if hasattr(req, "headers") else {}
+            rng = hdrs.get("Range") or hdrs.get("range")
+            if rng:
+                start = int(str(rng).split("=", 1)[1].split("-", 1)[0])
+                return _ScriptedResp(u, 206, raw[start:], {})
+            return _ScriptedResp(u, 200, raw, {})
+        raise AssertionError(f"unexpected url {u}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+
+def test_shard_catalog_end_to_end_token_headers(monkeypatch, tmp_path):
+    mirror = tmp_path / "mirror"
+    root = _write_dataset(mirror, "ds_auth")
+    meta = json.loads((root / "build_meta.json").read_text(encoding="utf-8"))
+    index_rows = [
+        json.loads(line)
+        for line in (root / meta["shard_index_file"]).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    rel_to_bytes = {
+        p.relative_to(mirror).as_posix(): p.read_bytes()
+        for p in root.rglob("*") if p.is_file()
+    }
+
+    auth_log: list = []
+    _make_fake_remote_urllib(monkeypatch, rel_to_bytes, auth_log=auth_log)
+    cat = ShardCatalog(
+        {"kind": "modelscope_shards", "repo_id": "luyanaa/Data", "token": "tok-e2e"},
+        tmp_path / "cat_cache",
+    )
+    result = cat.poll()
+    assert result["batches"]
+    assert auth_log and all(a == "Bearer tok-e2e" for _u, a in auth_log)
+    desc = next(b for b in result["batches"] if b["split"] == "train")
+    meta_payload = cat.metadata(desc)
+    assert meta_payload["index"]
+    auth_log.clear()
+    fetched = cat.fetch(
+        desc, index_rows[0]["shard_relpath"], tmp_path / "fetched.bin",
+        index_rows[0]["size_bytes"], index_rows[0]["payload_sha256"],
+    )
+    assert fetched.is_file()
+    assert auth_log and all(a == "Bearer tok-e2e" for _u, a in auth_log)
+
+
+# ---------------------------------------------------------------------------
+# Manifest-last protocol
+
+
+class _FakeUploadApi:
+    """Offline ModelScope stand-in committing each upload_folder atomically."""
+
+    def __init__(self, drop_file_for_verify: str | None = None, stop_after_phase: str | None = None):
+        self.remote: dict[str, int] = {}
+        self.calls: list[dict] = []
+        self.before_manifest_remote: dict[str, int] | None = None
+        self.drop_file_for_verify = drop_file_for_verify
+        self.stop_after_phase = stop_after_phase
+
+    def upload_folder(self, **kwargs):
+        import fnmatch as _fnmatch
+
+        folder = Path(kwargs["folder_path"])
+        prefix = (kwargs.get("path_in_repo") or "").strip("/")
+        allow = kwargs.get("allow_patterns")
+        ignore = kwargs.get("ignore_patterns") or []
+        chosen: list[str] = []
+        for p in sorted(folder.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(folder).as_posix()
+            if any(part.startswith(".") for part in Path(rel).parts):
+                continue
+            if allow is not None and not any(_fnmatch.fnmatch(rel, a) for a in allow):
+                continue
+            if any(_fnmatch.fnmatch(rel, ig) for ig in ignore):
+                continue
+            chosen.append(rel)
+        if "manifest" in kwargs.get("commit_message", "") and self.before_manifest_remote is None:
+            self.before_manifest_remote = dict(self.remote)
+        phase_name = kwargs.get("commit_message", "").rsplit("[", 1)[-1].rstrip("]")
+        for rel in chosen:
+            key = f"{prefix}/{rel}" if prefix else rel
+            if rel == self.drop_file_for_verify and phase_name != "manifest":
+                continue  # simulate silently missing upload for verification test
+            self.remote[key] = (folder / rel).stat().st_size
+        self.calls.append({"phase": phase_name, "files": sorted(chosen)})
+        if self.stop_after_phase == phase_name:
+            raise RuntimeError(f"simulated pause after {phase_name}")
+        return {"phase": phase_name}
+
+    def get_dataset_files(self, repo_id, **kwargs):
+        root_path = str(kwargs.get("root_path") or "").strip("/")
+        prefix = (root_path + "/") if root_path else ""
+        out = []
+        for k, sz in self.remote.items():
+            if not prefix or k.startswith(prefix):
+                out.append({"Path": k, "Type": "blob", "Size": sz})
+        return out
+
+
+def _serve_remote_from_local(monkeypatch, api: _FakeUploadApi, local_dataset_root: Path, revision="rev-ml-1"):
+    mirror_root = local_dataset_root.parent.parent
+    rel_to_bytes = {}
+    for key in api.remote:
+        # Path in repo is corpus/<ds>/...; map to local mirror file.
+        fp = mirror_root / key
+        if fp.is_file():
+            rel_to_bytes[key] = fp.read_bytes()
+    _make_fake_remote_urllib(monkeypatch, rel_to_bytes, sizes=dict(api.remote))
+
+
+def test_manifest_last_plan_upload_and_remote_phase_visibility(monkeypatch, tmp_path):
+    root = _write_dataset(
+        tmp_path / "src_mirror", "ds_ml",
+        train_subjects=("t0", "t1"), val_subjects=("v0",),
+    )
+    (root / "ingest_report.json").write_text(
+        json.dumps({"status": "ok", "errors": []}), encoding="utf-8"
+    )
+    phases = plan_manifest_last_phases(root)
+    assert [p["phase"] for p in phases] == ["payload", "metadata", "manifest"]
+    assert phases[2]["files"] == ["build_meta.json"]
+    assert "build_meta.json" not in phases[0]["files"]
+    assert "ingest_report.json" not in phases[0]["files"]
+    assert set(phases[1]["files"]) >= {
+        "shard_index.jsonl", "recordings.jsonl", "splits.json", "ingest_report.json"
+    }
+    all_local = {
+        p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()
+    }
+    assert set().union(*(set(p["files"]) for p in phases)) == all_local
+    assert set(phases[0]["files"]) & set(phases[1]["files"]) == set()
+    assert any(f.endswith(".bin") for f in phases[0]["files"])
+
+    # Pause after payload phase: remote has shards but no build_meta.json.
+    api1 = _FakeUploadApi(stop_after_phase="payload")
+    with pytest.raises(RuntimeError, match="simulated pause after payload"):
+        upload_manifest_last(api1, root, "corpus/ds_ml", repo_id="luyanaa/Data")
+    assert all(k != "corpus/ds_ml/build_meta.json" for k in api1.remote)
+    _serve_remote_from_local(monkeypatch, api1, root)
+    cat = ShardCatalog({"kind": "modelscope_shards", "repo_id": "luyanaa/Data"}, tmp_path / "c1")
+    r1 = cat.poll()
+    assert r1["batches"] == []
+    assert r1["pending"] and all(p["status"] == "pending" and p["retryable"] for p in r1["pending"])
+
+    # Pause after metadata phase: still no build_meta.json -> still pending.
+    api2 = _FakeUploadApi(stop_after_phase="metadata")
+    with pytest.raises(RuntimeError, match="simulated pause after metadata"):
+        upload_manifest_last(api2, root, "corpus/ds_ml", repo_id="luyanaa/Data")
+    assert "corpus/ds_ml/shard_index.jsonl" in api2.remote
+    assert "corpus/ds_ml/build_meta.json" not in api2.remote
+    _serve_remote_from_local(monkeypatch, api2, root)
+    cat2 = ShardCatalog({"kind": "modelscope_shards", "repo_id": "luyanaa/Data"}, tmp_path / "c2")
+    r2 = cat2.poll()
+    assert r2["batches"] == []
+    assert r2["pending"] and all(p["status"] == "pending" for p in r2["pending"])
+
+    # Full manifest-last upload: build_meta.json lands strictly after verified phases.
+    api3 = _FakeUploadApi()
+    summary = upload_manifest_last(api3, root, "corpus/ds_ml", repo_id="luyanaa/Data")
+    assert summary["manifest_committed"] and summary["protocol"] == "manifest-last"
+    assert [p["phase"] for p in summary["phases"]] == ["payload", "metadata", "manifest"]
+    assert api3.calls[-1]["files"] == ["build_meta.json"]
+    assert api3.before_manifest_remote is not None
+    assert "corpus/ds_ml/build_meta.json" not in api3.before_manifest_remote
+
+    # Pre-manifest remote snapshot must contain all non-manifest files already.
+    prefix = "corpus/ds_ml/"
+    expected_pre = {prefix + f for p in phases[:2] for f in p["files"]}
+    assert expected_pre <= set(api3.before_manifest_remote.keys())
+    for rel in expected_pre:
+        assert api3.before_manifest_remote[rel] == (root / rel[len(prefix):]).stat().st_size
+
+    _serve_remote_from_local(monkeypatch, api3, root)
+    cat3 = ShardCatalog({"kind": "modelscope_shards", "repo_id": "luyanaa/Data"}, tmp_path / "c3")
+    r3 = cat3.poll()
+    assert r3["batches"] and not r3["pending"]
+
+
+def test_manifest_last_abort_and_pending_classification(monkeypatch, tmp_path):
+    # Partial ingest_report refuses before any upload.
+    partial_root = _write_dataset(tmp_path / "p_mirror", "ds_partial")
+    (partial_root / "ingest_report.json").write_text(
+        json.dumps({"status": "partial", "errors": ["boom"]}), encoding="utf-8"
+    )
+    api_p = _FakeUploadApi()
+    with pytest.raises(CatalogError, match="ingest_report"):
+        upload_manifest_last(api_p, partial_root, "corpus/ds_partial", repo_id="luyanaa/Data")
+    assert api_p.calls == []
+
+    # Verification failure before manifest must abort without publishing build_meta.json.
+    ok_root = _write_dataset(tmp_path / "ok_mirror", "ds_verify")
+    api_fail = _FakeUploadApi(drop_file_for_verify="build_meta.json")
+    # Drop a shard payload from simulated remote listing by dropping everything matching phase 1? Use a real shard rel:
+    meta = json.loads((ok_root / "build_meta.json").read_text(encoding="utf-8"))
+    idx0 = json.loads((ok_root / meta["shard_index_file"]).read_text(encoding="utf-8").splitlines()[0])
+    api_fail = _FakeUploadApi(drop_file_for_verify=idx0["shard_relpath"])
+    with pytest.raises(CatalogError, match="manifest-last abort"):
+        upload_manifest_last(api_fail, ok_root, "corpus/ds_verify", repo_id="luyanaa/Data")
+    assert all(c["phase"] != "manifest" for c in api_fail.calls)
+    assert "corpus/ds_verify/build_meta.json" not in api_fail.remote
+
+    # Legacy uploader that published build_meta.json early with missing shard file -> pending (retryable), never admitted.
+    api_legacy = _FakeUploadApi()
+    upload_manifest_last(api_legacy, ok_root, "corpus/ds_verify", repo_id="luyanaa/Data")
+    del api_legacy.remote[f"corpus/ds_verify/{idx0['shard_relpath']}"]
+    _serve_remote_from_local(monkeypatch, api_legacy, ok_root, revision="rev-legacy")
+    cat = ShardCatalog({"kind": "modelscope_shards", "repo_id": "luyanaa/Data"}, tmp_path / "c_leg")
+    res = cat.poll()
+    assert res["batches"] == []
+    assert any(p["status"] == "pending" and p["retryable"] for p in res["pending"])
+
+    # Local mirror directory with files but no build_meta.json yet -> pending, not silently invisible.
+    mirror = tmp_path / "local_mirror"
+    in_progress = mirror / "corpus" / "ds_local_up"
+    (in_progress / "shards").mkdir(parents=True)
+    (in_progress / "shards" / "shard_00000.bin").write_bytes(b"partial")
+    (in_progress / "manifests").mkdir()
+    (in_progress / "manifests" / "manifest_00000.jsonl").write_text("{}\n", encoding="utf-8")
+    lcat = ShardCatalog({"kind": "modelscope_shards", "mirror_dir": str(mirror)}, tmp_path / "lcache")
+    lr = lcat.poll()
+    assert lr["batches"] == []
+    assert len(lr["pending"]) == 1 and lr["pending"][0]["status"] == "pending"
+
+
+# ---------------------------------------------------------------------------
+# download.workers concurrent download pipeline
+
+
+def test_download_workers_concurrent_pipeline_matches_serial(tmp_path, monkeypatch):
+    mirror = tmp_path / "mirror"
+    _write_dataset(
+        mirror, "ds_conc",
+        train_subjects=("s0", "s1", "s2", "s3"), val_subjects=("v0",),
+        max_shard_bytes=64,  # many small shards -> many concurrent transfers
+    )
+    real_fetch = ShardCatalog.fetch
+    lock = threading.Lock()
+    active = {"cur": 0, "max": 0, "bin_calls": 0}
+
+    def tracked_fetch(self, desc, relpath, dest, size=None, sha256=None):
+        is_bin = str(relpath).endswith(".bin")
+        if is_bin:
+            with lock:
+                active["cur"] += 1
+                active["max"] = max(active["max"], active["cur"])
+                active["bin_calls"] += 1
+            time.sleep(0.025)
+        try:
+            return real_fetch(self, desc, relpath, dest, size, sha256)
+        finally:
+            if is_bin:
+                with lock:
+                    active["cur"] -= 1
+
+    monkeypatch.setattr(ShardCatalog, "fetch", tracked_fetch)
+
+    snapshots = {}
+    for workers in (1, 4):
+        active.update(cur=0, max=0, bin_calls=0)
+        cfg = _growing_config(
+            mirror, tmp_path / f"cache_{workers}", tmp_path / f"staging_{workers}",
+            validation_datasets=["ds_conc"],
+        )
+        cfg["sources"][0]["download"]["workers"] = workers
+        with GrowingProducer(cfg) as prod:
+            st = prod.poll_once(force=True)
+            assert st["quarantined"] == [], st
+            assert len(st["admitted"]) >= 2  # val + train
+            rows = prod.cache.db.execute(
+                "SELECT generation, split, shard_relpath, manifest_sha256, size_bytes "
+                "FROM shards ORDER BY rowid"
+            ).fetchall()
+            meta = prod.cache.db.execute(
+                "SELECT generation, shards_json, config_json FROM metadata ORDER BY generation"
+            ).fetchall()
+            snapshots[workers] = (rows, meta, active["max"], active["bin_calls"])
+
+    assert snapshots[1][2] == 1
+    assert 1 < snapshots[4][2] <= 4
+    assert snapshots[4][3] == snapshots[1][3]  # all shards fetched once
+    assert snapshots[4][0] == snapshots[1][0]  # identical shard admission order & hashes
+    assert snapshots[4][1] == snapshots[1][1]  # identical metadata membership
+
+    bad_cfg = _growing_config(mirror, tmp_path / "bad_c", tmp_path / "bad_s")
+    bad_cfg["sources"][0]["download"]["workers"] = 0
+    with pytest.raises(ValueError, match="download.workers"):
+        GrowingProducer(bad_cfg)
+
+
+def test_download_workers_transient_failure_keeps_staging_and_recovers(tmp_path, monkeypatch):
+    mirror = tmp_path / "mirror"
+    root = _write_dataset(
+        mirror, "ds_flaky", train_subjects=("s0", "s1", "s2"), val_subjects=(),
+        max_shard_bytes=64,
+    )
+    meta = json.loads((root / "build_meta.json").read_text(encoding="utf-8"))
+    first_rel = json.loads(
+        (root / meta["shard_index_file"]).read_text(encoding="utf-8").splitlines()[0]
+    )["shard_relpath"]
+
+    real_fetch = ShardCatalog.fetch
+    failing = {"enabled": True}
+    lock = threading.Lock()
+    parallel_hits = {"active": 0, "max": 0}
+
+    def flaky_fetch(self, desc, relpath, dest, size=None, sha256=None):
+        if str(relpath).endswith(".bin"):
+            with lock:
+                parallel_hits["active"] += 1
+                parallel_hits["max"] = max(parallel_hits["max"], parallel_hits["active"])
+            try:
+                time.sleep(0.015)
+                if failing["enabled"] and relpath == first_rel:
+                    raise OSError("simulated connection reset by peer")
+                return real_fetch(self, desc, relpath, dest, size, sha256)
+            finally:
+                with lock:
+                    parallel_hits["active"] -= 1
+        return real_fetch(self, desc, relpath, dest, size, sha256)
+
+    monkeypatch.setattr(ShardCatalog, "fetch", flaky_fetch)
+    staging = tmp_path / "staging"
+    cfg = _growing_config(mirror, tmp_path / "cache", staging, retry_initial_seconds=0.01, retry_max_seconds=0.01)
+    cfg["sources"][0]["download"]["workers"] = 3
+    with GrowingProducer(cfg) as prod:
+        s1 = prod.poll_once(force=True)
+        assert s1["quarantined"] == []
+        assert not s1["admitted"]
+        statuses = [r[0] for r in prod.cache.db.execute("SELECT status FROM growing_batches").fetchall()]
+        assert "retry_wait" in statuses
+        # Staging is retained on retry_wait so already downloaded shards resume.
+        staged_bins = list(staging.rglob("*.bin"))
+        assert staged_bins and len(staged_bins) < 6  # others succeeded, failed one not committed
+
+        failing["enabled"] = False
+        time.sleep(0.05)  # allow retry_wait next_retry_at backoff to elapse
+        s2 = prod.poll_once(force=True)
+        assert s2["quarantined"] == []
+        assert len(s2["admitted"]) == 1
+        assert s2["admitted"][0]["split"] == "train"
+
+
+# ---------------------------------------------------------------------------
+# Token watermark prefetch and default config merge
+
+
+def test_token_watermark_hysteresis_respects_caps_and_exempts_val(tmp_path):
+    mirror = tmp_path / "mirror"
+    _write_dataset(
+        mirror, "ds_wm", train_subjects=("s0", "s1", "s2", "s3", "s4", "s5"),
+        val_subjects=("v0",), max_shard_bytes=64,
+    )
+    # 12 train windows / 4 windows per generation -> 4 logical train generations.
+    # Explicit tokens_per_window=190 -> each train generation is exactly 760 tokens.
+    low_t, high_t = 500, 700
+    cfg = _growing_config(
+        mirror, tmp_path / "cache", tmp_path / "staging",
+        generation_target_windows=4,
+        validation_datasets=["ds_wm"],
+    )
+    cfg["stream"]["max_prefetch_ahead"] = 10
+    cfg["stream"]["buffer"] = {
+        "unit": "valid_tokens",
+        "low_watermark_tokens": low_t,
+        "high_watermark_tokens": high_t,
+        "tokens_per_window": 190,
+        "reference_tokens_per_second": 1000,
+    }
+    with GrowingProducer(cfg) as prod:
+        s1 = prod.poll_once(force=False)
+        assert s1["quarantined"] == []
+        assert s1["buffer_paused"] is True
+        # Validation admitted, only generation 0 (760 >= 700 high watermark) admitted.
+        train_gens = [
+            r[0] for r in prod.cache.db.execute(
+                "SELECT generation FROM metadata WHERE generation >= 0"
+            ).fetchall()
+        ]
+        assert train_gens == [0]
+        val_cfg = json.loads(prod.cache.db.execute(
+            "SELECT config_json FROM metadata WHERE generation = -1"
+        ).fetchone()[0])
+        assert val_cfg
+        assert prod._metrics["ready_buffer_tokens"] == 760
+        assert prod._metrics["buffer_paused_high_watermark"] == 1
+        assert prod._metrics["buffer_remaining_seconds"] == pytest.approx(760 / 1000.0)
+
+        # Hysteresis: ready=760 >= low=500 so producer stays paused.
+        s2 = prod.poll_once(force=False)
+        assert s2["buffer_paused"] is True and s2["admitted"] == []
+        assert prod.cache.db.execute(
+            "SELECT COUNT(*) FROM metadata WHERE generation >= 0"
+        ).fetchone()[0] == 1
+
+        # Consumer advances past generation 0 -> ready unpublished tokens drop to 0 < low -> resume.
+        prod.cache.advance_generation(0)
+        s3 = prod.poll_once(force=False)
+        assert s3["quarantined"] == []
+        train_gens2 = [
+            r[0] for r in prod.cache.db.execute(
+                "SELECT generation FROM metadata WHERE generation >= 0 ORDER BY generation"
+            ).fetchall()
+        ]
+        assert train_gens2 == [0, 1]  # resumed, admitted gen 1, then paused again at high watermark
+
+        # Token watermark never overrides max_prefetch_ahead.
+        prod.max_prefetch_ahead = 0
+        prod.cache.advance_generation(1)  # gen 1 is now current -> gen 2 - current = 1 > 0
+        s4 = prod.poll_once(force=False)
+        assert s4["quarantined"] == []
+        assert prod.cache.db.execute(
+            "SELECT COUNT(*) FROM metadata WHERE generation >= 2"
+        ).fetchone()[0] == 0
+
+    # max_prefetch_ahead applies even with token watermark disabled.
+    assert resolve_token_buffer_config({})["enabled"] is False
+
+
+def test_token_watermark_low_priority_ledger_and_replay(tmp_path):
+    mirror = tmp_path / "mirror"
+    # ds_big sorts before ds_small alphabetically under default catalog order.
+    _write_dataset(
+        mirror, "ds_big", train_subjects=("b0", "b1", "b2", "b3"),
+        val_subjects=("vb",), max_shard_bytes=64,
+    )
+    _write_dataset(
+        mirror, "ds_small", train_subjects=("t0",), val_subjects=("vs",),
+        max_shard_bytes=64,
+    )
+
+    def run_order(cache_dir: Path, staging_dir: Path, replay_dir: Path | None = None):
+        growing = dict(
+            generation_target_windows=4,
+            split_large_batches=True,
+            sub_batch_max_shards=8,
+        )
+        cfg = _growing_config(mirror, cache_dir, staging_dir, **growing)
+        cfg["stream"]["max_prefetch_ahead"] = 20
+        cfg["stream"]["buffer"] = {
+            "unit": "valid_tokens",
+            "low_watermark_tokens": 10_000_000,
+            "high_watermark_tokens": 50_000_000,
+            "tokens_per_window": 190,
+        }
+        if replay_dir is not None:
+            cfg["stream"]["growing"]["replay_dir"] = str(replay_dir)
+            cfg["stream"]["growing"]["replay"] = True
+        with GrowingProducer(cfg) as prod:
+            prod.poll_once(force=True)
+            return [
+                json.loads(r[0])["dataset"]
+                for r in prod.cache.db.execute(
+                    "SELECT config_json FROM metadata WHERE generation >= 0 ORDER BY generation"
+                ).fetchall()
+            ]
+
+    live_order = run_order(tmp_path / "c_live", tmp_path / "s_live")
+    assert live_order and live_order[0] == "ds_small"  # smaller fast-to-complete batch promoted first
+
+    ledger_path = tmp_path / "c_live" / "catalog_ledger.jsonl"
+    events = [json.loads(line) for line in ledger_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    prio = [e for e in events if e.get("event") == "prefetch_priority"]
+    assert prio and prio[0]["reason"] == "token_low_watermark"
+    assert prio[0]["low_watermark_tokens"] == 10_000_000
+    plans = [e for e in events if e.get("event") == "batch_plan" and e.get("split") == "train"]
+    assert [p["generation"] for p in plans] == list(range(len(plans)))
+    assert all("token_buffer" in p for p in plans)
+
+    # Replay ledger on a fresh cache reproduces the exact admitted dataset sequence.
+    replay_dir = tmp_path / "replay"
+    replay_dir.mkdir()
+    (replay_dir / "catalog_ledger.jsonl").write_bytes(ledger_path.read_bytes())
+    replay_order = run_order(tmp_path / "c_replay", tmp_path / "s_replay", replay_dir=replay_dir)
+    assert replay_order == live_order
+
+
+def test_default_modelscope_yaml_merges_verified_config_and_public_options(tmp_path):
+    import yaml
+
+    cfg_path = Path(__file__).resolve().parents[1] / "conf" / "eeg_stream_modelscope.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    stream = cfg["stream"]
+    assert stream["starvation"] == {
+        "policy": "bounded_replay", "max_replay_cycles": 1,
+        "after_limit": "wait", "poll_seconds": 30,
+    }
+    assert stream["recovery"] == {"pin_checkpoint_generation": True, "exact_resume": True}
+    src_dl = cfg["sources"][0]["download"]
+    assert src_dl["workers"] == 4
+    buf = resolve_token_buffer_config(stream)
+    assert buf["enabled"] is True and 0 < buf["low_watermark_tokens"] < buf["high_watermark_tokens"]
+    # gating validation via StreamConsumer/Producer config parsing is exercised
+    # by GrowingProducer construction on this default YAML (with cache dirs patched).
+    with GrowingProducer({
+        **cfg,
+        "stream": {
+            **stream,
+            "cache_dir": str(tmp_path / "cache"),
+            "staging_dir": str(tmp_path / "staging"),
+        },
+    }) as prod:
+        assert prod.token_buffer_cfg["enabled"] is True
+        assert prod.max_prefetch_ahead == stream["max_prefetch_ahead"]
+        assert list(prod._source_download_workers.values()) == [4]
+
+
+def test_token_watermark_channel_weighting_and_consumer_rate_feedback(tmp_path):
+    mirror = tmp_path / "mirror"
+    _write_dataset(mirror, "ds_rate", train_subjects=("s0", "s1"), val_subjects=(), max_shard_bytes=64)
+    cache_dir = tmp_path / "cache"
+    cfg = _growing_config(mirror, cache_dir, tmp_path / "staging")
+    # Configure patch geometry (patch=256 samples -> 5 time tokens per channel on 1280 samples)
+    # and reference rate; no tokens_per_window override so channel count matters.
+    cfg["data"] = {"patch_samples": 256, "patch_stride": 256}
+    cfg["stream"]["buffer"] = {
+        "unit": "valid_tokens",
+        "low_watermark_tokens": 1000,
+        "high_watermark_tokens": 100000,
+        "reference_tokens_per_second": 20000,
+    }
+    with GrowingProducer(cfg) as prod:
+        assert prod._time_tokens_per_window() == 5
+        t19 = prod._batch_rows_valid_tokens([{"n_rows": 10}], {})  # 10 * avg(19 or fallback) * 5
+        assert t19 == 10 * prod._window_valid_tokens(19)
+        w19 = prod._window_valid_tokens(19)
+        w128 = prod._window_valid_tokens(128)
+        assert (w128, w19) == (640, 95)  # 128-channel windows cost proportionally more tokens
+
+        # Publish consumer_status.json with an explicit consumption rate.
+        (cache_dir / "consumer_status.json").write_text(json.dumps({
+            "schema_version": 1, "updated_at": time.time(), "generation": 0,
+            "global_step": 10, "valid_tokens_consumed": 50000,
+            "global_valid_tokens_per_sec": 45000.0, "state": "training",
+        }), encoding="utf-8")
+        _block, snap = prod._token_watermark_decision(is_val=True)
+        assert prod._metrics["consumed_valid_tokens_per_second"] == 45000.0
+
+        st = prod.poll_once(force=True)
+        assert st["quarantined"] == [] and st["admitted"]
+        # Ready unpublished tokens come from metadata.config_json["valid_tokens"].
+        assert prod._metrics["ready_buffer_tokens"] > 0
+        assert prod._metrics["admitted_valid_tokens"] > 0
 

@@ -787,6 +787,18 @@ class EEGTrainer:
                 payload[name] = float(value)
         limit = getattr(self, "exposure_max_valid_tokens", 0)
         rate = float(payload.get("performance/global_valid_tokens_per_sec", 0.0) or 0.0)
+        acc = getattr(self, "accelerator", None)
+        if (
+            (acc is None or getattr(acc, "is_main_process", False))
+            and getattr(consumer, "growing", False)
+            and hasattr(consumer, "publish_consumption")
+            and hasattr(self, "_exposure")
+        ):
+            try:
+                consumed_tokens = int(self._exposure.get("valid_tokens", 0)) + int(self._exposure_window_sum)
+                consumer.publish_consumption(consumed_tokens, rate, self.global_step)
+            except Exception:
+                pass
         if limit:
             current = int(self._exposure.get("valid_tokens", 0)) + int(self._exposure_window_sum)
             remaining_tokens = max(0, int(limit) - current)

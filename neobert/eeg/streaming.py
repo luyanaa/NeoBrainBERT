@@ -25,8 +25,10 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 from collections.abc import Mapping
 from pathlib import Path
+import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -209,6 +211,8 @@ class StreamConsumer:
         if rec:
             raise ValueError(f"unknown recovery fields: {sorted(rec)}")
         self._pinned_view_path: Optional[Path] = None
+        self._last_consumption_tokens = 0
+        self._last_consumption_rate = 0.0
         self._idle_since: Optional[float] = None
         self._paused_for_data = False
         self.exhausted = False
@@ -383,7 +387,54 @@ class StreamConsumer:
         self._sampler.set_epoch(self.cycle)
         self._sampler.set_step_offset(self.step_offset)
         self._loader = self._build_loader(self._dataset, self._sampler)
+        self.publish_consumption(
+            self._last_consumption_tokens,
+            self._last_consumption_rate,
+            int(getattr(self, "_last_global_step", 0) or 0),
+        )
         return self._loader
+
+    def publish_consumption(
+        self, valid_tokens: int, tokens_per_sec: float, global_step: int
+    ) -> None:
+        """Publish consumption rate/progress for growing producer token watermarks.
+
+        Written by the cache-managing rank only, atomically in ``cache_dir`` so
+        the producer can compute ``buffer_remaining_seconds`` and observed TPS
+        without coupling to trainer output directories.  Never raises.
+        """
+        self._last_consumption_tokens = int(valid_tokens)
+        self._last_consumption_rate = max(0.0, float(tokens_per_sec or 0.0))
+        self._last_global_step = int(global_step)
+        if not (self.growing and self.manages_cache):
+            return
+        payload = {
+            "schema_version": 1,
+            "updated_at": time.time(),
+            "generation": int(self.generation),
+            "global_step": int(global_step),
+            "valid_tokens_consumed": int(valid_tokens),
+            "global_valid_tokens_per_sec": float(self._last_consumption_rate),
+            "state": str(self.state),
+        }
+        path = self.cache.root_dir / "consumer_status.json"
+        tmp_name: Optional[str] = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(
+                dir=str(self.cache.root_dir), prefix="consumer_status.", suffix=".tmp"
+            )
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, sort_keys=True)
+            os.replace(tmp_name, path)
+            tmp_name = None
+        except OSError as exc:
+            log.debug("could not write consumer_status.json: %s", exc)
+        finally:
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
 
     def configure_sampling(self, exposure: Dict[str, Any], *, resuming: bool) -> None:
         """Sampling depends on exposure at cycle *start*, never the mid-cycle tally."""
@@ -829,6 +880,26 @@ class StreamConsumer:
                 out["cache_usage_bytes"] / out["cache_quota_bytes"]
                 if out["cache_quota_bytes"] else 0.0
             )
+        except Exception:
+            pass
+        try:
+            rows = self.cache.db.execute(
+                "SELECT generation, config_json FROM metadata WHERE generation > ? ORDER BY generation",
+                (int(self.generation),),
+            ).fetchall()
+            ready_tokens = 0
+            ready_gens = 0
+            for _gen, cfg_raw in rows:
+                cfg = json.loads(cfg_raw or "{}")
+                vt = cfg.get("valid_tokens")
+                if isinstance(vt, (int, float)) and not isinstance(vt, bool) and int(vt) > 0:
+                    ready_tokens += int(vt)
+                    ready_gens += 1
+            out["ready_buffer_tokens"] = int(ready_tokens)
+            out["ready_buffer_generations"] = int(ready_gens)
+            if self._last_consumption_rate > 0:
+                out["consumed_valid_tokens_per_second"] = float(self._last_consumption_rate)
+                out["buffer_remaining_seconds"] = float(ready_tokens) / self._last_consumption_rate
         except Exception:
             pass
         for name in ("producer_status.json", "producer_state.json"):

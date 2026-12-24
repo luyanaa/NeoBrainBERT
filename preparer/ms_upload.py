@@ -8,13 +8,20 @@ Example:
 import os
 import sys
 import json
+from pathlib import Path
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from neobert.eeg.shard_catalog import upload_manifest_last  # noqa: E402
 
 
 def main():
     from modelscope.hub.api import HubApi
-    token = os.environ.get("MS_TOKEN", "").strip()
+    token = os.environ.get("MS_TOKEN", "").strip() or os.environ.get("MODELSCOPE_API_TOKEN", "").strip()
     if not token:
-        print("ERROR: MS_TOKEN not set", file=sys.stderr)
+        print("ERROR: MS_TOKEN or MODELSCOPE_API_TOKEN not set", file=sys.stderr)
         return 2
     repo_id = sys.argv[1]
     folder_path = sys.argv[2]
@@ -43,18 +50,16 @@ def main():
 
     api = HubApi()
     api.login(token)
-    kwargs = dict(repo_id=repo_id, folder_path=folder_path, repo_type="dataset",
-                  commit_message=f"upload {os.path.basename(folder_path.rstrip('/'))}",
-                  path_in_repo=path_in_repo)
-    if max_workers:
-        kwargs["max_workers"] = max_workers
-    if include:
-        kwargs["allow_patterns"] = [include] if isinstance(include, str) else include
-    if exclude:
-        kwargs["ignore_patterns"] = [exclude] if isinstance(exclude, str) else exclude
-    print(f"uploading {folder_path} -> {repo_id}:{path_in_repo or '/'} workers={max_workers}", flush=True)
-    r = api.upload_folder(**kwargs)
-    print("UPLOAD_OK " + json.dumps(r, default=str)[:300], flush=True)
+    print(f"uploading {folder_path} -> {repo_id}:{path_in_repo or '/'} workers={max_workers} (manifest-last)", flush=True)
+    summary = upload_manifest_last(
+        api, folder_path, path_in_repo, repo_id=repo_id, repo_type="dataset",
+        commit_message=f"upload {os.path.basename(folder_path.rstrip('/'))}",
+        max_workers=max_workers,
+        include=[include] if isinstance(include, str) else include,
+        exclude=[exclude] if isinstance(exclude, str) else exclude,
+        log_fn=lambda m: print(m, flush=True),
+    )
+    print("UPLOAD_OK " + json.dumps(summary["phases"], default=str), flush=True)
     return 0
 
 

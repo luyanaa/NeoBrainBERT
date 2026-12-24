@@ -865,3 +865,42 @@ def test_resume_from_paused_state_immediately_advances_to_ready_generation(tmp_p
     assert resume_rows and resume_rows[-1]["generation"] == 1
     assert len(list(resumed.loader)) > 0
     r_cache.close()
+
+
+def test_growing_consumer_ready_buffer_tokens_and_consumption_status(tmp_path):
+    cache_dir = tmp_path / "cache"
+    gen0 = _make_generation(
+        tmp_path / "g0", 0, n_records=3, seed=1, extra_config={"valid_tokens": 100000}
+    )
+    gen1 = _make_generation(
+        tmp_path / "g1", 1, n_records=3, seed=2, extra_config={"valid_tokens": 250000}
+    )
+    cache = ShardCache(cache_dir, quota_bytes=512 * 1024**2)
+    val = _make_generation(tmp_path / "val_src", 0, n_records=2, val=True, seed=90)
+    _install(cache, -1, val)
+    _install(cache, 0, gen0)
+    cache.advance_generation(0)
+    _install(cache, 1, gen1)
+
+    consumer = StreamConsumer(
+        cache, _data_cfg(cache_dir), tmp_path / "ledger.jsonl",
+        growing={"poll_seconds": 0.01, "pause_after_idle_seconds": 5.0},
+        starvation={"poll_seconds": 0.01, "producer_heartbeat_timeout": 60.0},
+    )
+    try:
+        consumer.open()
+        assert consumer.generation == 0
+        snap = consumer.status_snapshot()
+        assert snap["ready_buffer_tokens"] == 250000
+        assert snap["ready_buffer_generations"] == 1
+
+        consumer.publish_consumption(500000, 25000.0, global_step=7)
+        raw = json.loads((cache_dir / "consumer_status.json").read_text(encoding="utf-8"))
+        assert raw["global_valid_tokens_per_sec"] == 25000.0
+        assert raw["valid_tokens_consumed"] == 500000
+        assert raw["generation"] == 0 and raw["global_step"] == 7
+        snap2 = consumer.status_snapshot()
+        assert snap2["consumed_valid_tokens_per_second"] == 25000.0
+        assert snap2["buffer_remaining_seconds"] == pytest.approx(10.0)
+    finally:
+        cache.close()

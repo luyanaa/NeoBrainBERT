@@ -21,6 +21,34 @@ corpus/<dataset>/ingest_report.json   # optional; status must be "ok"
 The publisher writes complete datasets there with the normal Layer-2 writer.
 Datasets whose `ingest_report.json` is not `status: ok` (partial/interrupted),
 or whose metadata/sizes are incomplete, are excluded from polls as `pending`.
+
+**Manifest-last publication protocol:** `build_meta.json` is the commit
+marker and is always published strictly AFTER all shard payloads, per-shard
+manifests, global tables (`shard_index`, `recordings`, `splits.json`) and
+`ingest_report.json` are already uploaded and verified remotely:
+
+1. `payload` phase: shard `.bin` payloads and per-shard manifests.
+2. `metadata` phase: global index/recordings/splits tables and `ingest_report.json`.
+3. `manifest` phase (last commit): `build_meta.json` alone. Before this phase,
+   phases 1-2 are verified on the remote (file presence + byte sizes); if any
+   file is missing/mismatched, upload aborts without publishing `build_meta.json`.
+
+`preparer/ms_upload.py`, `preparer/ms_upload_corpus.py` and
+`preparer/ms_helper.py upload` all use this protocol; CLI equivalent:
+
+```bash
+python -m neobert.eeg.shard_catalog upload \
+  --root /path/to/corpus/<dataset> --repo-id luyanaa/Data \
+  --path-in-repo corpus/<dataset> --workers 4
+```
+
+Pre-upload validation refuses partial/interrupted markers, non-`ok`
+`ingest_report.json`, SHA-256 mismatches on global files, or missing/mis-sized
+referenced shard files. On the consumer side, any `corpus/<dataset>` content
+without a visible `build_meta.json` (local mirror or remote tree) and any root
+whose `build_meta.json` exists but referenced files are not yet visible at the
+pinned revision are reported in `pending` (`status: pending`, `retryable: true`)
+and never admitted.
 For mixed-split datasets the catalog emits separate `train` and `val`
 descriptors. Each dataset in `stream.growing.validation_datasets` contributes
 its val split once to the fixed validation metadata (`generation = -1`); the
@@ -53,7 +81,50 @@ python -m neobert.eeg.shard_catalog seal \
 ## Producer
 
 Use `conf/eeg_stream_modelscope.yaml` (uncomment `mirror_dir` for a local
-mirror; otherwise the public ModelScope HTTP API is used without credentials).
+mirror; otherwise the ModelScope HTTP API is used — anonymous by default, or
+authenticated with a bearer token).
+
+ModelScope token and redirect safety (`sources[]`):
+
+```yaml
+sources:
+  - kind: modelscope_shards
+    repo_id: luyanaa/Data
+    # token: ...                    # explicit token (highest precedence)
+    # token_env: MODELSCOPE_API_TOKEN  # env var name to read token from
+    # auth:
+    #   token: ...                  # nested equivalent of token
+    #   trusted_domains: [modelscope.cn]
+    download:
+      workers: 4
+      max_redirects: 10
+```
+
+- Token resolution order: `sources[].token` > `sources[].auth.token` >
+  `token_env` (source or `auth`) > `MODELSCOPE_API_TOKEN` env > `MS_TOKEN` env.
+- `Authorization: Bearer <token>` is attached ONLY to `https://` URLs whose
+  host is in `trusted_domains` (default `modelscope.cn` dot-boundary matched,
+  so `modelscope.cn.evil.com` or `evilmodelscope.cn` never receive it). Custom
+  `api_base` hosts must be listed explicitly in `trusted_domains`. Cleartext
+  `http://` never carries the token.
+- All API and blob downloads use a hardened opener (`SafeRedirectHandler`):
+  only `http`/`https` allowed (rejects `file://`, `ftp://`, etc.); cross-origin
+  redirects (scheme/host/port change) strip `Authorization`/`Cookie`/token
+  headers while keeping normal headers (`User-Agent`, `Range`, `Accept`);
+  `https` -> `http` downgrades are refused unless explicitly enabled via
+  `download.allow_insecure_redirect: true` (and still never carry credentials);
+  total hops (`download.max_redirects`, default 10) and per-URL repeats are
+  capped. Security violations raise non-retryable `RedirectSecurityError`.
+
+Concurrent shard download pipeline (`sources[].download.workers`, default 1
+when unset, `4` in `conf/eeg_stream_modelscope.yaml`): manifest and payload
+downloads into staging run in a bounded thread pool of `workers` threads while
+manifest parsing, ID allocation, manifest rewriting and SQLite admission remain
+serial on the main thread in deterministic order. Worker threads never touch
+SQLite; `.part` resume (`download.resume`) and retries (`download.retries`) run
+inside each fetch; failures cancel queued downloads and preserve staging for
+resume (`retry_wait`), keeping admission order and results identical to serial.
+
 For a bounded single-dataset smoke or targeted campaign, restrict discovery
 with `sources[].include_datasets: [ds002778]`; remote listing then scopes the
 tree request to `corpus/<dataset>` and downloads metadata only for selected
@@ -114,6 +185,51 @@ are recorded in `catalog_ledger.jsonl`, so ledger replay reproduces identical
 generations and IDs. An indivisible shard larger than `cache.quota_bytes` fails
 deterministically as quarantined capacity error instead of looping in
 backpressure.
+
+### Token-watermark prefetch (`stream.buffer`)
+
+In addition to generation-count `max_prefetch_ahead` (which still applies as a
+hard cap, alongside `quota_bytes`), the producer can gate prefetch on ready
+buffer valid tokens. Validation admission is never blocked by token watermarks.
+
+```yaml
+stream:
+  buffer:
+    unit: valid_tokens
+    startup_seconds: 1800
+    low_watermark_seconds: 600
+    high_watermark_seconds: 5400
+    reference_tokens_per_second: 68000
+    # explicit token thresholds override *_seconds conversion:
+    # low_watermark_tokens: 40800000
+    # high_watermark_tokens: 367200000
+    # tokens_per_window: 190   # optional explicit override
+```
+
+- `ready_buffer_tokens` is the sum of `valid_tokens` of complete admitted train
+  generations ahead of `cache.current_generation` (persisted per generation in
+  `metadata.config_json["valid_tokens"]`, computed from per-recording channel
+  counts x patch time-tokens so 19ch and 128ch generations weigh differently).
+- Hysteresis gate (`_token_watermark_decision`): once `ready_buffer_tokens >=
+  high_watermark_tokens` new train downloads pause (`status: buffer_paused`,
+  `state: backpressure`, `buffer_paused: true`) until consumer advance drops
+  `ready_buffer_tokens < low_watermark_tokens`. Explicit token thresholds take
+  precedence; otherwise `*_seconds` convert via `reference_tokens_per_second`.
+- Low watermark (`ready_buffer_tokens < low_watermark_tokens`): non-validation
+  descriptors are reordered so batches fitting a single logical generation and
+  smaller byte footprint complete first. The chosen order is written to
+  `catalog_ledger.jsonl` as `event: "prefetch_priority"` and batch plans carry a
+  `token_buffer` context block; replay still replays `batch_plan` entries in
+  their original admission order on a fresh cache.
+- Consumption rate comes from `cache_dir/consumer_status.json` (published by
+  `StreamConsumer` / `EEGTrainer._stream_log_metrics` on the main rank), falling
+  back to observed generation-advance token deltas, then
+  `reference_tokens_per_second`. Producer status/`metrics` expose
+  `ready_buffer_tokens`, `ready_buffer_generations`, `buffer_remaining_seconds`,
+  `consumed_valid_tokens_per_second`, `admitted_valid_tokens_per_second`,
+  `low_watermark_tokens`, `high_watermark_tokens` and
+  `buffer_paused_high_watermark`; consumer `status_snapshot()` exposes
+  `ready_buffer_tokens` / `ready_buffer_generations`.
 
 ## Trainer follow and supervisor
 

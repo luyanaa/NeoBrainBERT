@@ -5,13 +5,20 @@ Never writes the token to disk. Usage: MS_TOKEN=... python ms_helper.py whoami
 import os
 import sys
 import json
+from pathlib import Path
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from neobert.eeg.shard_catalog import upload_manifest_last  # noqa: E402
 
 
 def get_api():
     from modelscope.hub.api import HubApi
-    token = os.environ.get("MS_TOKEN", "").strip()
+    token = os.environ.get("MS_TOKEN", "").strip() or os.environ.get("MODELSCOPE_API_TOKEN", "").strip()
     if not token:
-        print("ERROR: MS_TOKEN env var not set", file=sys.stderr)
+        print("ERROR: MS_TOKEN or MODELSCOPE_API_TOKEN env var not set", file=sys.stderr)
         sys.exit(2)
     api = HubApi()
     api.login(token)
@@ -57,11 +64,14 @@ def cmd_create(namespace, repo_name):
 def cmd_upload(repo_id, folder_path, commit_message="upload via ms_helper"):
     api = get_api()
     try:
-        r = api.upload_folder(repo_id=repo_id, folder_path=folder_path,
-                              commit_message=commit_message, repo_type="dataset")
-        print(f"upload_folder OK: {json.dumps(r, default=str)[:400]}")
+        summary = upload_manifest_last(
+            api, folder_path, repo_id=repo_id,
+            commit_message=commit_message, repo_type="dataset",
+            log_fn=lambda m: print(m, flush=True),
+        )
+        print(f"upload_manifest_last OK: {json.dumps(summary['phases'], default=str)}")
     except Exception as e:
-        print(f"upload_folder raised: {type(e).__name__}: {str(e)[:300]}")
+        print(f"upload_manifest_last raised: {type(e).__name__}: {str(e)[:300]}")
 
 
 if __name__ == "__main__":
