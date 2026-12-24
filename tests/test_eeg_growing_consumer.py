@@ -688,3 +688,180 @@ def test_growing_supervisor_waits_through_stale_heartbeat_and_bad_json(tmp_path,
     assert rc == 0
     assert polls["n"] >= 3
     assert len(calls) == 1 and calls[0][-2:] == ["--set", "trainer.resume=true"]
+
+
+# ---------------------------------------------------------------------------
+# Stage 1/2: durable checkpoint pin exact resume, unified starvation policy,
+# and resume immediate advance after paused_for_data.
+
+
+def test_durable_checkpoint_pin_exact_resume_after_restart(tmp_path):
+    from neobert.eeg.streaming import StreamStateError
+
+    cache_dir = tmp_path / "cache"
+    val = _make_generation(tmp_path / "val_src", 0, n_records=2, val=True, seed=90)
+    gens = {
+        g: _make_generation(tmp_path / f"gen{g}_src", g, n_records=4, seed=g + 1)
+        for g in range(3)
+    }
+    cache = ShardCache(cache_dir, quota_bytes=512 * 1024**2)
+    _install(cache, -1, val)
+    for g in range(3):
+        _install(cache, g, gens[g])
+    cache.close()
+
+    rec_cfg = {"pin_checkpoint_generation": True, "exact_resume": True}
+    cache = ShardCache(cache_dir, quota_bytes=512 * 1024**2)
+    consumer = StreamConsumer(
+        cache, _data_cfg(cache_dir), tmp_path / "ledger.jsonl",
+        recovery=rec_cfg,
+    )
+    consumer.open()
+    assert consumer.generation == 0
+    consumer.cycle = 1
+    consumer.step_offset = 2
+    consumer.open()
+    ref_plan = list(consumer.sampler)
+    assert ref_plan
+    pin = consumer.pin_checkpoint_snapshot(11)
+    assert pin is not None and pin["generation"] == 0 and pin["checkpoint_step"] == 11
+    state = consumer.state_dict()
+    # Another process advances the live cache pointer well past the checkpoint.
+    cache.advance_generation(2)
+    assert cache.current_generation == 2
+    cache.close()
+
+    cache2 = ShardCache(cache_dir, quota_bytes=512 * 1024**2)
+    resumed = StreamConsumer(
+        cache2, _data_cfg(cache_dir), tmp_path / "resume_ledger.jsonl",
+        recovery=rec_cfg,
+    )
+    resumed.load_state_dict(state, global_step=11)
+    assert resumed.generation == 0
+    assert resumed.cycle == 1 and resumed.step_offset == 2
+    assert cache2.current_generation == 2  # live pointer not rolled backwards
+    assert list(resumed.sampler) == ref_plan
+    assert resumed._paused_for_data is False
+
+    # A checkpoint whose step does not match the pin must fail loud under
+    # exact_resume rather than silently jumping generations.
+    with pytest.raises(StreamStateError, match="durable snapshot pin"):
+        resumed.load_state_dict(state, global_step=999)
+
+    # Without exact_resume, a pin mismatch falls back to normal jump policy.
+    relaxed = StreamConsumer(
+        cache2, _data_cfg(cache_dir), tmp_path / "relaxed_ledger.jsonl",
+        recovery={"pin_checkpoint_generation": True, "exact_resume": False},
+    )
+    relaxed.load_state_dict(state, global_step=999)
+    assert relaxed.generation == 2 and relaxed.step_offset == 0
+    assert any(r["event"] == "generation_jump" for r in relaxed.ledger_rows())
+    cache2.close()
+
+
+def test_growing_starvation_unified_policies_and_pause_state_consistency(tmp_path):
+    from neobert.eeg.cache import GenerationStarvationError
+
+    # 1) bounded_replay after_limit=pause works in growing mode even with a long
+    #    pause_after_idle_seconds grace, and _paused_for_data resets on advance.
+    cache_dir, _, _ = _setup_cache(tmp_path / "bounded")
+    _write_status(cache_dir, state="idle", finished=False)
+    cache = ShardCache(cache_dir, quota_bytes=512 * 1024**2)
+    c = StreamConsumer(
+        cache, _data_cfg(cache_dir), tmp_path / "bounded_ledger.jsonl",
+        growing={"pause_after_idle_seconds": 600.0},
+        starvation={
+            "policy": "bounded_replay", "max_replay_cycles": 2,
+            "after_limit": "pause", "poll_seconds": 0.01,
+            "producer_heartbeat_timeout": 60.0,
+        },
+    )
+    c.open()
+    for expected_replay in (1, 2):
+        d = c.synchronized_decision(0, distributed=False)
+        assert d["action"] == "replay" and d["replay_count"] == expected_replay
+        c.apply_cycle_decision(d, 0)
+        assert c._paused_for_data is False
+    d = c.synchronized_decision(0, distributed=False)
+    assert d["action"] == "paused_for_data"
+    c.apply_cycle_decision(d, 0)
+    assert c._paused_for_data is True and c.state not in ("eof", "error", "stop")
+    assert c.state_dict()["paused_for_data"] is True
+
+    # Advance clears pause flag; replay also clears pause flag.
+    c.apply_cycle_decision({"action": "replay", "replay_count": 1}, 0)
+    assert c._paused_for_data is False and c.state == "starved"
+    c.apply_cycle_decision(d, 0)
+    assert c._paused_for_data is True
+    gen1 = _make_generation(tmp_path / "bounded_gen1_src", 1, n_records=2, seed=5)
+    _install(c.cache, 1, gen1)
+    adv = c.synchronized_decision(0, distributed=False)
+    assert adv["action"] == "advance"
+    c.apply_cycle_decision(adv, 0)
+    assert c._paused_for_data is False and c.state == "training" and c.generation == 1
+    cache.close()
+
+    # 2) Explicit replay / stop policies are honored in growing mode.
+    for policy, expected in (("replay", "replay"), ("stop", "stop")):
+        cdir, _, _ = _setup_cache(tmp_path / f"p_{policy}")
+        _write_status(cdir, state="idle", finished=False)
+        sc = ShardCache(cdir, quota_bytes=512 * 1024**2)
+        consumer = StreamConsumer(
+            sc, _data_cfg(cdir), tmp_path / f"{policy}_ledger.jsonl",
+            growing={"pause_after_idle_seconds": 600.0},
+            starvation={"policy": policy, "poll_seconds": 0.01, "producer_heartbeat_timeout": 60.0},
+        )
+        consumer.open()
+        decision = consumer.synchronized_decision(0, distributed=False)
+        assert decision["action"] == expected
+        if policy == "stop":
+            with pytest.raises(GenerationStarvationError):
+                consumer.cycle_end(0)
+            assert consumer.state == "stop"
+        sc.close()
+
+
+def test_resume_from_paused_state_immediately_advances_to_ready_generation(tmp_path):
+    cache_dir, _, _ = _setup_cache(tmp_path)
+    _write_status(cache_dir, state="idle", finished=False)
+    cache = ShardCache(cache_dir, quota_bytes=512 * 1024**2)
+    consumer = StreamConsumer(
+        cache, _data_cfg(cache_dir), tmp_path / "ledger.jsonl",
+        growing={"pause_after_idle_seconds": 0.01},
+        starvation={"poll_seconds": 0.01, "producer_heartbeat_timeout": 60.0},
+    )
+    consumer.open()
+    assert consumer.generation == 0
+    consumer.apply_cycle_decision(
+        {"action": "paused_for_data", "reason": "idle", "generation": 0}, 0
+    )
+    assert consumer._paused_for_data is True
+    state = consumer.state_dict()
+    assert state["paused_for_data"] is True
+    cache.close()
+
+    # Producer finishes generation 1 while trainer is paused; cache pointer
+    # stays at 0 because only the trainer advances it.
+    gen1 = _make_generation(tmp_path / "gen1_src", 1, n_records=3, seed=2)
+    with ShardCache(cache_dir, quota_bytes=512 * 1024**2) as pc:
+        _install(pc, 1, gen1)
+        assert pc.current_generation == 0
+
+    r_cache = ShardCache(cache_dir, quota_bytes=512 * 1024**2)
+    resumed = StreamConsumer(
+        r_cache, _data_cfg(cache_dir), tmp_path / "resume_ledger.jsonl",
+        growing={"pause_after_idle_seconds": 0.01},
+        starvation={"poll_seconds": 0.01, "producer_heartbeat_timeout": 60.0},
+    )
+    resumed.load_state_dict(state, global_step=5)
+    assert resumed.generation == 1
+    assert r_cache.current_generation == 1
+    assert resumed.cycle == 0 and resumed.step_offset == 0
+    assert resumed._paused_for_data is False and resumed.state == "training"
+    rows = resumed.ledger_rows()
+    jumps = [r for r in rows if r["event"] == "generation_jump"]
+    assert jumps and jumps[-1]["from_generation"] == 0 and jumps[-1]["to_generation"] == 1
+    resume_rows = [r for r in rows if r["event"] == "resume"]
+    assert resume_rows and resume_rows[-1]["generation"] == 1
+    assert len(list(resumed.loader)) > 0
+    r_cache.close()

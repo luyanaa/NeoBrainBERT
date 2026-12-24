@@ -25,9 +25,14 @@ For mixed-split datasets the catalog emits separate `train` and `val`
 descriptors. Each dataset in `stream.growing.validation_datasets` contributes
 its val split once to the fixed validation metadata (`generation = -1`); the
 producer merges validation batches into one metadata row and admits configured
-validation descriptors ahead of training descriptors. The same datasets'
-train descriptors still become training generations (subject leakage is
-rejected).
+validation descriptors ahead of training descriptors. The fixed panel manifest
+is persisted atomically in SQLite `cache_meta.validation_panel` (and in
+`metadata` generation -1 `shards_json`, which bounds the validation shard set of
+every published view) and survives restarts; later val descriptors for an
+already-fixed dataset are skipped without growing the panel. Cumulative
+`validation_max_bytes` caps the whole panel, not just individual batches. The
+same datasets' train descriptors still become training generations (subject
+leakage is rejected).
 
 Audit before release (verifies metadata hashes and referenced file sizes, not
 payload contents):
@@ -97,6 +102,19 @@ If a fingerprint is present it must match the campaign policy (or the
 approval's `expected_*` pin); missing fingerprints are allowed only by the
 corresponding explicit allow flag.
 
+Oversized train catalog batches are split before downloading shards into
+target-sized logical sub-batches (`stream.growing.generation_target_windows`,
+default derived from `generation_target_hours`; `sub_batch_max_shards` shard cap;
+`split_large_batches: true` toggle). Each sub-batch is admitted by an explicit
+`shard_relpaths` subset into its own logical generation sharing
+`source_batch_id` and a deterministic sub-batch `batch_id`/`batch_key`, gated
+per sub-batch by `stream.max_prefetch_ahead` against the consumer's published
+generation. Sub-batch plans (with `shard_relpaths` and assigned `generation`)
+are recorded in `catalog_ledger.jsonl`, so ledger replay reproduces identical
+generations and IDs. An indivisible shard larger than `cache.quota_bytes` fails
+deterministically as quarantined capacity error instead of looping in
+backpressure.
+
 ## Trainer follow and supervisor
 
 ```bash
@@ -124,7 +142,39 @@ with `--set trainer.resume=true`.
 
 - **Resume:** keep the same `cache_dir`, `staging_dir` and trainer
   `output_dir`; the producer resumes ID counters/state and the trainer resumes
-  from its checkpoint (`--set trainer.resume=true`).
+  from its checkpoint (`--set trainer.resume=true`). When a checkpoint was
+  taken at `paused_for_data` and the cache pointer is still at the checkpoint
+  generation while a newer complete generation is already in cache, resume
+  advances once to that complete generation before opening the loader and
+  records `generation_jump` (instead of burning a cycle on stale data);
+  `strict_determinism` skips this proactive advance.
+- **Durable checkpoint pin (`stream.recovery`):**
+  ```yaml
+  stream:
+    recovery:
+      pin_checkpoint_generation: true   # exact_resume: true also enables this
+      exact_resume: true                # fail (StreamStateError) instead of generation_jump if pin missing
+  ```
+  After each checkpoint is atomically published via `latest_checkpoint`, the
+  cache hardlinks the consumer's exact view into `cache_dir/snapshots/checkpoint`
+  and upserts one `snapshot_pins` row (with `checkpoint_step` and shard
+  relpaths) in SQLite. Unlike kernel-flock `ViewLease`s these pins survive
+  process exit and producer eviction: `_evict_to_quota` never unlinks pinned
+  store files and raises `CachePressureError` if the irreducible working set
+  exceeds quota. On resume a matching `(generation, checkpoint_step)` pin opens
+  that immutable snapshot directly with exact `cycle`/`step_offset` (without
+  moving the live `view` pointer); the next real `advance` returns to the live
+  view. Replacing the single `checkpoint` pin on the next committed checkpoint
+  releases the previous generation's pin atomically, and
+  `ShardCache.release_snapshot_pin(pin_id)` frees a pin explicitly.
+- **Unified starvation policy (`stream.starvation`):** growing mode no longer
+  bypasses an explicit `starvation.policy` (`replay`, `bounded_replay`, `wait`,
+  `stop`; `bounded_replay.after_limit` also accepts `pause` -> non-fatal
+  `paused_for_data`). When `starvation.policy` is omitted in growing mode, the
+  default stays elastic `wait` bounded by `growing.pause_after_idle_seconds`
+  (legacy non-growing streams keep `replay` default). Producer EOF still
+  overrides starvation, and `_paused_for_data` is cleared on resume/advance/
+  replay.
 - **Replay on a fresh cache/output:** archive
   `cache_dir/catalog_ledger.jsonl` (and `output_dir/stream_ledger.jsonl` for
   lineage) in a replay directory, point `stream.growing.replay_dir` at it, and

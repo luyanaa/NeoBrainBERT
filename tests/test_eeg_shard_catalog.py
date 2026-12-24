@@ -62,6 +62,7 @@ def _write_dataset(
     governance_fp: str | None = "auto",
     val_fraction: float = 0.05,
     extra_meta: dict | None = None,
+    max_shard_bytes: int = 10**7,
 ):
     policy = _policy(val_fraction=val_fraction)
     if preprocess_fp == "auto":
@@ -74,7 +75,7 @@ def _write_dataset(
     writer = ShardWriter(
         root,
         config=cfg,
-        max_shard_bytes=10**7,
+        max_shard_bytes=max_shard_bytes,
         manifest_format=manifest_format,
         generation=0,
         heldout_datasets=policy.datasets,
@@ -1178,4 +1179,260 @@ def test_growing_heartbeats_continue_during_slow_blocking_download(tmp_path, mon
         assert observed["during_hb"] > observed["initial_hb"] + 0.1
         assert observed["during_seq"] > observed["initial_seq"]
         assert observed["instance"]  # instance id present
+
+
+# ---------------------------------------------------------------------------
+# Stage 1/2: sub-batch splitting, fixed validation panel, durable pin (cache
+# tests live in test_eeg_cache.py; consumer tests in test_eeg_growing_consumer.py)
+
+
+def test_sub_batch_split_prefetch_gate_idempotency_and_replay(tmp_path):
+    mirror = tmp_path / "mirror"
+    subjects = tuple(f"tr{i:02d}" for i in range(12))
+    _write_dataset(
+        mirror, "bigds", train_subjects=subjects, val_subjects=("va1",),
+        max_shard_bytes=60_000,
+    )
+    cache, staging = tmp_path / "cache", tmp_path / "staging"
+    cfg = _growing_config(
+        mirror, cache, staging,
+        validation_datasets=["bigds"],
+        generation_target_windows=4,
+    )
+    cfg["stream"]["max_prefetch_ahead"] = 2
+
+    with GrowingProducer(cfg) as prod:
+        cat = ShardCatalog(cfg["sources"][0], cache)
+        descs = cat.poll()["batches"]
+        train_desc = next(d for d in descs if d["split"] == "train")
+        orig_batch_id = train_desc["batch_id"]
+        index_train = [r for r in cat.metadata(train_desc)["index"] if int(r["split"]) == 0]
+        expected_chunks = prod._plan_sub_batches(index_train)
+        assert len(expected_chunks) >= 4, "test corpus must yield >=4 logical sub-batches"
+
+        # force=False: ahead=2 from sentinel -1 admits logical gens 0 and 1 only.
+        s1 = prod.poll_once(force=False)
+        assert s1["quarantined"] == []
+        assert s1["blocked"] is True and s1["state"] == "backpressure"
+        assert [(a["dataset"], a["split"]) for a in s1["admitted"] if a["split"] == "val"] == [("bigds", "val")]
+        t1 = [a for a in s1["admitted"] if a["split"] == "train"]
+        assert [a["generation"] for a in t1] == [0, 1]
+        assert all(a["batch_id"].startswith(f"{orig_batch_id}@") for a in t1)
+
+        db = prod.cache.db
+        # Source batch identity is preserved while each sub-batch owns one gen.
+        cfgs = [
+            json.loads(r[0]) for r in db.execute(
+                "SELECT config_json FROM metadata WHERE generation >= 0 ORDER BY generation"
+            ).fetchall()
+        ]
+        assert len(cfgs) == 2
+        assert all(c["source_batch_id"] == orig_batch_id for c in cfgs)
+        sub_shard_lists = [json.loads(r[0]) for r in db.execute(
+            "SELECT shards_json FROM metadata WHERE generation >= 0 ORDER BY generation"
+        ).fetchall()]
+        all_admitted_rels = [rel for sub in sub_shard_lists for rel in sub]
+        assert len(all_admitted_rels) == len(set(all_admitted_rels))
+        assert len(all_admitted_rels) < len(index_train)  # remaining chunks not yet admitted
+
+        # Restart producer: deterministic plan, no duplicate admission, still gated.
+        next_gen_after_restart = int(prod._state["next_generation"])
+        assert next_gen_after_restart == 2
+
+    with GrowingProducer(cfg) as prod2:
+        db = prod2.cache.db
+        s2 = prod2.poll_once(force=False)
+        assert s2["blocked"] is True
+        assert [a for a in s2["admitted"] if a["split"] == "train"] == []
+
+        # Consumer advances to gen 0: prefetch window opens for logical gen 2.
+        prod2.cache.advance_generation(0)
+        s3 = prod2.poll_once(force=False)
+        t3 = [a for a in s3["admitted"] if a["split"] == "train"]
+        assert [a["generation"] for a in t3] == [2]
+
+        # Remaining chunks drain cleanly once force=True (or consumer catches up).
+        s4 = prod2.poll_once(force=True)
+        assert s4["blocked"] is False
+        # Every source train shard is covered by exactly one sub-batch's
+        # shard_relpaths, and each sub-batch owns exactly one cache generation.
+        sub_relpaths = []
+        sub_gens = []
+        for plan_raw, gen in db.execute(
+            "SELECT plan_json, generation FROM growing_batches "
+            "WHERE status = 'admitted' AND split = 'train' ORDER BY generation"
+        ).fetchall():
+            plan = json.loads(plan_raw)
+            sub_relpaths.append(list(plan["batch"]["shard_relpaths"]))
+            sub_gens.append(int(gen))
+        assert sub_gens == list(range(len(sub_gens)))
+        flat = [rel for sub in sub_relpaths for rel in sub]
+        assert len(flat) == len(set(flat))
+        assert sorted(flat) == sorted(str(r["shard_relpath"]) for r in index_train)
+        cache_train_rels = [
+            r[0] for r in db.execute(
+                "SELECT shard_relpath FROM shards WHERE state = 'resident' AND split = 0"
+            ).fetchall()
+        ]
+        assert len(cache_train_rels) == len(index_train)
+
+    # Ledger replay on a fresh cache reproduces identical sub-batch generations,
+    # recording/window identities and shard relpaths.
+    ledger = cache / "catalog_ledger.jsonl"
+    replay_dir = tmp_path / "replay"
+    replay_dir.mkdir()
+    os.link(ledger, replay_dir / "catalog_ledger.jsonl")
+
+    def snapshot_tables(cache_dir):
+        with ShardCache(cache_dir, quota_bytes=256 * 1024**2) as sc:
+            rows = sc.db.execute(
+                "SELECT generation, recordings_json, subjects_json, shards_json "
+                "FROM metadata ORDER BY generation"
+            ).fetchall()
+            shard_rows = sc.db.execute(
+                "SELECT shard_relpath, manifest_relpath, generation, split FROM shards "
+                "WHERE state = 'resident' ORDER BY shard_relpath"
+            ).fetchall()
+        return rows, shard_rows
+
+    expected_meta, expected_shards = snapshot_tables(cache)
+    fresh_cache, fresh_staging = tmp_path / "fresh_cache", tmp_path / "fresh_staging"
+    replay_cfg = _growing_config(
+        mirror, fresh_cache, fresh_staging,
+        validation_datasets=["bigds"], replay_dir=str(replay_dir),
+        generation_target_windows=4,
+    )
+    replay_cfg["stream"]["max_prefetch_ahead"] = 2
+    with GrowingProducer(replay_cfg) as rprod:
+        rs = rprod.poll_once(force=True)
+        assert rs["finished"] is True and rs["state"] == "finished"
+    got_meta, got_shards = snapshot_tables(fresh_cache)
+    assert got_meta == expected_meta
+    assert got_shards == expected_shards
+
+
+def test_sub_batch_indivisible_shard_exceeding_quota_fails_explicitly(tmp_path):
+    mirror = tmp_path / "mirror"
+    _write_dataset(mirror, "huge", train_subjects=("s1", "s2"), max_shard_bytes=60_000)
+    cache, staging = tmp_path / "cache", tmp_path / "staging"
+    cfg = _growing_config(mirror, cache, staging)
+    with GrowingProducer(cfg) as prod:
+        quota = int(prod.cache.quota_bytes)
+        prod.cache.quota_bytes = 1024  # smaller than one indivisible shard
+        try:
+            status = prod.poll_once(force=True)
+        finally:
+            prod.cache.quota_bytes = quota
+        assert status["quarantined"], status
+        assert any("quota_bytes" in str(q.get("reason")) for q in status["quarantined"])
+        # Terminal quarantine, not retry_wait backpressure loop.
+        retry_rows = prod.cache.db.execute(
+            "SELECT COUNT(*) FROM growing_batches WHERE status = 'retry_wait'"
+        ).fetchone()[0]
+        assert retry_rows == 0
+
+
+def test_fixed_validation_panel_persisted_and_enforced(tmp_path):
+    mirror = tmp_path / "mirror"
+    _write_dataset(mirror, "ds_a", train_subjects=("a_tr",), val_subjects=("a_va",))
+    _write_dataset(mirror, "ds_b", train_subjects=("b_tr",), val_subjects=("b_va1", "b_va2"))
+    _write_dataset(mirror, "ds_c", train_subjects=("c_tr",), val_subjects=("c_va",))
+    cache, staging = tmp_path / "cache", tmp_path / "staging"
+    cfg = _growing_config(
+        mirror, cache, staging, validation_datasets=["ds_a", "ds_b"],
+    )
+
+    with GrowingProducer(cfg) as prod:
+        s1 = prod.poll_once(force=False)
+        assert s1["quarantined"] == []
+        row = prod.cache.db.execute(
+            "SELECT recordings_json, subjects_json, shards_json FROM metadata WHERE generation = -1"
+        ).fetchone()
+        expected_val = (json.loads(row[0]), json.loads(row[1]), json.loads(row[2]))
+        assert set(expected_val[1]) == {"ds_a:a_va", "ds_b:b_va1", "ds_b:b_va2"}
+        meta_row = prod.cache.db.execute(
+            "SELECT value FROM cache_meta WHERE key = 'validation_panel'"
+        ).fetchone()
+        assert meta_row is not None
+        panel = json.loads(meta_row[0])
+        assert set(panel["datasets"]) == {"ds_a", "ds_b"}
+        assert sorted(panel["shard_relpaths"]) == sorted(expected_val[2])
+        prod.cache.advance_generation(0)
+
+    # Restart: panel is restored from SQLite and blocks additional val descriptors
+    # for already-fixed datasets without growing metadata or allocating IDs.
+    with GrowingProducer(cfg) as prod2:
+        assert set(prod2._val_panel["datasets"]) == {"ds_a", "ds_b"}
+        cat = ShardCatalog(cfg["sources"][0], cache)
+        batches = cat.poll()["batches"]
+        val_desc = next(d for d in batches if d["dataset"] == "ds_b" and d["split"] == "val")
+        res = prod2._process_batch("mirror", dict(val_desc, batch_id="ds_b-extra-val"))
+        assert res["status"] == "skipped"
+        row_after = prod2.cache.db.execute(
+            "SELECT recordings_json, subjects_json, shards_json FROM metadata WHERE generation = -1"
+        ).fetchone()
+        assert (json.loads(row_after[0]), json.loads(row_after[1]), json.loads(row_after[2])) == expected_val
+
+        # View val membership is frozen to metadata[-1].shards_json even if a
+        # stray split=1 shard is resident in the store outside the panel.
+        ds_c_val = next(d for d in batches if d["dataset"] == "ds_c" and d["split"] == "val")
+        stray_row = next(
+            r for r in cat.metadata(ds_c_val)["index"] if int(r["split"]) == 1
+        )
+        stray_rel = f"stray/{stray_row['shard_relpath']}"
+        admit_row = dict(
+            stray_row, generation=-1, shard_relpath=stray_rel,
+            manifest_relpath=f"stray/{stray_row['manifest_relpath']}",
+        )
+        # Fetch stray shard via catalog to a staging dir, then admit with new relpaths.
+        stage = tmp_path / "stray_stage"
+        prod2._fetch_file(cat, ds_c_val, stray_row["shard_relpath"], stage, None, None)
+        src_payload = stage / stray_row["shard_relpath"]
+        src_manifest = prod2._fetch_file(
+            cat, ds_c_val, stray_row["manifest_relpath"], stage, None, None
+        )
+        prod2.cache.admit(admit_row, src_payload, src_manifest)
+        assert any(r["shard_relpath"] == stray_rel for r in prod2.cache.resident_rows())
+
+        prod2.cache.advance_generation(1)
+        view = prod2.cache.root_dir / "view"
+        idx_file = next(view.glob("shard_index.*"))
+        view_index = (
+            [json.loads(line) for line in idx_file.read_text().splitlines() if line.strip()]
+        )
+        view_val_rels = {r["shard_relpath"] for r in view_index if int(r["split"]) == 1}
+        assert view_val_rels == set(expected_val[2])
+        assert stray_rel not in view_val_rels
+
+
+def test_fixed_validation_panel_cumulative_byte_cap(tmp_path):
+    mirror = tmp_path / "mirror"
+    _write_dataset(mirror, "ds_a", train_subjects=("a_tr",), val_subjects=("a_va",))
+    _write_dataset(mirror, "ds_b", train_subjects=("b_tr",), val_subjects=("b_va1",))
+    cat = ShardCatalog({"kind": "modelscope_shards", "mirror_dir": str(mirror)}, tmp_path / "cat_c")
+    batches = cat.poll()["batches"]
+
+    def val_bytes(ds):
+        desc = next(d for d in batches if d["dataset"] == ds and d["split"] == "val")
+        rows = [r for r in cat.metadata(desc)["index"] if int(r["split"]) == 1]
+        return sum(int(r["size_bytes"]) + int(r["manifest_size"]) for r in rows)
+
+    ba, bb = val_bytes("ds_a"), val_bytes("ds_b")
+    cap = max(ba, bb) + 1000
+    assert ba < cap and bb < cap and ba + bb > cap
+
+    cache, staging = tmp_path / "cache", tmp_path / "staging"
+    cfg = _growing_config(
+        mirror, cache, staging, validation_datasets=["ds_a", "ds_b"],
+        validation_max_bytes=cap,
+    )
+    with GrowingProducer(cfg) as prod:
+        s1 = prod.poll_once(force=False)
+        assert [(a["dataset"], a["split"]) for a in s1["admitted"] if a["split"] == "val"] == [("ds_a", "val")]
+        assert len(s1["quarantined"]) == 1
+        assert "exceeds validation_max_bytes" in s1["quarantined"][0]["reason"]
+        panel = json.loads(prod.cache.db.execute(
+            "SELECT value FROM cache_meta WHERE key = 'validation_panel'"
+        ).fetchone()[0])
+        assert list(panel["datasets"]) == ["ds_a"]
 

@@ -54,6 +54,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from functools import wraps
 from pathlib import Path
 import shutil
@@ -70,6 +71,7 @@ from .shards import (
     ID_TO_SPLIT,
     LAYER2_VERSION,
     SPLIT_TO_ID,
+    _read_table,
     _sha256_file,
     _write_table,
 )
@@ -451,6 +453,21 @@ class ShardCache:
                  updated_at REAL NOT NULL
                )"""
         )
+        # Durable checkpoint/snapshot pins: unlike kernel-flock ViewLeases these
+        # survive producer and consumer process exit, protecting both the
+        # immutable snapshot directory and its store inodes from rolling
+        # eviction until explicitly released (or atomically replaced).
+        self.db.execute(
+            """CREATE TABLE IF NOT EXISTS snapshot_pins (
+                 pin_id TEXT PRIMARY KEY,
+                 generation INTEGER NOT NULL,
+                 shard_relpaths_json TEXT NOT NULL,
+                 snapshot_dir TEXT NOT NULL,
+                 created_at REAL NOT NULL,
+                 reason TEXT,
+                 checkpoint_step INTEGER
+               )"""
+        )
         self.db.execute(
             "INSERT OR IGNORE INTO cache_meta (key, value) VALUES ('schema_version', ?)",
             (_SCHEMA_VERSION,),
@@ -564,11 +581,150 @@ class ShardCache:
         except FileNotFoundError:
             shutil.rmtree(path, ignore_errors=True)
 
+    # ------------------------------------------------------------------
+    # durable snapshot pins
+
+    @staticmethod
+    def _safe_pin_id(pin_id: str) -> str:
+        text = re.sub(r"[^A-Za-z0-9._-]+", "_", str(pin_id)).strip("._")
+        if not text:
+            raise ValueError(f"invalid snapshot pin_id {pin_id!r}")
+        return text
+
+    def _snapshot_dir(self, pin_id: str) -> Path:
+        return self.root_dir / "snapshots" / self._safe_pin_id(pin_id)
+
+    def _pinned_relpaths(self) -> Set[str]:
+        rows = self.db.execute("SELECT shard_relpaths_json FROM snapshot_pins").fetchall()
+        out: Set[str] = set()
+        for (blob,) in rows:
+            try:
+                out.update(str(rel) for rel in json.loads(blob or "[]"))
+            except ValueError:
+                continue
+        return out
+
+    def _pin_row_to_dict(self, row: Any) -> Dict[str, Any]:
+        return {
+            "pin_id": row[0],
+            "generation": int(row[1]),
+            "shard_relpaths": list(json.loads(row[2] or "[]")),
+            "path": str(row[3]),
+            "created_at": float(row[4]),
+            "reason": row[5],
+            "checkpoint_step": None if row[6] is None else int(row[6]),
+        }
+
+    def get_snapshot_pin(self, pin_id: str = "checkpoint") -> Optional[Dict[str, Any]]:
+        row = self.db.execute(
+            "SELECT pin_id, generation, shard_relpaths_json, snapshot_dir, created_at, "
+            "reason, checkpoint_step FROM snapshot_pins WHERE pin_id = ?",
+            (str(pin_id),),
+        ).fetchone()
+        return None if row is None else self._pin_row_to_dict(row)
+
+    def list_snapshot_pins(self) -> List[Dict[str, Any]]:
+        rows = self.db.execute(
+            "SELECT pin_id, generation, shard_relpaths_json, snapshot_dir, created_at, "
+            "reason, checkpoint_step FROM snapshot_pins ORDER BY created_at, pin_id"
+        ).fetchall()
+        return [self._pin_row_to_dict(row) for row in rows]
+
+    @_serialized
+    def pin_snapshot(
+        self,
+        generation: Optional[int] = None,
+        pin_id: str = "checkpoint",
+        *,
+        source_view: Optional[Union[str, Path]] = None,
+        reason: Optional[str] = None,
+        checkpoint_step: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Persistently pin an immutable snapshot across process restarts.
+
+        Hardlinks the exact view layout (payloads, manifests and metadata, so
+        ``build_meta.json`` is bit-identical for contract fingerprints) into
+        ``root_dir/snapshots/<pin_id>`` and records its shard relpaths in SQLite
+        inside one atomic transaction.  Rolling eviction never unlinks pinned
+        store files.  Re-pinning an existing ``pin_id`` swaps the new snapshot
+        in atomically before removing the old one, so a previous checkpoint
+        pin is only released after its replacement is durable.
+        """
+        gen = int(self.current_generation if generation is None else generation)
+        if gen < 0:
+            raise ValueError(f"snapshot pin generation must be >= 0, got {gen}")
+        pin_id = str(pin_id)
+        dest = self._snapshot_dir(pin_id)
+        snaps_root = dest.parent
+        snaps_root.mkdir(parents=True, exist_ok=True)
+        if source_view is not None:
+            src = Path(source_view).resolve()
+        else:
+            candidate = self.root_dir / f"view_gen{gen}"
+            src = (candidate if candidate.is_dir() else (self.root_dir / "view")).resolve()
+        if not (src / "build_meta.json").is_file():
+            raise InfraError(f"cannot pin missing snapshot view {src}")
+        meta = json.loads((src / "build_meta.json").read_text(encoding="utf-8"))
+        index_name = str(meta.get("shard_index_file") or "shard_index.parquet")
+        index_path = src / index_name
+        if not index_path.is_file():
+            raise InfraError(f"snapshot view {src} lacks {index_name}")
+        fmt = "parquet" if index_name.endswith(".parquet") else "jsonl"
+        shard_relpaths = sorted({str(r["shard_relpath"]) for r in _read_table(index_path, fmt)})
+
+        # Clean stale build/swap debris left by an interrupted earlier call.
+        for leftover in snaps_root.glob(dest.name + ".tmp*"):
+            self._reap(leftover)
+        for leftover in snaps_root.glob(dest.name + ".old-*"):
+            self._reap(leftover)
+        tmp = snaps_root / f"{dest.name}.tmp{os.getpid()}.{time.time_ns()}"
+        tmp.mkdir(parents=True)
+        try:
+            for path in sorted(src.rglob("*")):
+                if path.is_file():
+                    rel = path.relative_to(src)
+                    _link_or_copy(path, tmp / rel)
+            created_at = time.time()
+            with self.transaction():
+                self.db.execute(
+                    """INSERT OR REPLACE INTO snapshot_pins
+                         (pin_id, generation, shard_relpaths_json, snapshot_dir,
+                          created_at, reason, checkpoint_step)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        pin_id, gen, json.dumps(shard_relpaths), str(dest),
+                        created_at, reason,
+                        None if checkpoint_step is None else int(checkpoint_step),
+                    ),
+                )
+                trash = None
+                if dest.exists():
+                    trash = snaps_root / f"{dest.name}.old-{time.time_ns()}"
+                    os.rename(dest, trash)
+                os.rename(tmp, dest)
+            if trash is not None:
+                self._reap(trash)
+        finally:
+            if tmp.exists():
+                shutil.rmtree(tmp, ignore_errors=True)
+        return self.get_snapshot_pin(pin_id)
+
+    @_serialized
+    def release_snapshot_pin(self, pin_id: str = "checkpoint") -> bool:
+        pin_id = str(pin_id)
+        with self.transaction():
+            cur = self.db.execute("DELETE FROM snapshot_pins WHERE pin_id = ?", (pin_id,))
+            removed = cur.rowcount > 0
+        if removed:
+            self._reap(self._snapshot_dir(pin_id))
+        return bool(removed)
+
     def physical_bytes(self):
         """Bytes allocated to the store and all views, counting hardlinks once."""
         seen = set()
         total = 0
-        for root in (self.store_dir, *self.root_dir.glob("view_gen*")):
+        snapshot_dirs = [p for p in (self.root_dir / "snapshots").glob("*") if p.is_dir()] if (self.root_dir / "snapshots").is_dir() else []
+        for root in (self.store_dir, *self.root_dir.glob("view_gen*"), *snapshot_dirs):
             for path in root.rglob("*"):
                 try:
                     st = path.stat()
@@ -642,6 +798,17 @@ class ShardCache:
             ):
                 self._reap(stale)
 
+        # Snapshot pins: drop unreferenced snapshot debris left by a crash
+        # between directory rename and SQLite commit (or released earlier).
+        snaps_root = self.root_dir / "snapshots"
+        if snaps_root.is_dir():
+            live = {self._safe_pin_id(row[0]) for row in self.db.execute("SELECT pin_id FROM snapshot_pins")}
+            for entry in snaps_root.iterdir():
+                if not entry.is_dir():
+                    continue
+                if entry.name not in live:
+                    self._reap(entry)
+
     def _publish_generation(self, generation: int) -> Path:
         """The publication state machine; caller must hold the mutation lock.
 
@@ -697,10 +864,25 @@ class ShardCache:
             # by the rolling watermark stops appearing in FUTURE views, but
             # views that already linked it keep their hardlinks and their
             # cycles complete intact: snapshot membership is frozen at publish.
+            # Frozen validation panel: when validation metadata lists explicit
+            # shard_relpaths, only those panel shards enter the view — stray
+            # resident split=1 payloads can never widen validation.
+            val_panel_row = self.db.execute(
+                "SELECT shards_json FROM metadata WHERE generation = ?",
+                (VAL_METADATA_GENERATION,),
+            ).fetchone()
+            val_panel_shards = (
+                set(json.loads(val_panel_row[0]))
+                if val_panel_row is not None and val_panel_row[0] is not None
+                else None
+            )
             view_rows = [
                 row
                 for row in self.resident_rows()
-                if row["split"] == SPLIT_TO_ID["val"]
+                if (
+                    row["split"] == SPLIT_TO_ID["val"]
+                    and (val_panel_shards is None or row["shard_relpath"] in val_panel_shards)
+                )
                 or (row["split"] == SPLIT_TO_ID["train"] and row["generation"] <= generation)
             ]
             self._build_view(generation, view_rows)
@@ -852,6 +1034,7 @@ class ShardCache:
         Returns the relpaths evicted.
         """
         evicted: List[str] = []
+        pinned = self._pinned_relpaths()
         allocation = needed_bytes if physical_bytes is None else physical_bytes
         projected = self.usage_bytes() + needed_bytes
         target = self.quota_bytes
@@ -889,6 +1072,7 @@ class ShardCache:
                 if (
                     split != SPLIT_TO_ID["val"]
                     and gen != exclude_generation
+                    and rel not in pinned
                     and self.db.execute(
                         "SELECT 1 FROM metadata WHERE generation = ?", (int(gen),)
                     ).fetchone() is None
@@ -918,6 +1102,7 @@ class ShardCache:
                         if (
                             split != SPLIT_TO_ID["val"]
                             and gen != exclude_generation
+                            and rel not in pinned
                             and 0 <= gen < active
                             and self.db.execute(
                                 "SELECT 1 FROM metadata WHERE generation = ?", (int(gen),)
@@ -934,10 +1119,11 @@ class ShardCache:
                 if free >= floor and projected <= self.quota_bytes:
                     return evicted
                 over = max(projected - self.quota_bytes, floor - free)
+                pin_note = f" ({len(pinned)} durably pinned shard(s) protected)" if pinned else ""
                 raise CachePressureError(
                     f"cannot free {over} bytes: only validation, the active "
                     f"generation (gen {self.current_generation}) and unpublished/"
-                    "in-admission shards remain resident — the irreducible "
+                    f"in-admission shards remain resident{pin_note} — the irreducible "
                     "working set exceeds quota; increase quota_bytes or shrink "
                     "generation size"
                 )
@@ -1287,7 +1473,10 @@ class ShardCache:
             (SPLIT_TO_ID["train"], int(generation)),
         ).fetchall()
         dropped = []
+        pinned = self._pinned_relpaths()
         for rel, mrel in rows:
+            if rel in pinned:
+                continue
             (self.store_dir / rel).unlink(missing_ok=True)
             (self.store_dir / mrel).unlink(missing_ok=True)
             self.db.execute(

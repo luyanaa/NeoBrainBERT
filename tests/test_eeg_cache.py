@@ -839,3 +839,91 @@ def test_links_charge_no_second_payload_and_pins_are_not_free_space(tmp_path, ge
         # Back between the marks, but the prior high-water event is latched.
         assert cache._evict_to_quota() == [row["shard_relpath"]]
         assert not payload.exists()
+
+
+def test_durable_snapshot_pin_survives_restart_and_protects_store(tmp_path, monkeypatch):
+    from pathlib import Path
+    n_gens = 5
+    gens = {
+        g: _build_generation(
+            tmp_path / f"gen{g}", g, n_records=2, seed=20 + g, max_shard_bytes=60_000
+        )
+        for g in range(n_gens)
+    }
+    val = _build_generation(tmp_path / "val", 0, n_records=1, with_val=True, seed=97)
+    val_bytes = sum(int(r["size_bytes"]) for r in val["index_rows"])
+    gen_bytes = {
+        g: sum(int(r["size_bytes"]) for r in gens[g]["index_rows"]) for g in gens
+    }
+    # Quota holds pinned gen0 + active + ~1 prefetch generation, so unpinned
+    # middle generations MUST still be rolled out while gen0 stays protected.
+    quota = val_bytes + gen_bytes[0] + max(gen_bytes.values()) * 2 + 1
+    cache_dir = tmp_path / "cache"
+    gen0_rels = {r["shard_relpath"] for r in gens[0]["index_rows"]}
+
+    with ShardCache(cache_dir, quota_bytes=quota) as cache:
+        cache.register_metadata(
+            -1, val["recordings"], val["subjects"], val["config"],
+            shard_relpaths=[r["shard_relpath"] for r in val["index_rows"]],
+        )
+        for g in range(n_gens):
+            _register(cache, g, gens[g])
+        _admit_generation(cache, val)
+        _admit_generation(cache, gens[0])
+        cache.advance_generation(0)
+        pin = cache.pin_snapshot(
+            generation=0, pin_id="checkpoint",
+            source_view=cache.root_dir / "view_gen0",
+            checkpoint_step=42, reason="checkpoint:42",
+        )
+        pin_path = pin["path"]
+        assert cache.get_snapshot_pin("checkpoint")["checkpoint_step"] == 42
+        verify_shard_corpus(pin_path, deep=True)
+    # Process exit releases all kernel ViewLeases; durable pin must persist.
+
+    with ShardCache(cache_dir, quota_bytes=quota) as cache2:
+        assert cache2.get_snapshot_pin("checkpoint") is not None
+        unpinned_gens = {r["shard_relpath"] for r in gens[1]["index_rows"]}
+        evicted_unpinned = False
+        for g in range(1, n_gens):
+            _admit_generation(cache2, gens[g])
+            cache2.advance_generation(g)
+            resident = {r["shard_relpath"] for r in cache2.resident_rows()}
+            assert gen0_rels <= resident, "durable pin must stop rolling eviction of gen0"
+            for rel in gen0_rels:
+                assert (cache2.store_dir / rel).is_file()
+            if not (unpinned_gens & resident):
+                evicted_unpinned = True
+        assert evicted_unpinned, "unpinned older generations must still roll out under quota"
+
+        # Under impossible physical pressure, fail loud with pinned note rather
+        # than silently evicting pinned checkpoint shards.
+        import shutil
+        from types import SimpleNamespace
+        monkeypatch.setattr(
+            shutil, "disk_usage",
+            lambda _p: SimpleNamespace(total=10**12, free=0),
+        )
+        with pytest.raises(CachePressureError, match="pinned"):
+            cache2._evict_to_quota(needed_bytes=1)
+        monkeypatch.undo()
+        resident = {r["shard_relpath"] for r in cache2.resident_rows()}
+        assert gen0_rels <= resident
+
+        # Releasing the pin removes durable record + snapshot dir and restores
+        # ordinary rolling eviction under the same physical pressure.
+        assert cache2.release_snapshot_pin("checkpoint") is True
+        assert cache2.get_snapshot_pin("checkpoint") is None
+        assert not Path(pin_path).exists()
+        assert cache2.release_snapshot_pin("checkpoint") is False
+        # Once unpinned, normal rolling eviction evicts oldest gen0 (first in
+        # oldest-birth-generation order) under large quota overshoot.
+        monkeypatch.setattr(
+            shutil, "disk_usage",
+            lambda _p: SimpleNamespace(total=10**12, free=10**12),
+        )
+        with pytest.raises(CachePressureError):
+            cache2._evict_to_quota(needed_bytes=quota * 4)
+        monkeypatch.undo()
+        resident = {r["shard_relpath"] for r in cache2.resident_rows()}
+        assert not (gen0_rels & resident), "once unpinned, gen0 rolls out as normal"

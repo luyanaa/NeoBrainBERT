@@ -116,6 +116,8 @@ def publish(trainer, state):
                 shutil.rmtree(old)
         if trainer.stream_consumer is not None:
             trainer.stream_consumer.checkpoint_row(trainer.global_step)
+            if getattr(trainer.stream_consumer, "pin_checkpoint_generation", False):
+                trainer.stream_consumer.pin_checkpoint_snapshot(trainer.global_step)
 
     _main(acc, commit)
 

@@ -402,6 +402,7 @@ def run_pretraining(
             eof_epochs=stream_cfg.get("eof_epochs", 1),
             recover_terminal=bool(stream_cfg.get("recover_terminal", False)),
             growing=growing,
+            recovery=stream_cfg.get("recovery"),
         )
         stream_consumer.open()
         val_loader = build_val_loader(

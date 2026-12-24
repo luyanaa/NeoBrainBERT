@@ -33,7 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 from torch.utils.data import DataLoader
 
-from .cache import GenerationStarvationError, ShardCache
+from .cache import GenerationStarvationError, ShardCache, ViewLease
 from .data import EEGCollator, resolve_pin_memory
 from .shards import DistributedChannelBucketSampler, ShardedEEGDataset
 from .stream_config import resolve_growing_config
@@ -91,6 +91,7 @@ class StreamConsumer:
         eof_epochs: int = 1,
         recover_terminal: bool = False,
         growing: Optional[Mapping[str, Any]] = None,
+        recovery: Optional[Mapping[str, Any]] = None,
     ) -> None:
         self.cache = cache
         from .pipeline import EEGDataConfig  # lazy: pipeline imports streaming
@@ -119,13 +120,15 @@ class StreamConsumer:
         # the honest halt for finite corpora).  "wait"/"stop" as policy apply
         # the after-limit behavior immediately, without any replay.
         stv = dict(starvation or {})
+        self._starvation_policy_explicit = "policy" in stv
+        self._starvation_max_wait_explicit = "max_wait_seconds" in stv
         self.starvation_policy = str(stv.get("policy", "replay"))
         if self.starvation_policy not in ("replay", "bounded_replay", "wait", "stop"):
             raise ValueError(f"unknown starvation policy {self.starvation_policy!r}")
         self.starvation_max_replay = int(stv.get("max_replay_cycles", 3))
         self.starvation_after_limit = str(stv.get("after_limit", "wait"))
-        if self.starvation_after_limit not in ("wait", "stop"):
-            raise ValueError("starvation after_limit must be 'wait' or 'stop'")
+        if self.starvation_after_limit not in ("wait", "stop", "pause"):
+            raise ValueError("starvation after_limit must be 'wait', 'stop' or 'pause'")
         self.starvation_poll_seconds = float(stv.get("poll_seconds", 30.0))
         # Wait bounds (P0-5): unbounded starvation waits turn capacity
         # misconfigurations into silent hangs, and a dead producer is
@@ -195,6 +198,17 @@ class StreamConsumer:
         if self.history_generations is not None and self.history_generations < 0:
             raise ValueError("history_generations must be >= 0")
         self.replay_dir = grow.get("replay_dir")
+        rec = dict(recovery or {})
+        pin_opt = rec.pop("pin_checkpoint_generation", None)
+        self.exact_resume = bool(rec.pop("exact_resume", False))
+        self.pin_checkpoint_generation = (
+            self.exact_resume if pin_opt is None else bool(pin_opt)
+        )
+        if self.exact_resume and not self.pin_checkpoint_generation:
+            raise ValueError("recovery.exact_resume requires recovery.pin_checkpoint_generation")
+        if rec:
+            raise ValueError(f"unknown recovery fields: {sorted(rec)}")
+        self._pinned_view_path: Optional[Path] = None
         self._idle_since: Optional[float] = None
         self._paused_for_data = False
         self.exhausted = False
@@ -333,20 +347,27 @@ class StreamConsumer:
             kwargs["prefetch_factor"] = cfg.prefetch_factor
         return DataLoader(dataset, **kwargs)
 
-    def open(self) -> DataLoader:
+    def open(self, *, view_override: Optional[Path] = None) -> DataLoader:
         """Build (or rebuild) the train loader over the current generation view.
 
         Called once before training starts and internally after every
         advancement.  On the first call no view exists yet: the managing rank
         advances the cache to the first complete generation (polling while the
         producer fills validation + generation 0); non-managing ranks wait for
-        the view symlink the managing rank publishes.  Returns the loader; the
-        same object identity is NOT stable across advances.
+        the view symlink the managing rank publishes.  ``view_override`` opens
+        an immutable pinned snapshot directory directly (durable checkpoint
+        resume) without touching the live ``view`` symlink.  Returns the loader;
+        the same object identity is NOT stable across advances.
         """
         import weakref
 
-        self._await_view()
-        lease = self.cache.lease_view()
+        if view_override is None:
+            self._await_view()
+            lease = self.cache.lease_view()
+            self._pinned_view_path = None
+        else:
+            lease = ViewLease(Path(view_override).resolve(strict=True))
+            self._pinned_view_path = lease.path
         try:
             dataset = self._build_dataset(lease.path)
         except BaseException:
@@ -568,12 +589,52 @@ class StreamConsumer:
                 self._idle_since = None
                 return status
             return status
+        return self._starvation_decision(waited)
+
+    def _starvation_decision(self, waited: float) -> dict:
+        """Single starvation decision entry for both growing and legacy streams.
+
+        Order after ``try_advance`` and producer-status handling: strict
+        determinism -> configured policy ladder (replay / bounded_replay /
+        wait / stop, with bounded_replay ``after_limit`` in wait/stop/pause).
+        Growing mode only defaults to wait (elastic pause after
+        ``pause_after_idle_seconds``) when no explicit ``starvation.policy`` was
+        configured; an explicit policy always wins so bounded_replay works in
+        growing mode too.  EOF still overrides starvation above.
+        """
+        if self.strict_determinism:
+            raise GenerationStarvationError("strict determinism: no next generation available")
+        policy = self.starvation_policy
+        if self.growing and not self._starvation_policy_explicit:
+            policy = "wait"
+        if policy == "bounded_replay":
+            if not self.exhausted and self._replay_count < self.starvation_max_replay:
+                return {"action": "replay", "replay_count": self._replay_count + 1}
+            policy = self.starvation_after_limit
+        elif policy == "replay":
+            if not self.exhausted:
+                return {"action": "replay", "replay_count": self._replay_count + 1}
+            policy = "wait"
+        if policy == "stop":
+            return {"action": "stop", "reason": f"generation {self.generation}: starvation or replay limit"}
+        if policy == "pause":
+            return {
+                "action": "paused_for_data",
+                "reason": f"generation {self.generation}: starvation after_limit pause",
+                "generation": self.generation,
+            }
         if self.growing:
             now = time.monotonic()
             if self._idle_since is None:
                 self._idle_since = now
             elapsed = now - self._idle_since
-            if elapsed >= self.pause_after_idle_seconds:
+            remaining = max(0.0, self.pause_after_idle_seconds - elapsed)
+            wait_exceeded = False
+            if self._starvation_max_wait_explicit:
+                budget_left = self.max_starvation_wait_seconds - waited
+                remaining = min(remaining, max(0.0, budget_left))
+                wait_exceeded = budget_left <= 0
+            if elapsed >= self.pause_after_idle_seconds or wait_exceeded:
                 return {
                     "action": "paused_for_data",
                     "reason": (
@@ -583,18 +644,8 @@ class StreamConsumer:
                     "generation": self.generation,
                     "idle_seconds": round(elapsed, 3),
                 }
-            remaining = self.pause_after_idle_seconds - elapsed
             poll = float(self.starvation_poll_seconds or 1.0)
             return {"action": "wait", "seconds": max(0.01, min(poll, remaining, 30.0))}
-        if self.strict_determinism:
-            raise GenerationStarvationError("strict determinism: no next generation available")
-        policy = self.starvation_policy
-        if policy == "bounded_replay":
-            policy = "replay" if self._replay_count < self.starvation_max_replay else self.starvation_after_limit
-        if policy == "stop":
-            return {"action": "stop", "reason": f"generation {self.generation}: starvation or replay limit"}
-        if policy == "replay" and not self.exhausted:
-            return {"action": "replay", "replay_count": self._replay_count + 1}
         remaining = self.max_starvation_wait_seconds - waited
         if remaining <= 0:
             return {"action": "error", "reason": f"starvation wait exceeded {self.max_starvation_wait_seconds}s"}
@@ -634,6 +685,7 @@ class StreamConsumer:
         action = decision["action"]
 
         if action == "advance":
+            self._paused_for_data = False
             target = int(decision["generation"])
             if target == self.generation and self._loader is not None:
                 return False
@@ -644,6 +696,7 @@ class StreamConsumer:
             self.step_offset = 0
             self._replay_count = 0
             self.final_cycles = 0
+            self._paused_for_data = False
             self.state = "training"
             event: Dict[str, Any] = {
                 "event": "advance",
@@ -659,6 +712,7 @@ class StreamConsumer:
 
         if action == "replay":
             self._replay_count = int(decision["replay_count"])
+            self._paused_for_data = False
             self.cycle += 1
             self.step_offset = 0
             final = bool(decision.get("eof_replay"))
@@ -833,12 +887,35 @@ class StreamConsumer:
             "growing": bool(self.growing),
         }
 
+    def pin_checkpoint_snapshot(self, global_step: int) -> Optional[Dict[str, Any]]:
+        """Persistently pin the consumer's current view for crash-exact resume.
+
+        Called by ``checkpoint.publish`` AFTER the new checkpoint has been
+        atomically committed and published via ``latest_checkpoint``: replacing
+        the single ``checkpoint`` pin in one SQLite transaction releases the
+        previous checkpoint's pin only once its successor is safely durable.
+        """
+        if not self.pin_checkpoint_generation or not self.manages_cache:
+            return None
+        view = Path(self._view).resolve() if self._view is not None else None
+        return self.cache.pin_snapshot(
+            generation=int(self.generation),
+            pin_id="checkpoint",
+            source_view=view,
+            reason=f"checkpoint:{int(global_step)}",
+            checkpoint_step=int(global_step),
+        )
+
     def load_state_dict(self, state: Mapping[str, Any], *, global_step: int = 0) -> None:
         """Restore stream coordinates, reconciling with the monotonic cache.
 
-        If the cache has already advanced beyond the checkpointed generation,
-        exact within-cycle resumption is impossible — the generations that the
-        remaining batches of that cycle would have consumed are retired.
+        With ``recovery.pin_checkpoint_generation`` a matching durable pin
+        resumes the exact immutable snapshot (generation, cycle, step_offset)
+        even if the live cache has moved on.  Without a matching pin, default
+        policy advances to a newly completed generation (when the cache
+        pointer is still at the checkpoint generation) and records a
+        ``generation_jump``; ``strict_determinism`` or ``recovery.exact_resume``
+        raises instead.
         """
         generation = int(state["generation"])
         self.cycle = int(state.get("cycle", 0))
@@ -848,12 +925,13 @@ class StreamConsumer:
         self._plan_debt = float(state.get("plan_token_debt", 0.0))
         restored_state = str(state.get("stream_state", "training"))
         self._paused_for_data = False
+        self._pinned_view_path = None
         self._idle_since = None
         cache_generation = self.cache.current_generation
         self._set_final_cycles(int(state.get("final_cycles", 0)))
+        frozen_final = bool(self.final_cycles and self.eof_policy in ("freeze_snapshot", "fixed_epochs"))
         if cache_generation != generation and (
-            (self.final_cycles and self.eof_policy in ("freeze_snapshot", "fixed_epochs"))
-            or restored_state in ("error", "stop", "eof")
+            frozen_final or restored_state in ("error", "stop", "eof")
         ):
             raise StreamStateError("recovery or frozen snapshot requires the same generation")
         self._terminal_decision = None
@@ -878,6 +956,58 @@ class StreamConsumer:
                 else "starved"
             )
 
+        non_terminal = self.state not in ("eof", "error", "stop")
+        pinned = self.cache.get_snapshot_pin("checkpoint") if self.pin_checkpoint_generation else None
+        pin_usable = (
+            pinned is not None
+            and int(pinned["generation"]) == generation
+            and (pinned["checkpoint_step"] is None or int(pinned["checkpoint_step"]) == int(global_step))
+            and Path(pinned["path"]).is_dir()
+            and (Path(pinned["path"]) / "build_meta.json").is_file()
+        )
+        if non_terminal and not frozen_final:
+            if pin_usable:
+                self.generation = generation
+                self.state = "training" if restored_state in ("training", "paused_for_data") else "starved"
+                pin_path = Path(pinned["path"])
+                self.open(view_override=pin_path)
+                self._append_ledger(
+                    {
+                        "event": "resume",
+                        "step": int(global_step),
+                        "generation": self.generation,
+                        "cycle": self.cycle,
+                        "step_offset": self.step_offset,
+                        "recovered_terminal": recovered,
+                        "pinned_snapshot": str(pin_path),
+                    }
+                )
+                return
+            if self.exact_resume:
+                raise StreamStateError(
+                    f"recovery.exact_resume requires a durable snapshot pin for "
+                    f"checkpoint generation {generation} at step {int(global_step)}"
+                )
+            # Resume immediate advance: when paused, the consumer is the only
+            # process that advances the cache pointer, so a checkpoint at the
+            # current pointer with newer complete generations already admitted
+            # would otherwise re-train the stale generation for a whole cycle.
+            was_paused = bool(state.get("paused_for_data")) or restored_state == "paused_for_data"
+            if (
+                was_paused
+                and self.manages_cache
+                and not self.strict_determinism
+                and cache_generation == generation
+                and self.cache.next_complete_generation() is not None
+            ):
+                self.cache.try_advance(strict_determinism=False)
+                log.info("resume advanced cache from generation %d to %d before opening loader",
+                         generation, self.cache.current_generation)
+
+        if self.world_size > 1 and torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.barrier()
+        cache_generation = self.cache.current_generation
+
         if cache_generation > generation:
             message = (
                 f"cache is at generation {cache_generation} but the checkpoint "
@@ -886,17 +1016,8 @@ class StreamConsumer:
             )
             if self.strict_determinism:
                 raise StreamStateError(message)
-            self._append_ledger(
-                {
-                    "event": "generation_jump",
-                    "step": int(global_step),
-                    "from_generation": generation,
-                    "to_generation": cache_generation,
-                    "lost_step_offset": self.step_offset,
-                    "lost_cycle": self.cycle,
-                }
-            )
-            log.warning("%s; restarting cycle at generation %d", message, cache_generation)
+            lost_step_offset = self.step_offset
+            lost_cycle = self.cycle
             self.generation = cache_generation
             self._mix_origin = None
             self.cycle = 0
@@ -905,6 +1026,17 @@ class StreamConsumer:
             self.state = "training"
             self._terminal_decision = None
             self.step_offset = 0
+            self._append_ledger(
+                {
+                    "event": "generation_jump",
+                    "step": int(global_step),
+                    "from_generation": generation,
+                    "to_generation": cache_generation,
+                    "lost_step_offset": lost_step_offset,
+                    "lost_cycle": lost_cycle,
+                }
+            )
+            log.warning("%s; restarting cycle at generation %d", message, cache_generation)
         elif cache_generation == generation:
             self.generation = generation
         else:

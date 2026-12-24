@@ -130,6 +130,19 @@ class GrowingProducer(Producer):
         )
         self.approvals = self._normalize_approvals(growing.get("approvals"))
         self._preprocess_fp = preprocess_fingerprint(asdict(self.preprocess))
+        tw = growing.get("generation_target_windows", _get(self.stream_cfg, "generation_target_windows"))
+        self.generation_target_windows = (
+            max(1, int(tw))
+            if tw
+            else max(1, int(self.generation_target_hours * 3600.0 / float(self.preprocess.window_seconds)))
+        )
+        sub_sh = growing.get("sub_batch_max_shards", _get(self.stream_cfg, "sub_batch_max_shards"))
+        self.sub_batch_max_shards = int(sub_sh) if sub_sh else None
+        if self.sub_batch_max_shards is not None and self.sub_batch_max_shards < 1:
+            raise ValueError("growing.sub_batch_max_shards must be a positive integer")
+        self.split_large_batches = bool(
+            growing.get("split_large_batches", _get(self.stream_cfg, "split_large_batches", True))
+        )
 
         self.status_path = self.cache_dir / "producer_status.json"
         self.quarantine_path = self.cache_dir / "growing_quarantine.jsonl"
@@ -188,6 +201,7 @@ class GrowingProducer(Producer):
             )
         }
         self._state = self._load_state()
+        self._val_panel = self._load_validation_panel()
         self._normalize_state()
         self._load_metrics()
         self._resolve_replay_ledger(growing)
@@ -670,6 +684,8 @@ class GrowingProducer(Producer):
             "reason": reason,
             "split": split,
             "generation": generation,
+            "source_batch_id": desc.get("source_batch_id") or batch_id,
+            "shard_relpaths": list(desc["shard_relpaths"]) if desc.get("shard_relpaths") is not None else None,
         }
         prior_row = self.cache.db.execute(
             "SELECT retry_count FROM growing_batches WHERE batch_key = ?", (key,)
@@ -904,7 +920,85 @@ class GrowingProducer(Producer):
         ).fetchone()
         return set(json.loads(row[0])) if row else set()
 
+    def _load_validation_panel(self) -> Dict[str, Any]:
+        """Load the durable fixed validation panel from SQLite ``cache_meta``.
+
+        Falls back to committed ``growing_batches``/``metadata`` rows on caches
+        created before the panel manifest existed, so restarts never widen an
+        already-admitted validation dataset.
+        """
+        row = self.cache.db.execute(
+            "SELECT value FROM cache_meta WHERE key = 'validation_panel'"
+        ).fetchone()
+        if row is not None and row[0]:
+            try:
+                payload = json.loads(row[0])
+            except ValueError:
+                payload = None
+            if isinstance(payload, Mapping) and isinstance(payload.get("datasets"), Mapping):
+                out = dict(payload)
+                out["datasets"] = dict(payload["datasets"])
+                out.setdefault("version", 1)
+                return out
+        datasets: Dict[str, Any] = {}
+        for ds, bkey, bid, msha in self.cache.db.execute(
+            "SELECT dataset, batch_key, batch_id, meta_sha256 FROM growing_batches "
+            "WHERE split = 'val' AND status = 'admitted'"
+        ).fetchall():
+            datasets[str(ds).lower()] = {
+                "batch_key": str(bkey), "batch_id": str(bid), "meta_sha256": str(msha or ""),
+            }
+        val_row = self.cache.db.execute(
+            "SELECT subjects_json, shards_json FROM metadata WHERE generation = ?",
+            (VAL_METADATA_GENERATION,),
+        ).fetchone()
+        panel: Dict[str, Any] = {"version": 1, "datasets": datasets}
+        if val_row is not None:
+            if val_row[0]:
+                panel["subjects"] = list(json.loads(val_row[0]))
+            if val_row[1]:
+                panel["shard_relpaths"] = list(json.loads(val_row[1]))
+        return panel
+
+    def _plan_sub_batches(self, selected: Sequence[Mapping[str, Any]]) -> List[List[Mapping[str, Any]]]:
+        """Partition train shard rows into target-sized logical sub-batches.
+
+        Sub-batches align with the generation window budget (target windows
+        derived from ``generation_target_hours`` or ``generation_target_windows``)
+        and byte budget (``generation_max_bytes`` capped by cache quota), so
+        ``max_prefetch_ahead`` bounds logical generation-sized chunks rather
+        than letting an arbitrarily large catalog batch bypass generation
+        sizing.  A single shard is atomic and never split across sub-batches.
+        """
+        quota = int(self.cache.quota_bytes)
+        byte_cap = quota if self.generation_max_bytes is None else min(int(self.generation_max_bytes), quota)
+        target_windows = int(self.generation_target_windows)
+        max_shards = self.sub_batch_max_shards
+        chunks: List[List[Mapping[str, Any]]] = []
+        cur: List[Mapping[str, Any]] = []
+        cur_windows = 0
+        cur_bytes = 0
+        for row in selected:
+            w = int(row.get("n_rows", 0) or 0)
+            b = int(row.get("size_bytes", 0) or 0) + int(row.get("manifest_size", 0) or 0)
+            if cur and (
+                cur_windows + w > target_windows
+                or cur_bytes + b > byte_cap
+                or (max_shards is not None and len(cur) >= max_shards)
+            ):
+                chunks.append(cur)
+                cur, cur_windows, cur_bytes = [], 0, 0
+            cur.append(row)
+            cur_windows += w
+            cur_bytes += b
+        if cur:
+            chunks.append(cur)
+        return chunks
+
     def _val_dataset_admitted(self, dataset: str) -> bool:
+        ds = str(dataset).lower()
+        if ds in (self._val_panel.get("datasets") or {}):
+            return True
         row = self.cache.db.execute(
             "SELECT 1 FROM growing_batches WHERE dataset = ? AND split = 'val' "
             "AND status = 'admitted' LIMIT 1",
@@ -922,6 +1016,7 @@ class GrowingProducer(Producer):
         *,
         forced_generation: Optional[int] = None,
         forced_split: Optional[str] = None,
+        shard_relpaths: Optional[Sequence[str]] = None,
         write_ledger: bool = True,
     ) -> Dict[str, Any]:
         dataset = str(desc.get("dataset") or desc.get("dataset_id") or "").lower()
@@ -929,6 +1024,21 @@ class GrowingProducer(Producer):
         if not dataset or not batch_id:
             raise QuarantineError("batch descriptor missing dataset/batch_id")
         desc = dict(desc)
+        raw_subset = shard_relpaths if shard_relpaths is not None else desc.get("shard_relpaths")
+        subset_rels: Optional[List[str]] = None
+        if raw_subset is not None:
+            subset_rels = sorted({str(r) for r in raw_subset})
+            if not subset_rels:
+                raise QuarantineError("shard_relpaths subset must not be empty")
+            sub_hash = hashlib.sha256(
+                json.dumps(subset_rels, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()[:16]
+            source_batch_id = str(desc.get("source_batch_id") or batch_id.split("@", 1)[0])
+            suffix = f"@{sub_hash}"
+            desc["source_batch_id"] = source_batch_id
+            desc["batch_id"] = source_batch_id if source_batch_id.endswith(suffix) else f"{source_batch_id}{suffix}"
+            desc["shard_relpaths"] = subset_rels
+            batch_id = desc["batch_id"]
         desc_split = self._normalize_split(
             forced_split if forced_split is not None else desc.get("split")
         )
@@ -1087,16 +1197,67 @@ class GrowingProducer(Producer):
                 selected = [
                     row for row in index_rows if int(row.get("split", 0)) == 1
                 ]
-                if not selected:
-                    raise QuarantineError("val descriptor contains no val shards")
             else:
                 selected = [
                     row for row in index_rows if int(row.get("split", 0)) == 0
                 ]
-                if not selected:
-                    raise QuarantineError("batch contains no train shards")
-            if not selected:
-                raise QuarantineError("batch contains no shards")
+            if subset_rels is not None:
+                wanted = set(subset_rels)
+                selected = [row for row in selected if str(row.get("shard_relpath")) in wanted]
+                if not selected or len(selected) != len(wanted):
+                    raise QuarantineError(
+                        f"shard_relpaths subset matched {len(selected)}/{len(wanted)} "
+                        f"{split_name} shards"
+                    )
+            elif not selected:
+                raise QuarantineError(
+                    "val descriptor contains no val shards" if is_val else "batch contains no train shards"
+                )
+
+            # Explicit capacity precheck before any manifest/payload download:
+            # a shard that cannot fit the cache quota even by itself can never
+            # succeed — fail deterministically instead of looping in backpressure.
+            for row in selected:
+                shard_bytes = int(row.get("size_bytes", 0) or 0) + int(row.get("manifest_size", 0) or 0)
+                if shard_bytes > int(self.cache.quota_bytes):
+                    raise QuarantineError(
+                        f"shard {row.get('shard_relpath')} size {shard_bytes} bytes exceeds "
+                        f"cache quota_bytes {self.cache.quota_bytes}: indivisible shard "
+                        "cannot ever fit (explicit capacity failure)"
+                    )
+
+            # Split oversized train catalog batches into target-window logical
+            # generations (sub-batches) BEFORE downloading shards.  Each sub-batch
+            # is admitted by shard_relpaths as its own generation sharing
+            # source_batch_id, gated per sub-batch by max_prefetch_ahead.
+            if (
+                not is_val
+                and subset_rels is None
+                and forced_generation is None
+                and self.split_large_batches
+                and not self._replay_mode
+            ):
+                chunks = self._plan_sub_batches(selected)
+                if len(chunks) > 1:
+                    sub_results: List[Dict[str, Any]] = []
+                    current = max(int(self.cache.current_generation), -1)
+                    for chunk in chunks:
+                        next_gen = int(self._state.get("next_generation", 0))
+                        if not self._force_once and next_gen - current > self.max_prefetch_ahead:
+                            sub_results.append({
+                                "status": "blocked", "generation": next_gen,
+                                "split": "train", "batch_key": None,
+                                "source_batch_id": batch_id,
+                            })
+                            break
+                        rels = [str(r["shard_relpath"]) for r in chunk]
+                        sub_results.append(
+                            self._process_batch(source_id, desc, shard_relpaths=rels)
+                        )
+                    return {
+                        "status": "split", "batch_key": key, "dataset": dataset,
+                        "batch_id": batch_id, "split": split_name, "sub_results": sub_results,
+                    }
 
             plan_payload = {
                 "descriptor": {k: v for k, v in desc.items() if k != "files"},
@@ -1133,11 +1294,27 @@ class GrowingProducer(Producer):
                 int(row.get("size_bytes", 0)) + int(row.get("manifest_size", 0))
                 for row in selected
             )
-            if is_val and self.validation_max_bytes and selected_bytes > self.validation_max_bytes:
-                raise QuarantineError(
-                    f"validation batch {selected_bytes} bytes exceeds validation_max_bytes "
-                    f"{self.validation_max_bytes}"
+            if is_val and self.validation_max_bytes:
+                prior_val_bytes = int(self.cache.db.execute(
+                    "SELECT COALESCE(SUM(size_bytes + manifest_size), 0) FROM shards "
+                    "WHERE split = 1 AND state = 'resident'"
+                ).fetchone()[0] or 0)
+                resident_val = {
+                    r[0] for r in self.cache.db.execute(
+                        "SELECT shard_relpath FROM shards WHERE split = 1 AND state = 'resident'"
+                    ).fetchall()
+                }
+                added_bytes = sum(
+                    int(r.get("size_bytes", 0) or 0) + int(r.get("manifest_size", 0) or 0)
+                    for r in selected if str(r.get("shard_relpath")) not in resident_val
                 )
+                total_panel_bytes = prior_val_bytes + added_bytes
+                if total_panel_bytes > self.validation_max_bytes:
+                    raise QuarantineError(
+                        f"fixed validation panel {total_panel_bytes} bytes (batch "
+                        f"{selected_bytes} + prior {prior_val_bytes}) exceeds validation_max_bytes "
+                        f"{self.validation_max_bytes}"
+                    )
             if (
                 not is_val
                 and self.generation_max_bytes is not None
@@ -1370,6 +1547,7 @@ class GrowingProducer(Producer):
                 "dataset": dataset,
                 "batch_id": batch_id,
                 "batch_key": key,
+                "source_batch_id": str(desc.get("source_batch_id") or batch_id),
                 "split": split_name,
             }
             subjects = sorted(used_subjects)
@@ -1377,8 +1555,10 @@ class GrowingProducer(Producer):
                 f"growing:{key}:{rec['recording_id']}" for rec in new_recordings
             ]
             # Atomic commit: generation metadata AND growing_batches ledger row
-            # land together or roll back together — a crash can never leave
-            # metadata without an admitted ledger row (or vice versa).
+            # (and fixed validation panel manifest for val) land together or
+            # roll back together — a crash can never leave metadata without an
+            # admitted ledger row (or vice versa).
+            new_panel: Optional[Dict[str, Any]] = None
             with self.cache.transaction():
                 if is_val:
                     prior_val = self.cache.db.execute(
@@ -1425,6 +1605,34 @@ class GrowingProducer(Producer):
                             record_keys=record_keys,
                             usage_writer_tag=None,
                         )
+                    datasets_map = dict(self._val_panel.get("datasets") or {})
+                    datasets_map[dataset] = {
+                        "batch_key": key,
+                        "batch_id": batch_id,
+                        "meta_sha256": meta_sha_value,
+                        "shard_relpaths": sorted(admitted),
+                        "subjects": sorted(used_subjects),
+                        "recording_ids": sorted(int(r["recording_id"]) for r in new_recordings),
+                        "bytes": int(selected_bytes),
+                    }
+                    val_meta_row = self.cache.db.execute(
+                        "SELECT subjects_json, shards_json FROM metadata WHERE generation = ?",
+                        (VAL_METADATA_GENERATION,),
+                    ).fetchone()
+                    new_panel = {
+                        "version": 1,
+                        "datasets": datasets_map,
+                        "subjects": json.loads(val_meta_row[0]) if val_meta_row else subjects,
+                        "shard_relpaths": (
+                            json.loads(val_meta_row[1])
+                            if val_meta_row and val_meta_row[1] else sorted(admitted)
+                        ),
+                        "updated_at": time.time(),
+                    }
+                    self.cache.db.execute(
+                        "INSERT OR REPLACE INTO cache_meta (key, value) VALUES ('validation_panel', ?)",
+                        (json.dumps(new_panel, sort_keys=True),),
+                    )
                 else:
                     self.cache.register_metadata(
                         int(generation),
@@ -1439,6 +1647,8 @@ class GrowingProducer(Producer):
                     key, source_id, desc, dataset, batch_id, "admitted", None,
                     split_name, int(generation),
                 )
+            if new_panel is not None:
+                self._val_panel = new_panel
 
             # Transaction committed: emit non-DB side effects and advance cursors.
             self._record_batch_effects(
@@ -1627,6 +1837,22 @@ class GrowingProducer(Producer):
                     )
                 except Exception:
                     pass
+                continue
+            if result.get("status") == "split":
+                sub_blocked = False
+                for sub in result.get("sub_results") or []:
+                    sub_status = sub.get("status")
+                    if sub_status == "admitted":
+                        admitted.append(sub)
+                    elif sub_status == "quarantined":
+                        quarantined.append(sub)
+                    elif sub_status == "blocked":
+                        sub_blocked = True
+                    elif sub_status == "retry_wait" and sub.get("backpressure"):
+                        sub_blocked = True
+                if sub_blocked:
+                    blocked = True
+                    unprocessed_ready += 1
                 continue
             if result.get("status") == "blocked":
                 blocked = True
