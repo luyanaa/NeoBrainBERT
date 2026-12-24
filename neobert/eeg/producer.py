@@ -89,6 +89,7 @@ from .ingest import (
 )
 from .preprocess import PreprocessConfig
 from .shards import IdAllocator, ShardWriter
+from .stream_config import resolve_growing_config, stream_config_section
 
 __all__ = ["Producer", "ProducerError", "main"]
 
@@ -155,7 +156,7 @@ class Producer:
     def __new__(cls, config, *args, **kwargs):
         if cls is Producer:
             stream = _get(config, "stream", config)
-            if str(_get(stream, "mode", "") or "").lower() == "growing":
+            if resolve_growing_config(stream) is not None:
                 from .growing import GrowingProducer
 
                 return super().__new__(GrowingProducer)
@@ -1238,9 +1239,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except ImportError as error:  # pragma: no cover
         raise ImportError("reading stream YAML requires PyYAML") from error
     config = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
-    mode = str(_get(_get(config, "stream", config), "mode", "") or "").lower()
+    is_growing = resolve_growing_config(stream_config_section(config)) is not None
     try:
-        if mode == "growing":
+        if is_growing:
             from .growing import GrowingProducer
 
             with GrowingProducer(config) as producer:
@@ -1249,7 +1250,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         with Producer(config) as producer:
             produced = producer.run()
-    except ProducerError as error:
+    except (ProducerError, ValueError) as error:
         log.error("producer failed: %s", error)
         return 1
     log.info("producer exiting after %d generations", produced)

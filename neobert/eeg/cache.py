@@ -59,6 +59,7 @@ from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
@@ -288,6 +289,12 @@ class ShardCache:
         self.physical_high_watermark = high if enabled else None
         self.physical_low_watermark = low if enabled else None
         self._reclaiming = False
+        # Reentrant mutation/transaction guards: admission transactions nest
+        # @_serialized methods (which also enter _mutation_locked) without
+        # dropping the cross-process flock mid-transaction.
+        self._mutation_guard = threading.RLock()
+        self._mutation_depth = 0
+        self._txn_depth = 0
         # Free-space floor the eviction loop enforces with statvfs: sqlite
         # accounting tracks only cache-owned bytes, but the volume is shared
         # with staging, views, checkpoints and the OS.
@@ -341,7 +348,7 @@ class ShardCache:
         # locked because another process may be mid-advance right now.
         self._mutation_lock = open(self.root_dir / "mutation.lock", "a+b")
         self.db.execute("INSERT OR IGNORE INTO cache_meta VALUES ('campaign_id', lower(hex(randomblob(16))))")
-        self.db.commit()
+        self._commit()
         with self._mutation_locked():
             self._reconcile()
             self._reconcile_publication()
@@ -455,7 +462,7 @@ class ShardCache:
         self.db.execute(
             "INSERT OR IGNORE INTO cache_meta (key, value) VALUES ('current_generation', '-2')"
         )
-        self.db.commit()
+        self._commit()
 
     def _reconcile(self) -> None:
         rows = self.db.execute(
@@ -471,24 +478,75 @@ class ShardCache:
                 "UPDATE shards SET state = 'evicted' WHERE shard_relpath = ?", (rel,)
             )
         if missing:
-            self.db.commit()
+            self._commit()
 
     @contextlib.contextmanager
     def _mutation_locked(self):
-        """Serialize cache mutations across processes (P0-6).
+        """Serialize cache mutations across processes (P0-6), reentrantly.
 
-        ``advance_generation`` mutates both the filesystem (view build,
-        symlink swap, retired-shard unlinking) and SQLite; two consumers
-        advancing concurrently, or a fresh consumer's startup reconciliation
-        racing an in-progress advance, would otherwise interleave those
-        steps.  flock on a stable lockfile is the whole mechanism — WAL
-        already serializes the SQLite half, this covers the filesystem half.
+        Nested callers in the same thread share one flock; ``LOCK_UN`` is only
+        issued when the outermost holder exits so an inner ``admit`` or
+        ``register_metadata`` cannot release an enclosing transaction's lock.
         """
-        fcntl.flock(self._mutation_lock.fileno(), fcntl.LOCK_EX)
-        try:
+        with self._mutation_guard:
+            outermost = self._mutation_depth == 0
+            if outermost:
+                fcntl.flock(self._mutation_lock.fileno(), fcntl.LOCK_EX)
+            self._mutation_depth += 1
+            try:
+                yield
+            finally:
+                self._mutation_depth -= 1
+                if outermost:
+                    fcntl.flock(self._mutation_lock.fileno(), fcntl.LOCK_UN)
+
+    def _commit(self) -> None:
+        """Commit only at the outermost transaction boundary."""
+        if self._txn_depth == 0:
+            self.db.commit()
+
+    @contextlib.contextmanager
+    def _db_txn(self):
+        if self._txn_depth > 0:
             yield
-        finally:
-            fcntl.flock(self._mutation_lock.fileno(), fcntl.LOCK_UN)
+        else:
+            with self.db:
+                yield
+
+    @contextlib.contextmanager
+    def transaction(self):
+        """Group multiple cache DB mutations into one atomic SQLite commit.
+
+        Used by the growing producer so generation metadata and its batch
+        ledger row commit or roll back together.  Nested blocks use SAVEPOINTs;
+        inner ``_commit()`` calls defer to the outermost block.
+        """
+        with self._mutation_locked():
+            depth = self._txn_depth
+            sp_name = f"neobert_txn_{depth}"
+            if depth == 0:
+                if self.db.in_transaction:
+                    self.db.commit()
+                self.db.execute("BEGIN IMMEDIATE")
+            else:
+                self.db.execute(f"SAVEPOINT {sp_name}")
+            self._txn_depth = depth + 1
+            try:
+                yield self
+            except BaseException:
+                self._txn_depth = depth
+                if depth == 0:
+                    self.db.rollback()
+                else:
+                    self.db.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    self.db.execute(f"RELEASE SAVEPOINT {sp_name}")
+                raise
+            else:
+                self._txn_depth = depth
+                if depth == 0:
+                    self.db.commit()
+                else:
+                    self.db.execute(f"RELEASE SAVEPOINT {sp_name}")
 
     @_serialized
     def lease_view(self):
@@ -631,7 +689,7 @@ class ShardCache:
                 "ON CONFLICT(generation) DO UPDATE SET state = 'prepared', updated_at = ?",
                 (generation, time.time(), time.time()),
             )
-            self.db.commit()
+            self._commit()
 
             # Rolling-cache view (cumulative snapshot): generation N's view is
             # every resident train shard born at or before N, plus validation —
@@ -654,7 +712,7 @@ class ShardCache:
                 "WHERE generation = ?",
                 (time.time(), generation),
             )
-            self.db.commit()
+            self._commit()
 
         # COMMITTED phase: flip the pointer and close the journal in one
         # transaction.  Rolling cache (persistent pool): advancing no longer
@@ -665,7 +723,7 @@ class ShardCache:
         self.db.execute(
             "DELETE FROM publication_journal WHERE generation = ?", (generation,)
         )
-        self.db.commit()
+        self._commit()
 
         # Reclaim stale view directories.  view_gen<N> hardlinks the store
         # inodes, so a leftover view defeats every retirement above: the
@@ -734,7 +792,7 @@ class ShardCache:
             "INSERT OR IGNORE INTO cache_meta (key, value) VALUES ('governance', ?)",
             (payload,),
         )
-        self.db.commit()
+        self._commit()
 
     def governance(self) -> Dict[str, Any]:
         row = self.db.execute(
@@ -889,7 +947,7 @@ class ShardCache:
             self.db.execute(
                 "UPDATE shards SET state = 'evicted' WHERE shard_relpath = ?", (rel,)
             )
-            self.db.commit()
+            self._commit()
             evicted.append(rel)
             projected -= next(row[3] for row in rows if row[0] == rel)
 
@@ -1015,7 +1073,7 @@ class ShardCache:
                 time.time(),
             ),
         )
-        self.db.commit()
+        self._commit()
         return AdmissionResult(
             rel, already_present=False, hash_performed=hash_performed, evicted=evicted
         )
@@ -1058,6 +1116,13 @@ class ShardCache:
         prior = self.db.execute("SELECT config_json FROM metadata LIMIT 1").fetchone()
         if prior and json.loads(prior[0]).get("preprocess_fingerprint", fp) != fp:
             raise InfraError("preprocess fingerprint mismatch across generations")
+        if int(generation) >= 0 and self.db.execute(
+            "SELECT 1 FROM metadata WHERE generation = ?", (int(generation),)
+        ).fetchone() is not None:
+            raise InfraError(
+                f"generation {int(generation)} metadata is already registered; "
+                "refusing INSERT OR REPLACE on an immutable generation"
+            )
         self.db.execute(
             "INSERT OR REPLACE INTO metadata (generation, recordings_json, subjects_json, config_json, shards_json)"
             " VALUES (?, ?, ?, ?, ?)",
@@ -1095,7 +1160,7 @@ class ShardCache:
             )
         if usage_writer_tag is not None:
             self._commit_pending_usage(usage_writer_tag)
-        self.db.commit()
+        self._commit()
 
     def committed_recording_keys(self) -> frozenset:
         """All recording keys ever committed through registered generations."""
@@ -1118,7 +1183,7 @@ class ShardCache:
                    SET windows = windows + excluded.windows""",
             (str(writer_tag), str(subject), int(delta)),
         )
-        self.db.commit()
+        self._commit()
 
     def usage_totals(self) -> Dict[str, int]:
         """committed + pending usage per subject — the enforcement total."""
@@ -1145,7 +1210,7 @@ class ShardCache:
             "DELETE FROM pending_subject_usage WHERE writer_tag = ?", (str(writer_tag),)
         )
         if commit:
-            self.db.commit()
+            self._commit()
         return int(rows[0])
 
     def _commit_pending_usage(self, writer_tag: str) -> None:
@@ -1230,7 +1295,7 @@ class ShardCache:
             )
             dropped.append(rel)
         self.rollback_pending_usage(f"train:{int(generation)}", commit=False)
-        self.db.commit()
+        self._commit()
         return dropped
 
     def next_complete_generation(self) -> Optional[int]:
@@ -1384,7 +1449,7 @@ class ShardCache:
         # Resolve them once per recording, never by assigning IDs in view order.
         registry = IdAllocator(db=self.db)
         identity = {"dataset": {}, "subject": {}}
-        with self.db:
+        with self._db_txn():
             for rec in recordings_rows:
                 for kind, field in (("dataset", "dataset_id"), ("subject", "canonical_subject_id")):
                     uid = rec[field]

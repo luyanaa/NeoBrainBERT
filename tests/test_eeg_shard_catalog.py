@@ -1,26 +1,32 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 import pytest
 
-from neobert.eeg.cache import preprocess_fingerprint
+from neobert.eeg.cache import CachePressureError, InfraError, ShardCache, preprocess_fingerprint
 from neobert.eeg.governance import CorpusGovernancePolicy
 from neobert.eeg.growing import GrowingProducer
 from neobert.eeg.preprocess import PreprocessConfig
+from neobert.eeg.producer import Producer
 from neobert.eeg.shard_catalog import (
     CatalogError,
+    RetryableCatalogError,
     ShardCatalog,
     audit_mirror,
     main as catalog_main,
     seal_mirror,
 )
+from neobert.eeg.stream_config import resolve_growing_config
 from neobert.eeg.shards import ShardWriter
 from .test_eeg_shards import CH19, _make_clean_eeg
 
@@ -624,3 +630,552 @@ def test_remote_sealed_marker_and_revision_drift(tmp_path, monkeypatch):
     }, tmp_path / "cache2")
     with pytest.raises(CatalogError, match="HEAD moved"):
         catalog2.poll()
+
+
+# ---------------------------------------------------------------------------
+# P0 hardening: config consistency, HTTP/tree/SEALED integrity, retry, atomicity
+
+
+_MISSING = object()
+
+
+def test_stream_growing_config_consistent_across_entries(tmp_path):
+    from neobert.eeg.streaming import StreamConsumer
+
+    counter = {"i": 0}
+
+    def make_stream(**overrides):
+        counter["i"] += 1
+        i = counter["i"]
+        stream = dict(_growing_config(tmp_path / "m", tmp_path / f"c{i}", tmp_path / f"s{i}")["stream"])
+        stream["cache_dir"] = str(tmp_path / f"cache_{i}")
+        stream["staging_dir"] = str(tmp_path / f"staging_{i}")
+        for k, v in overrides.items():
+            if v is _MISSING:
+                stream.pop(k, None)
+            else:
+                stream[k] = v
+        return stream
+
+    enabled_cases = [
+        {"mode": "growing", "growing": {}},
+        {"mode": "growing", "growing": True},
+        {"mode": "growing", "growing": _MISSING},
+        {"growing": {"pause_after_idle_seconds": 5}, "mode": ""},
+    ]
+    for i, case in enumerate(enabled_cases):
+        stream = make_stream(**case)
+        resolved = resolve_growing_config(stream)
+        assert isinstance(resolved, dict), case
+        cfg = {"stream": stream, "sources": [{"kind": "synthetic", "dataset_id": "s0"}]}
+        prod = Producer(cfg)
+        try:
+            assert isinstance(prod, GrowingProducer), case
+            assert prod.acquisition.growing is True, case
+            consumer = StreamConsumer(
+                prod.cache, {"corpus_dir": str(tmp_path / f"corpus_{i}")},
+                tmp_path / f"ledger_{i}.jsonl", growing=resolved,
+            )
+            assert consumer.growing is True, case
+        finally:
+            prod.close()
+
+    disabled_cases = [
+        {"growing": False, "mode": ""},
+        {"growing": False, "mode": "streaming"},
+        {"growing": None, "mode": "streaming"},
+        {"growing": _MISSING, "mode": "streaming"},
+    ]
+    for i, case in enumerate(disabled_cases):
+        stream = make_stream(**case)
+        assert resolve_growing_config(stream) is None, case
+        cfg = {"stream": stream, "sources": [{"kind": "synthetic", "dataset_id": "s0"}]}
+        prod = Producer(cfg)
+        try:
+            assert type(prod) is Producer, case
+            assert prod.acquisition.growing is False, case
+            consumer = StreamConsumer(
+                prod.cache, {"corpus_dir": str(tmp_path / f"corpus_dis_{i}")},
+                tmp_path / f"ledger_dis_{i}.jsonl", growing=None,
+            )
+            assert consumer.growing is False, case
+        finally:
+            prod.close()
+
+    for bad in (
+        {"mode": "growing", "growing": False},
+        {"mode": "streaming", "growing": {}},
+        {"mode": "streaming", "growing": True},
+        {"growing": "yes"},
+    ):
+        stream = make_stream(**bad)
+        with pytest.raises(ValueError):
+            resolve_growing_config(stream)
+        with pytest.raises(ValueError):
+            Producer({"stream": stream, "sources": [{"kind": "synthetic"}]})
+
+
+def _make_remote_fake(mirror: Path, revision: str, extra_seal=None, hooks=None):
+    files = []
+    for p in sorted((mirror / "corpus").rglob("*")):
+        if p.is_file():
+            rel = p.relative_to(mirror).as_posix()
+            files.append({"Path": rel, "Type": "blob", "Size": p.stat().st_size, "Sha256": _sha(p)})
+    calls = []
+
+    def fake_urlopen(req, timeout=60):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        parsed = urllib.parse.urlparse(url)
+        calls.append(url)
+        if hooks is not None:
+            override = hooks(url, parsed, req)
+            if override is not None:
+                return override
+        if parsed.path == "/api/v1/datasets/luyanaa/Data":
+            return _FakeResponse(json.dumps({
+                "Code": 200, "Success": True,
+                "Data": {"Id": 42, "LatestCommitter": {"Id": revision, "ShortId": revision[:8]}},
+            }).encode())
+        if parsed.path == "/api/v1/datasets/42/repo/tree":
+            q = urllib.parse.parse_qs(parsed.query)
+            root = q["Root"][0]
+            page = int(q["PageNumber"][0])
+            subset = [
+                f for f in files
+                if f["Path"] == root or f["Path"].startswith(root.rstrip("/") + "/")
+            ]
+            chunk = subset[(page - 1) * 100: page * 100]
+            return _FakeResponse(json.dumps({
+                "Code": 200, "Success": True,
+                "Data": {
+                    "Files": chunk, "Total": len(subset),
+                    "LatestCommitter": {"Id": revision, "ShortId": revision[:8]},
+                },
+            }).encode())
+        prefix = f"/datasets/luyanaa/Data/resolve/{revision}/"
+        if parsed.path.startswith(prefix):
+            rel = urllib.parse.unquote(parsed.path[len(prefix):])
+            if rel in ("catalog/SEALED.json", "corpus/SEALED.json"):
+                if extra_seal is None:
+                    raise urllib.error.HTTPError(url, 404, "not found", {}, None)
+                return _FakeResponse(json.dumps(extra_seal).encode())
+            fp = mirror / rel
+            if not fp.is_file():
+                raise urllib.error.HTTPError(url, 404, "not found", {}, None)
+            data = fp.read_bytes()
+            headers = req.headers or {}
+            range_hdr = headers.get("Range") or headers.get("range")
+            if range_hdr and range_hdr.startswith("bytes="):
+                start = int(range_hdr.split("=", 1)[1].split("-", 1)[0])
+                return _FakeResponse(data[start:], status=206)
+            return _FakeResponse(data)
+        if "/resolve/" in parsed.path:
+            raise urllib.error.HTTPError(url, 404, "not found at unpinned revision", {}, None)
+        raise AssertionError(f"unexpected URL {url}")
+
+    return fake_urlopen, calls
+
+
+def test_remote_http_business_codes_and_data_null_rejected(tmp_path, monkeypatch):
+    mirror = tmp_path / "m"
+    _write_dataset(mirror, "nmt")
+    rev = "c" * 40
+
+    # 1) HTTP 200 with business failure Code=429 is retried, never parsed as tree data.
+    attempts = {"n": 0}
+
+    def rate_limit_hook(url, parsed, req):
+        if parsed.path == "/api/v1/datasets/42/repo/tree":
+            attempts["n"] += 1
+            return _FakeResponse(json.dumps({
+                "Code": 429, "Success": False, "Message": "Too many requests", "Data": None,
+            }).encode())
+        return None
+
+    fake, _ = _make_remote_fake(mirror, rev, hooks=rate_limit_hook)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+    cat = ShardCatalog({
+        "repo_id": "luyanaa/Data", "include_datasets": ["nmt"],
+        "download": {"retries": 2, "backoff_base_seconds": 0},
+    }, tmp_path / "c1")
+    with pytest.raises(RetryableCatalogError):
+        cat.poll()
+    assert attempts["n"] == 3  # 1 initial + 2 retries
+
+    # 2) Data: null even with a SEALED.json present must never become sealed empty EOF.
+    fake2, _ = _make_remote_fake(
+        mirror, rev,
+        extra_seal={"sealed": True, "sequence": "s1", "revision": rev},
+        hooks=lambda url, parsed, req: (
+            _FakeResponse(json.dumps({"Code": 200, "Success": True, "Data": None}).encode())
+            if parsed.path == "/api/v1/datasets/42/repo/tree" else None
+        ),
+    )
+    monkeypatch.setattr(urllib.request, "urlopen", fake2)
+    cat2 = ShardCatalog({
+        "repo_id": "luyanaa/Data", "include_datasets": ["nmt"],
+        "download": {"retries": 0},
+    }, tmp_path / "c2")
+    with pytest.raises(RetryableCatalogError):
+        cat2.poll()
+
+    # Producer must convert that into retry_wait (not failed, not finished).
+    monkeypatch.setattr(urllib.request, "urlopen", fake2)
+    stream_cfg = _growing_config(mirror, tmp_path / "pc", tmp_path / "ps")["stream"]
+    stream_cfg["growing"]["retry_initial_seconds"] = 0.01
+    src = {
+        "kind": "modelscope_shards", "repo_id": "luyanaa/Data",
+        "include_datasets": ["nmt"],
+        "discovery": {"mode": "follow", "branch": "master"},
+        "download": {"retries": 0},
+    }
+    with GrowingProducer({"stream": stream_cfg, "sources": [src]}) as prod:
+        status = prod.poll_once(force=True)
+        assert status["state"] == "retry_wait"
+        assert status["finished"] is False
+        saved = json.loads((prod.cache_dir / "producer_status.json").read_text())
+        assert saved["sealed"] is False and saved["finished"] is False and "error" not in saved
+
+    # 3) Non-retryable business code (400) fails fast without inner retry storm.
+    calls = {"n": 0}
+
+    def bad_req_hook(url, parsed, req):
+        if parsed.path == "/api/v1/datasets/42/repo/tree":
+            calls["n"] += 1
+            return _FakeResponse(json.dumps({
+                "Code": 40001, "Success": False, "Message": "invalid repository", "Data": None,
+            }).encode())
+        return None
+
+    fake3, _ = _make_remote_fake(mirror, rev, hooks=bad_req_hook)
+    monkeypatch.setattr(urllib.request, "urlopen", fake3)
+    cat3 = ShardCatalog({
+        "repo_id": "luyanaa/Data",
+        "download": {"retries": 5, "backoff_base_seconds": 0},
+    }, tmp_path / "c3")
+    with pytest.raises(CatalogError):
+        cat3.poll()
+    assert calls["n"] == 1
+
+
+def test_sealed_http_failure_does_not_silently_continue(tmp_path, monkeypatch):
+    mirror = tmp_path / "m"
+    _write_dataset(mirror, "nmt")
+    rev = "d" * 40
+
+    def seal_503(url, parsed, req):
+        if parsed.path.endswith("/resolve/" + rev + "/catalog/SEALED.json"):
+            raise urllib.error.HTTPError(url, 503, "Service Unavailable", {}, None)
+        return None
+
+    fake, _ = _make_remote_fake(mirror, rev, hooks=seal_503)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+    cat = ShardCatalog({
+        "repo_id": "luyanaa/Data", "download": {"retries": 0},
+    }, tmp_path / "c")
+    with pytest.raises(RetryableCatalogError):
+        cat.poll()
+
+
+def test_explicit_branch_and_sealed_revision_pin_git_commit(tmp_path, monkeypatch):
+    mirror = tmp_path / "m"
+    root = _write_dataset(mirror, "nmt")
+    rev = "e" * 40
+    local_meta_hash = "f" * 64  # what seal_mirror writes into SEALED.json (not a git commit)
+
+    fake, _ = _make_remote_fake(
+        mirror, rev,
+        extra_seal={"sealed": True, "sequence": "seq-seal", "revision": local_meta_hash},
+    )
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+    cat = ShardCatalog({
+        "repo_id": "luyanaa/Data",
+        "revision": "master",  # mutable branch explicitly configured
+        "include_datasets": ["nmt"],
+        "download": {"retries": 0},
+    }, tmp_path / "c")
+    result = cat.poll()
+    assert result["sealed"] is True
+    assert result["sequence"] == "seq-seal"
+    assert result["revision"] == rev
+    assert result["seal_revision"] == local_meta_hash
+    for desc in result["batches"]:
+        assert desc["revision"] == rev
+
+    # Force metadata fetch over HTTP (bypass poll's in-memory cache).
+    cat._remote_meta_cache.clear()
+    loaded = cat.metadata(result["batches"][0])
+    assert loaded["index"]
+    row = loaded["index"][0]
+    dest = tmp_path / "payload.bin"
+    cat.fetch(result["batches"][0], row["shard_relpath"], dest, row["size_bytes"], row["payload_sha256"])
+    assert dest.read_bytes() == (root / row["shard_relpath"]).read_bytes()
+
+
+def test_growing_shard_503_retry_wait_then_admitted_without_quarantine(tmp_path, monkeypatch):
+    mirror = tmp_path / "m"
+    _write_dataset(mirror, "nmt", train_subjects=("t1",), val_subjects=("v1",))
+    rev = "a" * 40
+    fail_shard = {"on": True}
+
+    def shard_503(url, parsed, req):
+        if not parsed.path.startswith(f"/datasets/luyanaa/Data/resolve/{rev}/"):
+            return None
+        rel = urllib.parse.unquote(parsed.path.split(f"/resolve/{rev}/", 1)[1])
+        if fail_shard["on"] and rel.endswith(".bin"):
+            raise urllib.error.HTTPError(url, 503, "Service Unavailable", {}, None)
+        return None
+
+    fake, _ = _make_remote_fake(mirror, rev, hooks=shard_503)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+    cfg = _growing_config(mirror, tmp_path / "cache", tmp_path / "staging", retry_initial_seconds=0.03)
+    src = dict(cfg["sources"][0])
+    src.pop("mirror_dir", None)
+    src["include_datasets"] = ["nmt"]
+    src["download"] = {"resume": True, "retries": 0, "backoff_base_seconds": 0}
+
+    with GrowingProducer({"stream": cfg["stream"], "sources": [src]}) as prod:
+        s1 = prod.poll_once(force=True)
+        assert s1["finished"] is False
+        assert s1["state"] == "retry_wait"
+        assert s1["quarantined"] == []
+        statuses = [
+            r[0] for r in prod.cache.db.execute(
+                "SELECT status FROM growing_batches WHERE status != 'skipped'"
+            ).fetchall()
+        ]
+        assert statuses and set(statuses) == {"retry_wait"}
+        assert s1["admitted"] == []
+        assert not prod.quarantine_path.exists()
+        assert "error" not in json.loads((prod.cache_dir / "producer_status.json").read_text())
+        assert "error" not in json.loads(prod.state_path.read_text())
+        # Staging preserved for resume (manifests/payloads kept).
+        staged_files = [p for p in prod.staging_dir.rglob("*") if p.is_file()]
+        assert staged_files
+
+        time.sleep(0.05)
+        fail_shard["on"] = False
+        s2 = prod.poll_once(force=True)
+        assert len(s2["admitted"]) == 1
+        assert s2["quarantined"] == []
+        rows = prod.cache.db.execute(
+            "SELECT status, next_retry_at FROM growing_batches WHERE status != 'skipped'"
+        ).fetchall()
+        assert rows and all(r[0] == "admitted" and r[1] is None for r in rows)
+        assert not prod.quarantine_path.exists()
+        assert "error" not in json.loads(prod.state_path.read_text())
+        assert "last_error" not in json.loads(prod.state_path.read_text())
+
+
+def test_growing_poll_network_errors_backoff_and_run_daemon_survives(tmp_path, monkeypatch):
+    mirror = tmp_path / "m"
+    _write_dataset(mirror, "nmt", train_subjects=("t1",), val_subjects=("v1",))
+    seal_mirror(mirror, "c")
+    cfg = _growing_config(
+        mirror, tmp_path / "cache", tmp_path / "staging",
+        retry_initial_seconds=0.02, poll_seconds=0.02,
+    )
+    cfg["stream"]["poll_seconds"] = 0.02
+    errors = []
+    real_poll = ShardCatalog.poll
+    calls = {"n": 0}
+
+    def flaky_poll(self):
+        if self.local:
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise RetryableCatalogError("simulated HTTP 429 / connection reset")
+        return real_poll(self)
+
+    monkeypatch.setattr(ShardCatalog, "poll", flaky_poll)
+    state_paths = {}
+
+    def target():
+        prod = GrowingProducer(cfg)
+        state_paths["state"] = prod.state_path
+        state_paths["status"] = prod.cache_dir / "producer_status.json"
+        try:
+            prod.run()
+        except BaseException as exc:  # pragma: no cover - failure diagnostics
+            errors.append(exc)
+        finally:
+            prod.close()
+
+    t = threading.Thread(target=target)
+    t.start()
+    t.join(timeout=15.0)
+    assert not t.is_alive(), "producer daemon died or hung on transient poll errors"
+    assert not errors, errors
+    assert calls["n"] >= 3
+    saved_state = json.loads(state_paths["state"].read_text())
+    saved_status = json.loads(state_paths["status"].read_text())
+    assert saved_state["finished"] is True
+    assert "error" not in saved_state and "last_error" not in saved_state
+    assert saved_status["state"] == "finished" and saved_status["finished"] is True
+    assert "error" not in saved_status
+
+
+@pytest.mark.parametrize(
+    "pressure_exc",
+    [
+        CachePressureError("simulated quota exhausted"),
+        OSError(errno.ENOSPC, "No space left on device"),
+    ],
+    ids=["cache_pressure", "enospc"],
+)
+def test_growing_backpressure_keeps_staging_and_recovers(tmp_path, monkeypatch, pressure_exc):
+    mirror = tmp_path / "m"
+    _write_dataset(mirror, "nmt", train_subjects=("t1",), val_subjects=("v1",))
+    cfg = _growing_config(
+        mirror, tmp_path / "cache", tmp_path / "staging",
+        retry_initial_seconds=0.02, backpressure_poll_seconds=0.02,
+    )
+    cfg["stream"]["backpressure_poll_seconds"] = 0.02
+    real_admit = ShardCache.admit
+    calls = {"n": 0}
+
+    def flaky_admit(self, row, payload_src, manifest_src):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise pressure_exc
+        return real_admit(self, row, payload_src, manifest_src)
+
+    monkeypatch.setattr(ShardCache, "admit", flaky_admit)
+    with GrowingProducer(cfg) as prod:
+        s1 = prod.poll_once(force=True)
+        assert s1["finished"] is False
+        assert s1["state"] == "backpressure"
+        assert s1["quarantined"] == []
+        rows = prod.cache.db.execute(
+            "SELECT status, retry_kind FROM growing_batches"
+        ).fetchall()
+        assert rows and all(r[0] == "retry_wait" and r[1] == "pressure" for r in rows)
+        assert not prod.quarantine_path.exists()
+        stage_files_before = [p for p in prod.staging_dir.rglob("*") if p.is_file()]
+        assert stage_files_before  # staging kept on pressure
+
+        time.sleep(0.04)
+        s2 = prod.poll_once(force=True)
+        assert len(s2["admitted"]) == 1
+        assert prod.cache.db.execute(
+            "SELECT COUNT(*) FROM growing_batches WHERE status = 'admitted'"
+        ).fetchone()[0] == 1
+        # Staging cleaned only after success.
+        stage_files_after = [p for p in prod.staging_dir.rglob("*") if p.is_file()]
+        assert stage_files_after == []
+
+
+def test_growing_admission_atomic_rollback_and_restart_reconcile(tmp_path, monkeypatch):
+    mirror = tmp_path / "m"
+    _write_dataset(mirror, "ds1", train_subjects=("t1",), val_subjects=("v1",))
+    cache_dir, staging = tmp_path / "cache", tmp_path / "staging"
+    cfg = _growing_config(
+        mirror, cache_dir, staging, retry_initial_seconds=0.01,
+    )
+
+    # 1) Fault after register_metadata but before growing_batches insert inside
+    #    the outer transaction: both must roll back; retry lands cleanly once.
+    prod = GrowingProducer(cfg)
+    real_reg = prod.cache.register_metadata
+    injected = {"once": True}
+
+    def crashing_reg(*args, **kwargs):
+        result = real_reg(*args, **kwargs)
+        gen = args[0] if args else kwargs.get("generation")
+        if injected["once"] and int(gen) >= 0:
+            injected["once"] = False
+            raise RuntimeError("simulated power loss inside admission transaction")
+        return result
+
+    monkeypatch.setattr(prod.cache, "register_metadata", crashing_reg)
+    s1 = prod.poll_once(force=True)
+    assert s1["finished"] is False
+    assert prod.cache.db.execute(
+        "SELECT COUNT(*) FROM metadata WHERE generation >= 0"
+    ).fetchone()[0] == 0  # metadata rolled back with ledger row!
+    assert prod.cache.db.execute(
+        "SELECT COUNT(*) FROM growing_batches WHERE status = 'admitted'"
+    ).fetchone()[0] == 0
+    assert prod.cache.db.execute(
+        "SELECT status FROM growing_batches"
+    ).fetchone()[0] == "retry_wait"
+    monkeypatch.setattr(prod.cache, "register_metadata", real_reg)
+    time.sleep(0.03)
+    s2 = prod.poll_once(force=True)
+    assert len(s2["admitted"]) == 1
+    assert s2["admitted"][0]["generation"] == 0
+    assert prod.cache.db.execute(
+        "SELECT generation FROM growing_batches WHERE status = 'admitted'"
+    ).fetchone()[0] == 0
+    prod.close()
+
+    # 2) Simulate historical pre-fix crash: metadata committed for gen>=0 while
+    #    growing_batches row was deleted before crash.  Reopen must backfill and
+    #    never re-admit the same recording_ids into another generation.
+    db = __import__("sqlite3").connect(str(cache_dir / "cache_state.db"))
+    meta_gens_before = [
+        r[0] for r in db.execute("SELECT generation FROM metadata WHERE generation >= 0 ORDER BY 1")
+    ]
+    db.execute("DELETE FROM growing_batches WHERE status = 'admitted'")
+    db.commit()
+    db.close()
+
+    prod2 = GrowingProducer(cfg)
+    try:
+        backfilled = prod2.cache.db.execute(
+            "SELECT COUNT(*) FROM growing_batches WHERE status = 'admitted'"
+        ).fetchone()[0]
+        assert backfilled == len(meta_gens_before)
+        s3 = prod2.poll_once(force=True)
+        assert s3["admitted"] == []  # nothing re-admitted
+        all_rec_ids = []
+        for (recs_json,) in prod2.cache.db.execute(
+            "SELECT recordings_json FROM metadata WHERE generation >= -1"
+        ).fetchall():
+            all_rec_ids.extend(int(r["recording_id"]) for r in json.loads(recs_json))
+        assert len(all_rec_ids) == len(set(all_rec_ids))
+
+        # 3) generation >= 0 metadata is immutable: overwrite refused.
+        row = prod2.cache.db.execute(
+            "SELECT recordings_json, subjects_json, config_json, shards_json FROM metadata "
+            "WHERE generation >= 0 LIMIT 1"
+        ).fetchone()
+        with pytest.raises(InfraError, match="already registered"):
+            prod2.cache.register_metadata(
+                0, json.loads(row[0]), json.loads(row[1]), json.loads(row[2]),
+                shard_relpaths=json.loads(row[3]) if row[3] else None,
+            )
+    finally:
+        prod2.close()
+
+    # Closing producer stops publisher thread promptly.
+    assert prod2._publisher_thread is not None and not prod2._publisher_thread.is_alive()
+
+
+def test_growing_heartbeats_continue_during_slow_blocking_download(tmp_path, monkeypatch):
+    mirror = tmp_path / "m"
+    _write_dataset(mirror, "nmt", train_subjects=("t1",), val_subjects=("v1",))
+    cfg = _growing_config(mirror, tmp_path / "cache", tmp_path / "staging")
+    cfg["stream"]["heartbeat_interval_seconds"] = 0.05
+    real_fetch = ShardCatalog.fetch
+    observed = {}
+
+    def slow_fetch(self, batch, relpath, dest, size, sha256):
+        if str(relpath).endswith(".bin") and not observed:
+            initial = json.loads((Path(cfg["stream"]["cache_dir"]) / "producer_status.json").read_text())
+            observed["initial_hb"] = initial["heartbeat_at"]
+            observed["instance"] = initial.get("producer_instance_id")
+            time.sleep(0.35)  # main thread blocked well past several intervals
+            during = json.loads((Path(cfg["stream"]["cache_dir"]) / "producer_status.json").read_text())
+            observed["during_hb"] = during["heartbeat_at"]
+            observed["during_seq"] = during["status_sequence"]
+            observed["initial_seq"] = initial["status_sequence"]
+        return real_fetch(self, batch, relpath, dest, size, sha256)
+
+    monkeypatch.setattr(ShardCatalog, "fetch", slow_fetch)
+    with GrowingProducer(cfg) as prod:
+        prod.poll_once(force=True)
+        assert observed["during_hb"] > observed["initial_hb"] + 0.1
+        assert observed["during_seq"] > observed["initial_seq"]
+        assert observed["instance"]  # instance id present
+

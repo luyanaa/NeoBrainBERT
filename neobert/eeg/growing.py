@@ -9,6 +9,7 @@ recording/window identities into the cache-global id space, and never calls
 from __future__ import annotations
 
 from dataclasses import asdict
+import errno
 import hashlib
 import json
 import logging
@@ -16,21 +17,50 @@ import os
 from pathlib import Path
 import re
 import shutil
+import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+import uuid
 
-from .cache import InfraError, VAL_METADATA_GENERATION, preprocess_fingerprint
+from .cache import CachePressureError, InfraError, VAL_METADATA_GENERATION, preprocess_fingerprint
 from .ingest import _get
 from .producer import Producer, ProducerError
 from .shards import IdAllocator, _read_table, _write_table, _sha256_file
+from .stream_config import resolve_growing_config
 
 log = logging.getLogger("neobert.eeg.growing")
 
-__all__ = ["GrowingProducer", "QuarantineError"]
+__all__ = ["GrowingProducer", "QuarantineError", "TransientBatchError"]
+
+# Statuses that permanently resolve a batch key (never retried).
+_TERMINAL_BATCH_STATUSES = frozenset({"admitted", "quarantined", "skipped"})
 
 
 class QuarantineError(ValueError):
-    """A batch/dataset is incomplete or invalid; log it and continue others."""
+    """Deterministic data/contract violation: quarantine and never retry."""
+
+
+class TransientBatchError(RuntimeError):
+    """Retryable batch fetch/IO failure: back off and retry, keep staging."""
+
+
+def _atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
+    """Write JSON via a unique temp file + atomic os.replace in the same dir."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=path.name + ".", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(dict(data), handle, indent=2, sort_keys=True, default=str)
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
 
 def _safe_part(value: Any, default: str = "batch") -> str:
@@ -57,6 +87,9 @@ class GrowingProducer(Producer):
     """Poll a shard catalog and incrementally admit complete batches."""
 
     def __init__(self, config: Mapping[str, Any], **kwargs: Any) -> None:
+        self._closed = False
+        self._publisher_stop = threading.Event()
+        self._publisher_thread: Optional[threading.Thread] = None
         super().__init__(config, **kwargs)
         try:
             self._init_growing()
@@ -68,7 +101,8 @@ class GrowingProducer(Producer):
     # setup / state
 
     def _init_growing(self) -> None:
-        growing = dict(_get(self.stream_cfg, "growing", {}) or {})
+        resolved_growing = resolve_growing_config(self.stream_cfg)
+        growing = dict(resolved_growing or {})
         self.growing_cfg = growing
         self.campaign = str(growing.get("campaign", "growing"))
         self.validation_datasets = {
@@ -84,7 +118,15 @@ class GrowingProducer(Producer):
             or 10.0
         )
         self.heartbeat_interval_seconds = float(
-            _get(self.stream_cfg, "heartbeat_interval_seconds", 15.0)
+            growing.get("heartbeat_interval_seconds")
+            or _get(self.stream_cfg, "heartbeat_interval_seconds", 15.0)
+        )
+        self.retry_initial_seconds = max(
+            0.0, float(growing.get("retry_initial_seconds", 10.0))
+        )
+        self.retry_max_seconds = max(
+            self.retry_initial_seconds,
+            float(growing.get("retry_max_seconds", 300.0)),
         )
         self.approvals = self._normalize_approvals(growing.get("approvals"))
         self._preprocess_fp = preprocess_fingerprint(asdict(self.preprocess))
@@ -97,8 +139,15 @@ class GrowingProducer(Producer):
         ]
         self._allocator = None
         self._last_progress_at = time.time()
+        self._bytes_downloaded = 0
         self._started_at = time.monotonic()
+        self._started_at_wall = time.time()
         self._last_status: Dict[str, Any] = {}
+        self._status_lock = threading.RLock()
+        self._progress_lock = threading.Lock()
+        self._instance_id = uuid.uuid4().hex
+        self._status_seq = 0
+        self._consecutive_poll_failures = 0
         self._force_once = False
         self._sealed_seen = False
         self._replay_lines: Optional[List[Dict[str, Any]]] = None
@@ -115,6 +164,16 @@ class GrowingProducer(Producer):
                  updated_at REAL NOT NULL, plan_json TEXT
                )"""
         )
+        gb_cols = {
+            row[1] for row in self.cache.db.execute("PRAGMA table_info(growing_batches)")
+        }
+        for col, ddl in (
+            ("retry_count", "ALTER TABLE growing_batches ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0"),
+            ("next_retry_at", "ALTER TABLE growing_batches ADD COLUMN next_retry_at REAL"),
+            ("retry_kind", "ALTER TABLE growing_batches ADD COLUMN retry_kind TEXT"),
+        ):
+            if col not in gb_cols:
+                self.cache.db.execute(ddl)
         self.cache.db.commit()
         self._metrics: Dict[str, Any] = {
             key: 0
@@ -132,7 +191,13 @@ class GrowingProducer(Producer):
         self._normalize_state()
         self._load_metrics()
         self._resolve_replay_ledger(growing)
+        # Fresh process: never inherit a stale terminal-looking error/finished
+        # from a previous run.  Publish immediately before the first long fetch.
+        self._state.pop("error", None)
+        self._state["finished"] = False
+        self._save_state()
         self._write_status("starting", finished=False)
+        self._start_publisher()
 
     def _source_poll_seconds(self) -> Optional[float]:
         for spec in self._specs:
@@ -296,6 +361,59 @@ class GrowingProducer(Producer):
             window_uid=int(state.get("next_window_uid", 0)),
         )
         state["next_recording_id"], state["next_window_uid"] = self._allocator.snapshot()
+        self._reconcile_committed_batch_rows()
+
+    def _reconcile_committed_batch_rows(self) -> None:
+        """Backfill ledger rows for metadata committed before a legacy crash.
+
+        Historical versions committed ``metadata`` and ``growing_batches`` in
+        separate transactions.  ``metadata`` carries ``batch_key`` so any such
+        half-committed generation is marked ``admitted`` (never re-admitted
+        into a new generation with the same recording_ids).
+        """
+        rows = self.cache.db.execute(
+            "SELECT generation, config_json FROM metadata WHERE generation >= 0"
+        ).fetchall()
+        backfilled = 0
+        with self.cache.transaction():
+            for gen, config_json in rows:
+                try:
+                    cfg = json.loads(config_json or "{}")
+                except ValueError:
+                    continue
+                batch_key = cfg.get("batch_key")
+                if not batch_key:
+                    continue
+                existing = self.cache.db.execute(
+                    "SELECT status FROM growing_batches WHERE batch_key = ?",
+                    (str(batch_key),),
+                ).fetchone()
+                if existing is not None and existing[0] == "admitted":
+                    continue
+                split_raw = str(cfg.get("split") or "train").lower()
+                split_name = "val" if split_raw in ("val", "validation", "1") else "train"
+                plan = {
+                    "event": "batch_plan", "version": 1, "reconciled": True,
+                    "batch_key": str(batch_key), "status": "admitted",
+                    "generation": int(gen), "split": split_name,
+                    "dataset": cfg.get("dataset"), "batch_id": cfg.get("batch_id"),
+                }
+                self.cache.db.execute(
+                    """INSERT OR REPLACE INTO growing_batches
+                         (batch_key, source, dataset, batch_id, revision, meta_sha256,
+                          split, generation, status, reason, updated_at, plan_json,
+                          retry_count, next_retry_at, retry_kind)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'admitted', NULL, ?, ?, 0, NULL, NULL)""",
+                    (
+                        str(batch_key), str(cfg.get("source") or ""), str(cfg.get("dataset") or ""),
+                        str(cfg.get("batch_id") or ""), str(cfg.get("catalog_revision") or ""),
+                        str(cfg.get("meta_sha256") or ""), split_name, int(gen),
+                        time.time(), json.dumps(plan, sort_keys=True),
+                    ),
+                )
+                backfilled += 1
+        if backfilled:
+            log.warning("startup reconciliation backfilled %d admitted batch ledger rows", backfilled)
 
     def _load_metrics(self) -> None:
         saved = self._state.get("growing_metrics")
@@ -307,11 +425,20 @@ class GrowingProducer(Producer):
             self._state.get("last_progress_at") or time.time()
         )
 
+    def _mark_progress(self, nbytes: int = 0) -> None:
+        with self._progress_lock:
+            now = time.time()
+            self._last_progress_at = now
+            if nbytes:
+                self._bytes_downloaded += int(nbytes)
+
     def _save_state(self) -> None:
         state = self._state
+        with self._progress_lock:
+            last_progress = self._last_progress_at
         state.update(
             heartbeat_at=time.time(),
-            last_progress_at=self._last_progress_at,
+            last_progress_at=last_progress,
             growing_metrics=dict(self._metrics),
             growing_campaign=self.campaign,
         )
@@ -319,9 +446,10 @@ class GrowingProducer(Producer):
         self._save_state_file(state)
 
     def _save_state_file(self, state: Mapping[str, Any]) -> None:
-        tmp = self.state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(dict(state), indent=2, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, self.state_path)
+        try:
+            _atomic_write_json(self.state_path, state)
+        except OSError as exc:
+            log.warning("could not persist %s: %s", self.state_path, exc)
 
     # ------------------------------------------------------------------
     # status / metrics
@@ -343,32 +471,109 @@ class GrowingProducer(Producer):
         finished: bool = False,
         error: Optional[str] = None,
         pending_count: int = 0,
+        last_error: Optional[str] = None,
     ) -> Dict[str, Any]:
-        now = time.time()
-        self._update_rates()
-        payload: Dict[str, Any] = {
-            "state": state_name,
-            "finished": bool(finished),
-            "heartbeat_at": now,
-            "last_progress_at": self._last_progress_at,
-            "finished": bool(finished),
-            "campaign": self.campaign,
-            "mode": "replay" if self._replay_mode else "growing",
-            "sealed": bool(self._sealed_seen),
-            "pending": int(pending_count),
-            "generation": int(self._state.get("next_generation", 0)),
-            "consumer_generation": int(self.cache.current_generation),
-            "validation_fixed": bool(self._state.get("val_done")),
-            "metrics": dict(self._metrics),
-        }
-        payload.update(dict(self._metrics))
-        if error:
-            payload["error"] = error
-        self._last_status = payload
-        tmp = self.status_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, self.status_path)
-        return payload
+        with self._status_lock:
+            now = time.time()
+            self._update_rates()
+            with self._progress_lock:
+                last_progress = self._last_progress_at
+                downloaded = self._bytes_downloaded
+            self._status_seq += 1
+            metrics = dict(self._metrics)
+            payload: Dict[str, Any] = {
+                "schema_version": 1,
+                "producer_instance_id": self._instance_id,
+                "pid": os.getpid(),
+                "started_at": self._started_at_wall,
+                "status_sequence": self._status_seq,
+                "state": state_name,
+                "finished": bool(finished),
+                "heartbeat_at": now,
+                "last_progress_at": last_progress,
+                "bytes_downloaded": downloaded,
+                "campaign": self.campaign,
+                "mode": "replay" if self._replay_mode else "growing",
+                "sealed": bool(self._sealed_seen),
+                "pending": int(pending_count),
+                "generation": int(self._state.get("next_generation", 0)),
+                "consumer_generation": int(self.cache.current_generation),
+                "validation_fixed": bool(self._state.get("val_done")),
+                "metrics": metrics,
+            }
+            for k, v in metrics.items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    payload[k] = v
+            if error:
+                payload["error"] = error
+                payload["fatal_error"] = error
+            if last_error:
+                payload["last_error"] = last_error
+            self._last_status = dict(payload)
+            try:
+                _atomic_write_json(self.status_path, payload)
+            except OSError as exc:
+                # Status reporting must never crash the producer (e.g. ENOSPC).
+                log.warning("could not write %s: %s", self.status_path, exc)
+            return dict(payload)
+
+    def _start_publisher(self) -> None:
+        interval = max(0.05, float(self.heartbeat_interval_seconds))
+        self._publisher_stop.clear()
+        thread = threading.Thread(
+            target=self._publish_loop,
+            args=(interval,),
+            name="growing-producer-heartbeat",
+            daemon=True,
+        )
+        self._publisher_thread = thread
+        thread.start()
+
+    def _publish_loop(self, interval: float) -> None:
+        """Independent liveness thread: never queries SQLite or blocks on IO locks."""
+        while not self._publisher_stop.wait(interval):
+            try:
+                self._publish_once()
+            except Exception as exc:  # pragma: no cover - defensive thread guard
+                log.debug("heartbeat publish failed: %s", exc)
+
+    def _publish_once(self) -> None:
+        with self._status_lock:
+            payload = dict(self._last_status or {})
+            if not payload:
+                payload = {"state": "starting", "finished": False}
+            self._status_seq += 1
+            metrics = dict(self._metrics)
+            payload["metrics"] = metrics
+            for k, v in metrics.items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    payload[k] = v
+            payload["heartbeat_at"] = time.time()
+            payload["status_sequence"] = self._status_seq
+            payload["producer_instance_id"] = self._instance_id
+            payload["pid"] = os.getpid()
+            payload["started_at"] = self._started_at_wall
+            payload["finished"] = bool(payload.get("finished"))
+            with self._progress_lock:
+                payload["last_progress_at"] = self._last_progress_at
+                payload["bytes_downloaded"] = self._bytes_downloaded
+            _atomic_write_json(self.status_path, payload)
+
+    def close(self) -> None:
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        stop = getattr(self, "_publisher_stop", None)
+        if stop is not None:
+            stop.set()
+        thread = getattr(self, "_publisher_thread", None)
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=5.0)
+        super().close()
 
     # ------------------------------------------------------------------
     # catalog / ledger helpers
@@ -380,6 +585,7 @@ class GrowingProducer(Producer):
 
             spec = next(spec for sid, spec in self._sources if sid == source_id)
             catalog = ShardCatalog(dict(spec), self.cache_dir)
+            catalog.on_progress = self._on_catalog_progress
             self._catalogs[source_id] = catalog
         return catalog
 
@@ -408,13 +614,30 @@ class GrowingProducer(Producer):
             return "train"
         return ""
 
+    def _on_catalog_progress(self, nbytes: int) -> None:
+        self._mark_progress(nbytes)
+
     def _db_status(self, key: str) -> Optional[str]:
         row = self.cache.db.execute(
             "SELECT status FROM growing_batches WHERE batch_key = ?", (key,)
         ).fetchone()
         return row[0] if row else None
 
-    def _record_batch(
+    @staticmethod
+    def _is_terminal_status(status: Optional[str]) -> bool:
+        return status in _TERMINAL_BATCH_STATUSES
+
+    def _retry_row(self, key: str) -> Optional[Tuple[str, int, Optional[float], Optional[str]]]:
+        row = self.cache.db.execute(
+            "SELECT status, retry_count, next_retry_at, retry_kind FROM growing_batches "
+            "WHERE batch_key = ?",
+            (key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return str(row[0]), int(row[1] or 0), row[2], row[3]
+
+    def _insert_batch_row(
         self,
         key: str,
         source_id: str,
@@ -425,7 +648,13 @@ class GrowingProducer(Producer):
         reason: Optional[str],
         split: Optional[str],
         generation: Optional[int],
-    ) -> None:
+        retry_kind: Optional[str] = None,
+    ) -> Tuple[Dict[str, Any], Optional[str]]:
+        """SQL insert/upsert into growing_batches; safe inside outer transaction.
+
+        Side effects (metrics, quarantine file, JSONL ledger) are intentionally
+        NOT emitted here so callers can commit DB state atomically first.
+        """
         plan = {
             "event": "batch_plan",
             "version": 1,
@@ -442,20 +671,55 @@ class GrowingProducer(Producer):
             "split": split,
             "generation": generation,
         }
-        with self.cache.db:
-            self.cache.db.execute(
-                """INSERT OR REPLACE INTO growing_batches
-                     (batch_key, source, dataset, batch_id, revision, meta_sha256,
-                      split, generation, status, reason, updated_at, plan_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    key, source_id, dataset, batch_id,
-                    str(desc.get("revision", "")),
-                    str(desc.get("meta_sha256") or desc.get("meta_hash") or ""),
-                    split, generation, status, reason, time.time(),
-                    json.dumps(plan, sort_keys=True),
-                ),
+        prior_row = self.cache.db.execute(
+            "SELECT retry_count FROM growing_batches WHERE batch_key = ?", (key,)
+        ).fetchone()
+        prev_retries = int(prior_row[0]) if prior_row and prior_row[0] is not None else 0
+        if status == "retry_wait":
+            retry_count = prev_retries + 1
+            delay = min(
+                self.retry_max_seconds,
+                self.retry_initial_seconds * (2 ** min(prev_retries, 8)),
             )
+            next_retry_at: Optional[float] = time.time() + max(0.0, delay)
+            kind: Optional[str] = retry_kind or "network"
+        else:
+            retry_count = prev_retries
+            next_retry_at = None
+            kind = None
+        self.cache.db.execute(
+            """INSERT OR REPLACE INTO growing_batches
+                 (batch_key, source, dataset, batch_id, revision, meta_sha256,
+                  split, generation, status, reason, updated_at, plan_json,
+                  retry_count, next_retry_at, retry_kind)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                key, source_id, dataset, batch_id,
+                str(desc.get("revision", "")),
+                str(desc.get("meta_sha256") or desc.get("meta_hash") or ""),
+                split, generation, status, reason, time.time(),
+                json.dumps(plan, sort_keys=True, default=str),
+                retry_count, next_retry_at, kind,
+            ),
+        )
+        return plan, kind
+
+    def _record_batch_effects(
+        self,
+        key: str,
+        source_id: str,
+        dataset: str,
+        batch_id: str,
+        status: str,
+        reason: Optional[str],
+        plan: Mapping[str, Any],
+    ) -> None:
+        if status == "retry_wait":
+            log.info(
+                "batch %s/%s deferred for retry: %s",
+                dataset, batch_id, reason,
+            )
+            return
         if status == "quarantined":
             self._metrics["quarantined"] += 1
             line = {
@@ -468,7 +732,7 @@ class GrowingProducer(Producer):
                 "reason": reason,
             }
             with self.quarantine_path.open("a", encoding="utf-8") as handle:
-                handle.write(json.dumps(line, sort_keys=True) + "\n")
+                handle.write(json.dumps(line, sort_keys=True, default=str) + "\n")
             log.warning("quarantined batch %s/%s: %s", dataset, batch_id, reason)
         elif status == "skipped":
             self._metrics["skipped"] += 1
@@ -476,6 +740,28 @@ class GrowingProducer(Producer):
         elif status == "admitted":
             self._metrics["admitted_batches"] += 1
         self._append_ledger(plan)
+
+    def _record_batch(
+        self,
+        key: str,
+        source_id: str,
+        desc: Mapping[str, Any],
+        dataset: str,
+        batch_id: str,
+        status: str,
+        reason: Optional[str],
+        split: Optional[str],
+        generation: Optional[int],
+        retry_kind: Optional[str] = None,
+    ) -> None:
+        with self.cache.transaction():
+            plan, _kind = self._insert_batch_row(
+                key, source_id, desc, dataset, batch_id, status, reason, split,
+                generation, retry_kind=retry_kind,
+            )
+        self._record_batch_effects(
+            key, source_id, dataset, batch_id, status, reason, plan
+        )
 
     # ------------------------------------------------------------------
     # catalog fetch / id rewriting
@@ -498,7 +784,7 @@ class GrowingProducer(Producer):
             returned = catalog.fetch(batch, relpath, dest, size, sha256)
         except Exception as exc:
             if strict:
-                raise QuarantineError(
+                raise TransientBatchError(
                     f"fetch failed for {relpath}: {type(exc).__name__}: {exc}"
                 ) from exc
             log.debug("optional metadata fetch failed for %s: %s", relpath, exc)
@@ -508,10 +794,10 @@ class GrowingProducer(Producer):
             path = dest
         if not path.is_file():
             if strict:
-                raise QuarantineError(f"fetch produced no file for {relpath}")
+                raise TransientBatchError(f"fetch produced no file for {relpath}")
             return None
         if size is not None and path.stat().st_size != int(size):
-            exc = QuarantineError(
+            exc = TransientBatchError(
                 f"size mismatch for {relpath}: expected {size}, got {path.stat().st_size}"
             )
             if strict:
@@ -519,7 +805,7 @@ class GrowingProducer(Producer):
             log.warning("%s", exc)
             return None
         if sha256 and _sha256_file(path).lower() != str(sha256).lower():
-            exc = QuarantineError(f"sha256 mismatch for {relpath}")
+            exc = TransientBatchError(f"sha256 mismatch for {relpath}")
             if strict:
                 raise exc
             log.warning("%s", exc)
@@ -589,50 +875,28 @@ class GrowingProducer(Producer):
         ).fetchall()
         return {str(r[0]) for r in rows} | {str(r[1]) for r in rows}
 
-    def _choose_relpath(
-        self,
+    @staticmethod
+    def _batch_content_hash(selected: Sequence[Mapping[str, Any]]) -> str:
+        keys = sorted(
+            str(r.get("payload_sha256") or r.get("shard_relpath") or "") for r in selected
+        )
+        return hashlib.sha256(json.dumps(keys, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _deterministic_relpath(
         raw: str,
         *,
         dataset: str,
-        batch_token: str,
-        used: set,
-        existing: set,
+        batch_hash: str,
+        subdir: str,
+        seq: int,
     ) -> str:
+        """Content-scoped deterministic store path (retry hits same path)."""
         rel = _safe_rel(raw)
-        if rel.startswith("corpus/"):
-            cand = rel
-        else:
-            cand = f"corpus/{dataset}/{rel}"
-        if cand in used or cand in existing:
-            stripped = (
-                rel[len(f"corpus/{dataset}/"):]
-                if rel.startswith(f"corpus/{dataset}/")
-                else rel
-            )
-            base = f"corpus/{dataset}/{batch_token}/{stripped}"
-            cand = base
-            suffix = 2
-            while cand in used or cand in existing:
-                parent, name = os.path.split(base)
-                stem, ext = os.path.splitext(name)
-                cand = f"{parent}/{stem}_{suffix}{ext}"
-                suffix += 1
-        used.add(cand)
-        return cand
-
-    def _rollback_admitted(self, relpaths: Sequence[str]) -> None:
-        for rel in relpaths:
-            row = self.cache.db.execute(
-                "SELECT manifest_relpath FROM shards WHERE shard_relpath = ?", (rel,)
-            ).fetchone()
-            if row is None:
-                continue
-            (self.cache.store_dir / rel).unlink(missing_ok=True)
-            (self.cache.store_dir / row[0]).unlink(missing_ok=True)
-            self.cache.db.execute(
-                "UPDATE shards SET state='retired' WHERE shard_relpath = ?", (rel,)
-            )
-        self.cache.db.commit()
+        name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(rel).name) or "file"
+        digest = hashlib.sha256(rel.encode("utf-8")).hexdigest()[:8]
+        ds = _safe_part(dataset, "ds")
+        return f"corpus/{ds}/{batch_hash}/{subdir}/{seq:05d}_{digest}_{name}"
 
     def _subjects_from_metadata(self, generation: int) -> set:
         row = self.cache.db.execute(
@@ -672,7 +936,7 @@ class GrowingProducer(Producer):
             desc["split"] = desc_split
         key = self._batch_key(source_id, desc, dataset, batch_id)
         prior = self._db_status(key)
-        if prior is not None:
+        if self._is_terminal_status(prior):
             return {"status": "exists", "batch_key": key, "dataset": dataset, "batch_id": batch_id}
 
         # Immutable batch identity: the same (source,dataset,batch_id,split)
@@ -700,16 +964,21 @@ class GrowingProducer(Producer):
                 }
 
         def decide(status: str, reason: Optional[str] = None, split: Optional[str] = None,
-                   generation: Optional[int] = None) -> Dict[str, Any]:
+                   generation: Optional[int] = None, retry_kind: Optional[str] = None,
+                   **extra: Any) -> Dict[str, Any]:
             self._record_batch(
-                key, source_id, desc, dataset, batch_id, status, reason, split, generation
+                key, source_id, desc, dataset, batch_id, status, reason, split, generation,
+                retry_kind=retry_kind,
             )
-            self._last_progress_at = time.time()
-            return {
+            if status in _TERMINAL_BATCH_STATUSES:
+                self._mark_progress()
+            out: Dict[str, Any] = {
                 "status": status, "reason": reason, "batch_key": key,
                 "dataset": dataset, "batch_id": batch_id,
                 "split": split, "generation": generation,
             }
+            out.update(extra)
+            return out
 
         catalog = self._catalog_for(source_id)
         stage_dir = (
@@ -722,8 +991,8 @@ class GrowingProducer(Producer):
             try:
                 payload = catalog.metadata(desc)
             except Exception as exc:
-                raise QuarantineError(
-                    f"catalog metadata failed: {type(exc).__name__}: {exc}"
+                raise TransientBatchError(
+                    f"catalog metadata fetch failed: {type(exc).__name__}: {exc}"
                 ) from exc
             if not isinstance(payload, Mapping):
                 raise QuarantineError("catalog metadata returned non-mapping")
@@ -1022,9 +1291,7 @@ class GrowingProducer(Producer):
                         f"train batch contains subjects marked val in splits: {sorted(overlap)[:3]}"
                     )
 
-            batch_token = _safe_part(batch_id)
-            used_paths: set = set()
-            existing_paths = self._existing_relpaths()
+            batch_hash = self._batch_content_hash(selected)
             rewritten_dir = stage_dir / "rewritten"
             rewritten_dir.mkdir(parents=True, exist_ok=True)
             rows_to_admit: List[Tuple[Dict[str, Any], str, Path, Path]] = []
@@ -1049,13 +1316,13 @@ class GrowingProducer(Producer):
                 raw_shard = str(irow.get("shard_relpath") or "")
                 if not raw_shard:
                     raise QuarantineError("shard index row missing shard_relpath")
-                shard_rel = self._choose_relpath(
-                    raw_shard, dataset=dataset, batch_token=batch_token,
-                    used=used_paths, existing=existing_paths,
+                shard_rel = self._deterministic_relpath(
+                    raw_shard, dataset=dataset, batch_hash=batch_hash,
+                    subdir="shards", seq=seq,
                 )
-                manifest_rel = self._choose_relpath(
-                    mrel, dataset=dataset, batch_token=batch_token,
-                    used=used_paths, existing=existing_paths,
+                manifest_rel = self._deterministic_relpath(
+                    mrel, dataset=dataset, batch_hash=batch_hash,
+                    subdir="manifests", seq=seq,
                 )
                 row = dict(irow)
                 row.update(
@@ -1075,57 +1342,61 @@ class GrowingProducer(Producer):
                 rows_to_admit.append((row, raw_shard, Path(payload_path), rewritten_path))
 
             admitted: List[str] = []
-            try:
-                for row, _raw_shard, payload_path, rewritten_path in rows_to_admit:
-                    try:
-                        self.cache.admit(row, payload_path, rewritten_path)
-                    except InfraError:
-                        raise
-                    except Exception as exc:
-                        raise QuarantineError(
-                            f"cache admission failed for {row['shard_relpath']}: {exc}"
-                        ) from exc
-                    admitted.append(str(row["shard_relpath"]))
-                    self._metrics["admitted_shards"] += 1
-                    self._metrics["bytes_admitted"] += int(row.get("size_bytes", 0))
+            for row, _raw_shard, payload_path, rewritten_path in rows_to_admit:
+                try:
+                    self.cache.admit(row, payload_path, rewritten_path)
+                except (CachePressureError, InfraError, OSError):
+                    raise
+                except QuarantineError:
+                    raise
+                except Exception as exc:
+                    raise QuarantineError(
+                        f"cache admission failed for {row['shard_relpath']}: {exc}"
+                    ) from exc
+                admitted.append(str(row["shard_relpath"]))
 
-                reg_config = {
-                    **asdict(self.preprocess),
-                    "target_sfreq": float(meta.get("target_sfreq", self.preprocess.target_sfreq)),
-                    "window_seconds": float(meta.get("window_seconds", self.preprocess.window_seconds)),
-                    "window_samples": int(meta.get("window_samples", self.preprocess.window_samples)),
-                    "max_abs_uv": float(meta.get("max_abs_uv", self.preprocess.max_abs_uv)),
-                    "preprocess_fingerprint": self._preprocess_fp,
-                    "campaign": self.campaign,
-                    "catalog_hash": catalog_hash,
-                    "catalog_sequence": catalog_sequence,
-                    "sequence": catalog_sequence,
-                    "catalog_revision": desc.get("revision"),
-                    "dataset": dataset,
-                    "batch_id": batch_id,
-                    "split": split_name,
-                }
-                subjects = sorted(used_subjects)
-                record_keys = [
-                    f"growing:{key}:{rec['recording_id']}" for rec in new_recordings
-                ]
+            reg_config = {
+                **asdict(self.preprocess),
+                "target_sfreq": float(meta.get("target_sfreq", self.preprocess.target_sfreq)),
+                "window_seconds": float(meta.get("window_seconds", self.preprocess.window_seconds)),
+                "window_samples": int(meta.get("window_samples", self.preprocess.window_samples)),
+                "max_abs_uv": float(meta.get("max_abs_uv", self.preprocess.max_abs_uv)),
+                "preprocess_fingerprint": self._preprocess_fp,
+                "campaign": self.campaign,
+                "catalog_hash": catalog_hash,
+                "catalog_sequence": catalog_sequence,
+                "sequence": catalog_sequence,
+                "catalog_revision": desc.get("revision"),
+                "dataset": dataset,
+                "batch_id": batch_id,
+                "batch_key": key,
+                "split": split_name,
+            }
+            subjects = sorted(used_subjects)
+            record_keys = [
+                f"growing:{key}:{rec['recording_id']}" for rec in new_recordings
+            ]
+            # Atomic commit: generation metadata AND growing_batches ledger row
+            # land together or roll back together — a crash can never leave
+            # metadata without an admitted ledger row (or vice versa).
+            with self.cache.transaction():
                 if is_val:
-                    prior = self.cache.db.execute(
+                    prior_val = self.cache.db.execute(
                         "SELECT recordings_json, subjects_json, shards_json "
                         "FROM metadata WHERE generation = ?",
                         (VAL_METADATA_GENERATION,),
                     ).fetchone()
-                    if prior is not None:
-                        prior_recs = json.loads(prior[0])
-                        prior_subjects = set(json.loads(prior[1]))
+                    if prior_val is not None:
+                        prior_recs = json.loads(prior_val[0])
+                        prior_subjects = set(json.loads(prior_val[1]))
                         merged_recs = list(prior_recs) + list(new_recordings)
                         merged_ids = [int(r["recording_id"]) for r in merged_recs]
                         if len(merged_ids) != len(set(merged_ids)):
                             raise QuarantineError(
                                 "validation merge produced duplicate recording_id"
                             )
-                        subjects = sorted(prior_subjects | used_subjects)
-                        if prior[2] is None:
+                        val_subjects = sorted(prior_subjects | used_subjects)
+                        if prior_val[2] is None:
                             prior_shards = [
                                 r[0] for r in self.cache.db.execute(
                                     "SELECT shard_relpath FROM shards "
@@ -1133,12 +1404,12 @@ class GrowingProducer(Producer):
                                 ).fetchall()
                             ]
                         else:
-                            prior_shards = list(json.loads(prior[2]))
+                            prior_shards = list(json.loads(prior_val[2]))
                         merged_shards = list(dict.fromkeys(prior_shards + admitted))
                         self.cache.register_metadata(
                             VAL_METADATA_GENERATION,
                             merged_recs,
-                            subjects,
+                            val_subjects,
                             reg_config,
                             shard_relpaths=merged_shards,
                             record_keys=record_keys,
@@ -1164,16 +1435,19 @@ class GrowingProducer(Producer):
                         record_keys=record_keys,
                         usage_writer_tag=None,
                     )
-            except InfraError:
-                self._rollback_admitted(admitted)
-                raise
-            except Exception as exc:
-                self._rollback_admitted(admitted)
-                if isinstance(exc, QuarantineError):
-                    raise
-                raise QuarantineError(f"batch registration failed: {exc}") from exc
+                batch_plan, _ = self._insert_batch_row(
+                    key, source_id, desc, dataset, batch_id, "admitted", None,
+                    split_name, int(generation),
+                )
 
+            # Transaction committed: emit non-DB side effects and advance cursors.
+            self._record_batch_effects(
+                key, source_id, dataset, batch_id, "admitted", None, batch_plan
+            )
             windows = sum(int(row.get("n_rows", 0)) for row in selected)
+            batch_bytes = sum(int(row.get("size_bytes", 0)) for row, *_ in rows_to_admit)
+            self._metrics["admitted_shards"] += len(admitted)
+            self._metrics["bytes_admitted"] += batch_bytes
             self._metrics["admitted_windows"] += windows
             self._metrics["new_windows"] += windows
             if is_val:
@@ -1189,12 +1463,7 @@ class GrowingProducer(Producer):
                 self._allocator.snapshot()
             )
             self._save_state()
-            self._last_progress_at = time.time()
-            split_name = "val" if is_val else "train"
-            self._record_batch(
-                key, source_id, desc, dataset, batch_id, "admitted", None,
-                split_name, int(generation),
-            )
+            self._mark_progress()
             shutil.rmtree(stage_dir, ignore_errors=True)
             return {
                 "status": "admitted", "batch_key": key, "dataset": dataset,
@@ -1202,11 +1471,31 @@ class GrowingProducer(Producer):
                 "windows": windows, "shards": len(admitted),
             }
         except QuarantineError as exc:
+            # Deterministic data rejection: discard staging, quarantine forever.
             shutil.rmtree(stage_dir, ignore_errors=True)
             return decide("quarantined", str(exc))
+        except CachePressureError as exc:
+            # Keep stage_dir (payloads, manifests, .part files) for resume.
+            return decide(
+                "retry_wait", f"backpressure: {exc}", retry_kind="pressure",
+                backpressure=True, retry_after_seconds=max(0.05, float(self.backpressure_poll_seconds)),
+            )
+        except OSError as exc:
+            if getattr(exc, "errno", None) == errno.ENOSPC:
+                return decide(
+                    "retry_wait", f"backpressure: ENOSPC ({exc})", retry_kind="pressure",
+                    backpressure=True, retry_after_seconds=max(0.05, float(self.backpressure_poll_seconds)),
+                )
+            return decide("retry_wait", f"OS error: {type(exc).__name__}: {exc}", retry_kind="io")
+        except TransientBatchError as exc:
+            return decide("retry_wait", str(exc), retry_kind="network")
         except InfraError:
-            shutil.rmtree(stage_dir, ignore_errors=True)
+            # Non-quota infrastructure errors surface to poll_once retry handling;
+            # never delete staged downloads.
             raise
+        except Exception as exc:
+            log.warning("unexpected batch processing error for %s/%s (retrying): %s", dataset, batch_id, exc)
+            return decide("retry_wait", f"{type(exc).__name__}: {exc}", retry_kind="io")
 
     # ------------------------------------------------------------------
     # polling
@@ -1217,6 +1506,8 @@ class GrowingProducer(Producer):
         ready: List[Tuple[str, Any, Mapping[str, Any]]] = []
         pending_total = 0
         all_sealed = bool(self._sources)
+        poll_failed = 0
+        poll_error_msg: Optional[str] = None
         last_revision = None
         last_sequence = None
         for source_id, _spec in self._sources:
@@ -1224,9 +1515,13 @@ class GrowingProducer(Producer):
             try:
                 result = catalog.poll()
             except Exception as exc:
-                raise ProducerError(
-                    f"catalog poll failed for {source_id}: {type(exc).__name__}: {exc}"
-                ) from exc
+                # A 429/5xx/network blip during discovery must never kill the
+                # producer or masquerade as sealed EOF.  Back off and retry.
+                poll_failed += 1
+                poll_error_msg = f"{source_id}: {type(exc).__name__}: {exc}"
+                all_sealed = False
+                log.warning("catalog poll failed for %s (will retry): %s", source_id, poll_error_msg)
+                continue
             result = dict(result or {})
             all_sealed = all_sealed and bool(result.get("sealed"))
             pending = result.get("pending") or []
@@ -1293,24 +1588,42 @@ class GrowingProducer(Producer):
                 incomplete_desc += 1
                 continue
             key = self._batch_key(source_id, desc, dataset, batch_id)
-            if self._db_status(key) is not None:
+            row_info = self._retry_row(key)
+            if row_info and self._is_terminal_status(row_info[0]):
+                continue
+            if (
+                row_info and row_info[0] == "retry_wait" and row_info[2] is not None
+                and time.time() < float(row_info[2])
+            ):
+                # Deferred retry: not due yet this poll.
                 continue
             if blocked:
                 unprocessed_ready += 1
                 continue
             try:
                 result = self._process_batch(source_id, desc)
-            except InfraError:
-                raise
-            except Exception as exc:
-                self._metrics["quarantined"] += 1
+            except QuarantineError as exc:
                 log.warning("quarantined dataset %s/%s: %s", dataset, batch_id, exc)
                 quarantined.append({"dataset": dataset, "batch_id": batch_id, "reason": str(exc)})
+                self._record_batch(
+                    key, source_id, desc, dataset, batch_id, "quarantined",
+                    f"{type(exc).__name__}: {exc}", None, None,
+                )
+                continue
+            except CachePressureError as exc:
+                log.warning("cache pressure admitting %s/%s: %s", dataset, batch_id, exc)
+                self._record_batch(
+                    key, source_id, desc, dataset, batch_id, "retry_wait",
+                    f"backpressure: {exc}", None, None, retry_kind="pressure",
+                )
+                blocked = True
+                continue
+            except Exception as exc:
+                log.warning("retryable error on %s/%s: %s", dataset, batch_id, exc)
                 try:
-                    key = self._batch_key(source_id, desc, dataset, batch_id)
                     self._record_batch(
-                        key, source_id, desc, dataset, batch_id, "quarantined",
-                        f"{type(exc).__name__}: {exc}", None, None,
+                        key, source_id, desc, dataset, batch_id, "retry_wait",
+                        f"{type(exc).__name__}: {exc}", None, None, retry_kind="io",
                     )
                 except Exception:
                     pass
@@ -1323,25 +1636,65 @@ class GrowingProducer(Producer):
                 admitted.append(result)
             elif result.get("status") == "quarantined":
                 quarantined.append(result)
-            elif result.get("status") in ("skipped",):
-                pass
+            elif result.get("status") == "retry_wait":
+                if result.get("backpressure"):
+                    blocked = True
 
-        pending_effective = pending_total + incomplete_desc
-        self._sealed_seen = bool(all_sealed)
-        if all_sealed and pending_effective == 0 and not blocked and unprocessed_ready == 0:
-            state_name, finished = "finished", True
-        elif blocked or unprocessed_ready:
-            state_name, finished = "backpressure", False
-        elif pending_effective:
-            state_name, finished = "waiting", False
+        open_retries_row = self.cache.db.execute(
+            "SELECT COUNT(*), MIN(next_retry_at) FROM growing_batches WHERE status = 'retry_wait'"
+        ).fetchone()
+        open_retries = int(open_retries_row[0] or 0) if open_retries_row else 0
+        min_next_retry = open_retries_row[1] if open_retries_row else None
+        pressure_retries = int(self.cache.db.execute(
+            "SELECT COUNT(*) FROM growing_batches WHERE status = 'retry_wait' AND retry_kind = 'pressure'"
+        ).fetchone()[0])
+
+        pending_effective = pending_total + incomplete_desc + open_retries + poll_failed
+        self._sealed_seen = bool(all_sealed and poll_failed == 0)
+        if poll_failed:
+            self._consecutive_poll_failures += 1
+            state_name, finished = "retry_wait", False
+            retry_after = min(
+                self.retry_max_seconds,
+                self.retry_initial_seconds * (2 ** min(self._consecutive_poll_failures - 1, 8)),
+            )
         else:
-            state_name, finished = "idle", False
+            self._consecutive_poll_failures = 0
+            if min_next_retry is not None:
+                retry_after = max(0.01, float(min_next_retry) - time.time())
+            else:
+                retry_after = max(0.01, self.retry_initial_seconds)
+            if blocked or unprocessed_ready or pressure_retries:
+                state_name, finished = "backpressure", False
+                if pressure_retries and not blocked:
+                    retry_after = min(retry_after, max(0.01, float(self.backpressure_poll_seconds)))
+            elif self._sealed_seen and pending_effective == 0:
+                state_name, finished = "finished", True
+            elif open_retries:
+                state_name, finished = "retry_wait", False
+            elif pending_effective:
+                state_name, finished = "waiting", False
+            else:
+                state_name, finished = "idle", False
+
+        self._state.pop("error", None)
         self._state["finished"] = bool(finished)
+        last_error = poll_error_msg
+        if last_error is None and open_retries:
+            last_error = f"{open_retries} batch(es) awaiting retry"
+        if last_error is None:
+            self._state.pop("last_error", None)
+        else:
+            self._state["last_error"] = last_error
         self._save_state()
-        status = self._write_status(state_name, finished=finished, pending_count=pending_effective)
+        status = self._write_status(
+            state_name, finished=finished, pending_count=pending_effective,
+            last_error=last_error,
+        )
         status.update(
-            admitted=admitted, quarantined=quarantined, blocked=blocked,
+            admitted=admitted, quarantined=quarantined, blocked=bool(blocked),
             unprocessed_ready=unprocessed_ready,
+            retry_after_seconds=max(0.01, float(retry_after)),
         )
         return status
 
@@ -1373,7 +1726,7 @@ class GrowingProducer(Producer):
             ).lower()
             batch_id = str(batch.get("batch_id") or batch.get("id") or plan.get("batch_id") or "")
             key = self._batch_key(source_id, batch, dataset, batch_id)
-            if self._db_status(key) is not None:
+            if self._is_terminal_status(self._db_status(key)):
                 continue
             if blocked:
                 continue
@@ -1398,9 +1751,7 @@ class GrowingProducer(Producer):
                     forced_generation=plan.get("generation"),
                     forced_split=plan.get("split"),
                 )
-            except InfraError:
-                raise
-            except Exception as exc:
+            except QuarantineError as exc:
                 reason = f"{type(exc).__name__}: {exc}"
                 self._record_batch(
                     key, source_id, batch, dataset, batch_id, "quarantined",
@@ -1408,6 +1759,17 @@ class GrowingProducer(Producer):
                 )
                 result = {
                     "status": "quarantined", "reason": reason,
+                    "dataset": dataset, "batch_id": batch_id,
+                }
+            except Exception as exc:
+                reason = f"{type(exc).__name__}: {exc}"
+                self._record_batch(
+                    key, source_id, batch, dataset, batch_id, "retry_wait",
+                    reason, plan.get("split"), plan.get("generation"),
+                    retry_kind="network",
+                )
+                result = {
+                    "status": "retry_wait", "reason": reason,
                     "dataset": dataset, "batch_id": batch_id,
                 }
             if result.get("status") == "blocked":
@@ -1427,7 +1789,7 @@ class GrowingProducer(Producer):
             ).lower()
             batch_id = str(batch.get("batch_id") or batch.get("id") or plan.get("batch_id") or "")
             key = self._batch_key(source_id, batch, dataset, batch_id)
-            if self._db_status(key) is None:
+            if not self._is_terminal_status(self._db_status(key)):
                 remaining = True
                 break
         finished = (not remaining) and (not blocked)
@@ -1447,21 +1809,32 @@ class GrowingProducer(Producer):
         return status
 
     def poll_once(self, force: bool = False) -> Dict[str, Any]:
-        """Run one bounded poll/admission iteration (never advances the view)."""
+        """Run one bounded poll/admission iteration (never advances the view).
+
+        Transient catalog/network/quota failures never raise ``ProducerError``
+        and never write ``state=failed``: they surface as ``retry_wait`` (or
+        ``backpressure``) with a non-fatal ``last_error`` diagnostic and clear
+        any stale ``error`` key.
+        """
         try:
             if self._replay_mode:
                 return self._poll_replay(force)
             return self._poll_normal(force)
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
+            log.warning("poll iteration failed (will retry): %s", message)
             self._state["finished"] = False
-            self._state["error"] = message
+            self._state.pop("error", None)
+            self._state["last_error"] = message
             try:
                 self._save_state()
             except Exception:
                 pass
-            self._write_status("failed", finished=False, error=message)
-            raise
+            status = self._write_status(
+                "retry_wait", finished=False, pending_count=1, last_error=message
+            )
+            status["retry_after_seconds"] = max(0.05, self.retry_initial_seconds)
+            return status
 
     # ------------------------------------------------------------------
     # daemon loop
@@ -1473,14 +1846,16 @@ class GrowingProducer(Producer):
             step = min(interval, remaining)
             time.sleep(step)
             remaining -= step
-            status_name = self._last_status.get("state", "idle")
-            finished = bool(self._last_status.get("finished"))
-            error = self._last_status.get("error")
-            payload = self._write_status(
-                status_name, finished=finished, error=error,
-                pending_count=int(self._last_status.get("pending", 0)),
+            with self._status_lock:
+                last = dict(self._last_status or {})
+            status_name = last.get("state", "idle")
+            finished = bool(last.get("finished"))
+            error = last.get("error") if status_name == "failed" else None
+            self._write_status(
+                str(status_name), finished=finished, error=error,
+                pending_count=int(last.get("pending", 0)),
+                last_error=last.get("last_error"),
             )
-            self._last_status = payload
 
     def run(self) -> int:
         """Poll until the catalog is sealed and drained, or replay is exhausted."""
@@ -1489,13 +1864,16 @@ class GrowingProducer(Producer):
             while True:
                 status = self.poll_once()
                 if status.get("finished"):
+                    self._write_status("finished", finished=True, pending_count=0)
                     return max(0, int(self._state.get("next_generation", 0)) - start_generation)
-                wait = (
-                    self.backpressure_poll_seconds
-                    if status.get("blocked")
-                    else self.poll_interval_seconds
-                )
-                self._sleep_with_heartbeat(wait)
+                state_name = str(status.get("state") or "")
+                if state_name == "retry_wait":
+                    wait = float(status.get("retry_after_seconds") or self.retry_initial_seconds)
+                elif state_name == "backpressure" or status.get("blocked"):
+                    wait = self.backpressure_poll_seconds
+                else:
+                    wait = self.poll_interval_seconds
+                self._sleep_with_heartbeat(max(0.01, float(wait)))
         except KeyboardInterrupt:
             self._write_status("idle", finished=False)
             return max(0, int(self._state.get("next_generation", 0)) - start_generation)

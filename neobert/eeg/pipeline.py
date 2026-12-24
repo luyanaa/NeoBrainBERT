@@ -382,13 +382,9 @@ def run_pretraining(
             physical_high_watermark=stream_cfg.get("physical_high_watermark"),
             physical_low_watermark=stream_cfg.get("physical_low_watermark"),
         )
-        stream_mode = str(stream_cfg.get("mode", "") or "").lower()
-        raw_growing = stream_cfg.get("growing")
-        growing = None
-        if stream_mode == "growing" or raw_growing is not None:
-            if raw_growing is not None and not isinstance(raw_growing, Mapping):
-                raise ValueError("stream.growing must be a mapping")
-            growing = dict(raw_growing or {})
+        from .stream_config import resolve_growing_config
+
+        growing = resolve_growing_config(stream_cfg)
         stream_consumer = StreamConsumer(
             cache,
             data_cfg,

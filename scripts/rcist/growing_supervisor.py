@@ -100,26 +100,36 @@ def _wait_for_next_generation(
     heartbeat_timeout: float,
 ) -> Tuple[str, Optional[int]]:
     started = time.monotonic()
+    last_notice = started
     while True:
         generation = _next_complete_generation(cache_dir, paused_generation)
         if generation is not None:
             return "generation", generation
         status = _producer_status(cache_dir)
+        now = time.monotonic()
         if status is not None:
-            if status.get("error") or status.get("state") in ("failed", "error"):
+            if status.get("fatal_error") or status.get("state") in ("failed", "error"):
                 raise RuntimeError(
-                    f"producer failed: {status.get('error') or status.get('state')}"
+                    f"producer failed: {status.get('fatal_error') or status.get('error') or status.get('state')}"
                 )
             if status.get("finished"):
                 return "finished", None
             heartbeat = status.get("heartbeat_at")
-            if heartbeat is None:
-                if time.monotonic() - started >= heartbeat_timeout:
-                    raise RuntimeError("producer status has no heartbeat (stale)")
-            elif time.time() - float(heartbeat) >= heartbeat_timeout:
-                raise RuntimeError("producer heartbeat stale")
-        elif time.monotonic() - started >= heartbeat_timeout:
-            raise RuntimeError("producer status missing/stale")
+            fresh = False
+            if heartbeat is not None:
+                try:
+                    fresh = (time.time() - float(heartbeat)) < heartbeat_timeout
+                except (TypeError, ValueError):
+                    fresh = False
+            if not fresh and now - last_notice >= max(30.0, heartbeat_timeout):
+                print(
+                    "[supervisor] producer heartbeat missing/stale; waiting for producer recovery",
+                    flush=True,
+                )
+                last_notice = now
+        elif now - last_notice >= max(30.0, heartbeat_timeout):
+            print("[supervisor] producer status missing; waiting for producer", flush=True)
+            last_notice = now
         time.sleep(max(0.01, poll_seconds))
 
 

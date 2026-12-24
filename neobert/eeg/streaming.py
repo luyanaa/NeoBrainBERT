@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections.abc import Mapping
 from pathlib import Path
 import time
@@ -35,6 +36,7 @@ from torch.utils.data import DataLoader
 from .cache import GenerationStarvationError, ShardCache
 from .data import EEGCollator, resolve_pin_memory
 from .shards import DistributedChannelBucketSampler, ShardedEEGDataset
+from .stream_config import resolve_growing_config
 
 log = logging.getLogger(__name__)
 
@@ -179,8 +181,9 @@ class StreamConsumer:
         # A repaired producer should not require a fresh output_dir: an
         # explicitly recovered terminal error resumes the same generation.
         self.recover_terminal = bool(recover_terminal)
-        self.growing = growing is not None and growing is not False
-        grow = dict(growing) if isinstance(growing, Mapping) else {}
+        grow_resolved = resolve_growing_config({"growing": growing})
+        self.growing = grow_resolved is not None
+        grow = dict(grow_resolved or {})
         self.growing_cfg = grow
         self.pause_after_idle_seconds = float(
             grow.get("pause_after_idle_seconds", 1800.0)
@@ -414,26 +417,72 @@ class StreamConsumer:
     # ------------------------------------------------------------------
     # generation cycling
 
+    @staticmethod
+    def _as_finite_float(value: Any) -> Optional[float]:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
+
+    def _read_producer_file(self, name: str) -> Optional[Dict[str, Any]]:
+        try:
+            data = json.loads((self.cache.root_dir / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return dict(data) if isinstance(data, Mapping) else None
+
     def _producer_status(self) -> Dict[str, Any]:
-        """Read the independent heartbeat, falling back to durable inactive state."""
+        """Read producer status defensively, falling back across status files.
+
+        Corrupt/partially-written JSON never raises or fails training.  In
+        growing mode heartbeat/progress timeouts are non-fatal: they trigger a
+        clean ``paused_for_data`` checkpoint so the supervisor can resume when
+        the producer recovers, instead of a sticky terminal error checkpoint.
+        Legacy non-growing streams keep the fail-loud ``error`` contract.
+        """
+        state: Optional[Dict[str, Any]] = None
         for name in ("producer_status.json", "producer_state.json"):
-            try:
-                state = json.loads((self.cache.root_dir / name).read_text(encoding="utf-8"))
+            state = self._read_producer_file(name)
+            if state is not None:
                 break
-            except FileNotFoundError:
-                continue
-        else:
+        if state is None:
             return {}
-        if state.get("state") in ("failed", "error") or state.get("error"):
-            return {"action": "error", "reason": f"producer failed: {state.get('error') or state.get('state')}"}
+        state_name = str(state.get("state") or "")
+        fatal_error = state.get("fatal_error")
+        if (
+            state_name in ("failed", "error")
+            or fatal_error
+            or (state.get("error") and not self.growing)
+        ):
+            detail = fatal_error or state.get("error") or state_name
+            return {"action": "error", "reason": f"producer failed: {detail}"}
         if state.get("finished"):
             return {"action": "eof"}
         now = time.time()
-        hb, progress = state.get("heartbeat_at"), state.get("last_progress_at")
-        if hb is not None and now - float(hb) >= self.producer_heartbeat_timeout:
+        hb = self._as_finite_float(state.get("heartbeat_at"))
+        progress = self._as_finite_float(state.get("last_progress_at"))
+        if hb is not None and now - hb >= self.producer_heartbeat_timeout:
+            if self.growing:
+                return {
+                    "action": "paused_for_data",
+                    "reason": "producer heartbeat stale (non-fatal pause for supervisor)",
+                }
             return {"action": "error", "reason": "producer heartbeat stale"}
-        if self.progress_timeout and progress is not None and now - float(progress) >= self.progress_timeout:
-            return {"action": "error", "reason": f"producer progress timeout ({state.get('state')})"}
+        if (
+            self.progress_timeout
+            and progress is not None
+            and now - progress >= self.progress_timeout
+        ):
+            if self.growing:
+                return {
+                    "action": "paused_for_data",
+                    "reason": f"producer progress timeout ({state_name or 'running'}; non-fatal pause)",
+                }
+            return {
+                "action": "error",
+                "reason": f"producer progress timeout ({state.get('state')})",
+            }
         return {}
 
     def _broadcast(self, decision: Optional[dict]) -> dict:
@@ -456,14 +505,23 @@ class StreamConsumer:
                     if not result and time.monotonic() >= deadline:
                         result = {"action": "timeout"}
                 except Exception as exc:
-                    result = {"action": "error", "reason": str(exc)}
-            result = self._broadcast(result)
-            if result.get("action") == "ready":
+                    if self.growing and time.monotonic() < deadline:
+                        log.warning("transient startup poll error (will retry): %s", exc)
+                        result = {}
+                    else:
+                        result = {"action": "error", "reason": str(exc)}
+            result = self._broadcast(result) or {}
+            action = result.get("action")
+            if action == "ready":
                 return
-            if result.get("action") == "timeout":
+            if action == "timeout":
                 raise TimeoutError(f"no complete generation published within {self.startup_timeout}s")
-            if result:
+            if action in ("error", "eof", "stop"):
                 raise GenerationStarvationError(result.get("reason", "producer finished without a view"))
+            if not self.growing and result:
+                raise GenerationStarvationError(result.get("reason", "producer finished without a view"))
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"no complete generation published within {self.startup_timeout}s")
             # 5s, not 0.1s: a tighter loop makes non-zero ranks busy-spin inside
             # broadcast_object_list collectives — on MTT hardware that spins
             # the GPU at ~100% util for hours of starvation wait. Startup
@@ -724,9 +782,11 @@ class StreamConsumer:
                 st = json.loads((self.cache.root_dir / name).read_text(encoding="utf-8"))
             except Exception:
                 continue
-            hb = st.get("heartbeat_at")
+            if not isinstance(st, Mapping):
+                continue
+            hb = self._as_finite_float(st.get("heartbeat_at"))
             if hb is not None:
-                out["producer_heartbeat_age_seconds"] = max(0.0, time.time() - float(hb))
+                out["producer_heartbeat_age_seconds"] = max(0.0, time.time() - hb)
             out["producer_finished"] = 1.0 if st.get("finished") else 0.0
             metrics = st.get("metrics")
             if isinstance(metrics, Mapping):

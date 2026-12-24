@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import io
 import json
 import logging
@@ -25,7 +26,7 @@ import shutil
 import sys
 import tempfile
 import time
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -35,6 +36,8 @@ log = logging.getLogger("neobert.eeg.shard_catalog")
 __all__ = [
     "ShardCatalog",
     "CatalogError",
+    "RetryableCatalogError",
+    "RemoteNotFoundError",
     "audit_mirror",
     "seal_mirror",
     "main",
@@ -46,6 +49,33 @@ _PARTIAL_STATES = {"partial", "interrupted", "pending", "running", "failed", "in
 
 class CatalogError(RuntimeError):
     """Catalog discovery/fetch failure."""
+
+
+class RetryableCatalogError(CatalogError):
+    """Transient HTTP/network/business failure; back off and retry later."""
+
+
+class RemoteNotFoundError(CatalogError):
+    """Remote object returned HTTP 404."""
+
+    status_code = 404
+
+
+def _retry_after_seconds(exc: BaseException) -> Optional[float]:
+    headers = getattr(exc, "headers", None) or getattr(exc, "hdrs", None)
+    if headers is None:
+        return None
+    try:
+        raw = headers.get("Retry-After") or headers.get("retry-after")
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if value >= 0 else None
 
 
 # ---------------------------------------------------------------------------
@@ -245,6 +275,48 @@ class ShardCatalog:
         self._timeout = float(self.download.get("timeout", 60.0))
         self._retries = max(0, int(self.download.get("retries", 3)))
         self._resume = bool(self.download.get("resume", True))
+        self._backoff_base = max(0.0, float(self.download.get("backoff_base_seconds", 1.0)))
+        self._backoff_max = max(0.0, float(self.download.get("backoff_max_seconds", 30.0)))
+        self._lookup_branch = self.branch
+        # Optional byte-progress hook installed by GrowingProducer for liveness.
+        self.on_progress: Optional[Callable[[int], None]] = None
+
+    def _notify_progress(self, nbytes: int) -> None:
+        cb = self.on_progress
+        if cb is not None and nbytes > 0:
+            try:
+                cb(int(nbytes))
+            except Exception:
+                pass
+
+    def _sleep_backoff(self, attempt: int, http_error: Optional[BaseException] = None) -> None:
+        delay = min(self._backoff_max, self._backoff_base * (2 ** min(int(attempt), 8)))
+        if http_error is not None:
+            retry_after = _retry_after_seconds(http_error)
+            if retry_after is not None:
+                delay = max(delay, min(120.0, retry_after))
+        if delay > 0:
+            time.sleep(delay)
+
+    @staticmethod
+    def _read_response(response: Any) -> bytes:
+        buf = bytearray()
+        while True:
+            chunk = response.read(_CHUNK)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _read_response_with_progress(self, response: Any) -> bytes:
+        buf = bytearray()
+        while True:
+            chunk = response.read(_CHUNK)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            self._notify_progress(len(chunk))
+        return bytes(buf)
 
     @property
     def dataset(self) -> str:
@@ -586,8 +658,42 @@ class ShardCatalog:
     # ------------------------------------------------------------------
     # ModelScope remote API
 
+    @staticmethod
+    def _validate_envelope(payload: Any, url: str) -> None:
+        """Reject ModelScope HTTP-200 business errors (``Code`` / ``Success``)."""
+        if not isinstance(payload, Mapping):
+            return
+        code_raw = payload.get("Code", payload.get("code"))
+        success = payload.get("Success", payload.get("success"))
+        code_int: Optional[int] = None
+        if code_raw is not None:
+            try:
+                code_int = int(code_raw)
+            except (TypeError, ValueError):
+                raise RetryableCatalogError(
+                    f"GET {url} returned non-integer Code={code_raw!r}"
+                ) from None
+        failed = (code_int is not None and code_int not in (0, 200)) or (success is False)
+        if not failed:
+            return
+        message = str(payload.get("Message") or payload.get("message") or "")
+        msg_l = message.lower()
+        retryable = (
+            (code_int is not None and (code_int in (408, 425, 429) or 500 <= code_int < 600))
+            or code_int is None
+            or any(k in msg_l for k in ("rate limit", "too many", "throttl", "qps", "timeout", "temporar"))
+        )
+        text = (
+            f"GET {url} business failure: Code={code_raw!r} Success={success!r} "
+            f"Message={message[:200]!r}"
+        )
+        if retryable:
+            raise RetryableCatalogError(text)
+        raise CatalogError(text)
+
     def _http_get_json(self, url: str) -> Any:
         last: Optional[Exception] = None
+        last_retryable = True
         attempts = self._retries + 1
         for attempt in range(attempts):
             try:
@@ -596,13 +702,41 @@ class ShardCatalog:
                     headers={"User-Agent": "neobert-eeg-catalog/1", "Accept": "application/json"},
                 )
                 with urllib.request.urlopen(req, timeout=self._timeout) as response:
-                    raw = response.read()
-                return json.loads(raw.decode("utf-8"))
-            except Exception as exc:  # urllib errors / JSON errors
+                    raw = self._read_response(response)
+                payload = json.loads(raw.decode("utf-8"))
+                self._validate_envelope(payload, url)
+                return payload
+            except urllib.error.HTTPError as exc:
+                code = int(getattr(exc, "code", 0) or 0)
                 last = exc
-                if attempt + 1 < attempts:
-                    time.sleep(min(1.0 * (attempt + 1), 5.0))
-        raise CatalogError(f"GET {url} failed: {last}")
+                if code == 404:
+                    raise RemoteNotFoundError(f"GET {url} failed: HTTP 404") from exc
+                if code in (408, 425, 429) or code >= 500:
+                    last_retryable = True
+                    if attempt + 1 < attempts:
+                        self._sleep_backoff(attempt, exc)
+                        continue
+                    break
+                raise CatalogError(f"GET {url} failed: HTTP {code}: {exc.reason}") from exc
+            except RetryableCatalogError as exc:
+                last = exc
+                last_retryable = True
+            except CatalogError:
+                raise
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                # Gateways/proxies can serve HTML error bodies with HTTP 200.
+                last = exc
+                last_retryable = True
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError) as exc:
+                last = exc
+                last_retryable = True
+            except Exception as exc:  # pragma: no cover - defensive transport catch
+                last = exc
+                last_retryable = True
+            if attempt + 1 < attempts:
+                self._sleep_backoff(attempt)
+        cls = RetryableCatalogError if last_retryable else CatalogError
+        raise cls(f"GET {url} failed after {attempts} attempts: {type(last).__name__}: {last}") from last
 
     @staticmethod
     def _data_payload(payload: Any) -> Any:
@@ -676,12 +810,12 @@ class ShardCatalog:
 
         Full commit SHAs are immutable and used as-is.  A short committer
         hint or the configured branch is only a lookup handle for page 1; the
-        full file Revision returned there becomes the pinned revision for all
+        repository commit returned there becomes the pinned revision for all
         subsequent pages and resolve URLs.
         """
         if revision and self._looks_immutable_revision(revision):
             return str(revision)
-        return str(self.branch)
+        return str(getattr(self, "_lookup_branch", self.branch))
 
     def _dataset_info(self) -> Dict[str, Any]:
         if not self.repo_id:
@@ -702,9 +836,26 @@ class ShardCatalog:
     def _remote_tree(self) -> Tuple[List[Dict[str, Any]], Optional[str]]:
         info = self._dataset_info()
         explicit = self.source.get("revision") or self.discovery.get("revision")
-        revision = str(explicit) if explicit else self._extract_revision(
-            {"Data": info}
+        explicit_str = str(explicit) if explicit else None
+        # Only an immutable commit SHA may be used directly as a resolve ref.
+        # Branch names ("master", etc.) are lookup handles for page 1 only and
+        # must be pinned to the commit reported by the tree response.
+        pin_explicit = (
+            explicit_str if (explicit_str and self._looks_immutable_revision(explicit_str)) else None
         )
+        branch_handle = explicit_str if (explicit_str and not pin_explicit) else str(self.branch)
+        self._lookup_branch = branch_handle
+        info_rev = self._extract_revision({"Data": info})
+        if pin_explicit:
+            revision: Optional[str] = str(pin_explicit)
+        elif explicit_str:
+            revision = None  # explicit branch/tag handle resolved via tree committer
+        else:
+            revision = (
+                str(info_rev)
+                if (info_rev and self._looks_immutable_revision(info_rev))
+                else None
+            )
         page_size = 100
         roots = (
             [f"corpus/{ds}" for ds in sorted(self.include_datasets)]
@@ -733,15 +884,22 @@ class ShardCatalog:
                     {"Data": self._data_payload(payload)}
                 )
                 data = self._data_payload(payload)
+                if data is None:
+                    raise RetryableCatalogError(
+                        f"GET {url} returned Data=null instead of a tree listing"
+                    )
                 files: List[Any] = []
                 total: Optional[int] = None
+                found_files = False
                 if isinstance(data, list):
                     files = data
+                    found_files = True
                 elif isinstance(data, Mapping):
                     for key in ("Files", "files", "Items", "items", "FileList", "file_list"):
                         value = data.get(key)
                         if isinstance(value, list):
                             files = value
+                            found_files = True
                             break
                     for key in ("Total", "total", "TotalCount", "total_count"):
                         if data.get(key) is not None:
@@ -758,23 +916,30 @@ class ShardCatalog:
                                 except (TypeError, ValueError):
                                     total = None
                                 break
-                # Pin the repository-level commit (LatestCommitter.ShortId),
-                # not a file's Revision which is the commit when that file last changed.
-                if explicit:
-                    candidate = str(explicit)
-                    if response_rev and response_rev != candidate and revision is None:
-                        revision = response_rev
-                elif revision is None:
-                    pinned = response_rev
-                    if pinned:
-                        revision = pinned
-                elif response_rev and response_rev != revision and page == 1 and not entries:
-                    revision = response_rev
-                elif response_rev and revision and response_rev != revision:
-                    raise CatalogError(
-                        "repository HEAD moved during tree listing: "
-                        f"pinned revision {revision} vs observed {response_rev}"
+                if not found_files and total != 0:
+                    raise RetryableCatalogError(
+                        f"GET {url} tree response has no Files list "
+                        f"(keys={sorted(str(k) for k in data)[:8] if isinstance(data, Mapping) else type(data).__name__})"
                     )
+                # Pin the repository-level commit (LatestCommitter), not a file's
+                # Revision (commit when that file last changed) and not SEALED.json's
+                # revision (content hash from seal_mirror, not a git commit).
+                if pin_explicit:
+                    revision = str(pin_explicit)
+                elif revision is None:
+                    if response_rev and str(response_rev) != branch_handle:
+                        revision = str(response_rev)
+                elif response_rev and str(response_rev) != str(revision):
+                    if page == 1 and not entries and not pin_explicit:
+                        revision = str(response_rev)
+                    elif str(response_rev).startswith(str(revision)) or str(revision).startswith(str(response_rev)):
+                        if len(str(response_rev)) > len(str(revision)):
+                            revision = str(response_rev)
+                    else:
+                        raise CatalogError(
+                            "repository HEAD moved during tree listing: "
+                            f"pinned revision {revision} vs observed {response_rev}"
+                        )
                 if not files:
                     break
                 new_page_paths = 0
@@ -803,11 +968,11 @@ class ShardCatalog:
                 if new_page_paths == 0:
                     break
                 page += 1
-        revision = self._pinned_revision_candidate(revision)
-        if not explicit and (revision == self.branch or not revision):
+        revision = self._pinned_revision_candidate(revision) if (revision or pin_explicit) else ""
+        if not revision or str(revision) == str(branch_handle):
             raise CatalogError(
                 f"could not pin an immutable revision for {self.repo_id} "
-                f"from ModelScope tree metadata (branch {self.branch!r})"
+                f"from ModelScope tree metadata (branch {branch_handle!r})"
             )
         return entries, revision
 
@@ -850,16 +1015,13 @@ class ShardCatalog:
         raise_on_404: bool = False,
     ) -> bytes:
         last: Optional[Exception] = None
-        for attempt in range(self._retries + 1):
+        last_retryable = True
+        attempts = self._retries + 1
+        for attempt in range(attempts):
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "neobert-eeg-catalog/1"})
-                try:
-                    with urllib.request.urlopen(req, timeout=self._timeout) as response:
-                        data = response.read()
-                except urllib.error.HTTPError as http_error:
-                    if int(getattr(http_error, "code", 0)) == 404 and not raise_on_404:
-                        return b""
-                    raise
+                with urllib.request.urlopen(req, timeout=self._timeout) as response:
+                    data = self._read_response_with_progress(response)
                 if expected_size is not None and len(data) != int(expected_size):
                     raise CatalogError(
                         f"remote size mismatch for {url}: {len(data)} != {expected_size}"
@@ -868,25 +1030,42 @@ class ShardCatalog:
                     raise CatalogError(f"remote sha256 mismatch for {url}")
                 return data
             except urllib.error.HTTPError as exc:
-                if int(getattr(exc, "code", 0)) == 404 and not raise_on_404:
-                    return b""
-                if int(getattr(exc, "code", 0)) == 404 and raise_on_404:
-                    raise CatalogError(f"remote GET {url} failed: 404") from exc
+                code = int(getattr(exc, "code", 0) or 0)
+                if code == 404:
+                    if not raise_on_404:
+                        return b""
+                    raise RemoteNotFoundError(f"remote GET {url} failed: HTTP 404") from exc
                 last = exc
-                if attempt < self._retries:
-                    time.sleep(min(1.0 * (attempt + 1), 5.0))
+                last_retryable = code in (408, 425, 429) or code >= 500
+                if not last_retryable:
+                    raise CatalogError(f"remote GET {url} failed: HTTP {code}") from exc
+                if attempt + 1 < attempts:
+                    self._sleep_backoff(attempt, exc)
+                    continue
+                break
+            except CatalogError as exc:
+                # Size/SHA mismatch on an immutable URL: already retried if needed.
+                last = exc
+                last_retryable = False
+                break
+            except FileNotFoundError as exc:
+                last = exc
+                last_retryable = False
+                break
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError) as exc:
+                last = exc
+                last_retryable = True
             except Exception as exc:
                 last = exc
-                if attempt < self._retries:
-                    time.sleep(min(1.0 * (attempt + 1), 5.0))
+                last_retryable = True
+            if attempt + 1 < attempts:
+                self._sleep_backoff(attempt)
         if isinstance(last, CatalogError):
             raise last
-        raise CatalogError(f"remote GET {url} failed: {last}")
+        cls = RetryableCatalogError if last_retryable else CatalogError
+        raise cls(f"remote GET {url} failed after {attempts} attempts: {last}") from last
 
     def _remote_revision_value(self, entries: Sequence[Mapping[str, Any]], tree_rev: Optional[str]) -> str:
-        explicit = self.source.get("revision") or self.discovery.get("revision")
-        if explicit:
-            return str(explicit)
         if tree_rev:
             return str(tree_rev)
         return self.branch
@@ -916,10 +1095,13 @@ class ShardCatalog:
 
         # Optional remote seal marker.  The corpus listing is rooted at
         # `corpus`, so catalog/SEALED.json is fetched directly at the pinned
-        # revision; a 404/absent marker simply means not sealed.
+        # git commit.  A 404 at that immutable commit means not sealed; other
+        # transport failures must surface as retryable poll errors rather than
+        # being mistaken for an unsealed or empty corpus.
         sealed = False
         sealed_seq: Optional[str] = None
         sealed_rev: Optional[str] = None
+        transport_revision = revision
         seal_candidates = [
             ("catalog/SEALED.json", path_entries.get("catalog/SEALED.json")),
             ("corpus/SEALED.json", path_entries.get("corpus/SEALED.json")),
@@ -927,16 +1109,30 @@ class ShardCatalog:
         for seal_path, seal_entry in seal_candidates:
             try:
                 data = self._remote_download_bytes(
-                    self._remote_url(revision, seal_path),
+                    self._remote_url(transport_revision, seal_path),
                     _entry_size(seal_entry) if seal_entry else None,
                     _entry_sha(seal_entry) if seal_entry else None,
                     raise_on_404=True,
                 )
-            except CatalogError:
+            except RemoteNotFoundError as exc:
+                if seal_entry is not None:
+                    raise RetryableCatalogError(
+                        f"listed seal marker {seal_path} returned 404 at {transport_revision}"
+                    ) from exc
+                continue
+            except RetryableCatalogError:
+                raise
+            except CatalogError as exc:
+                if seal_entry is not None:
+                    raise RetryableCatalogError(
+                        f"cannot read listed seal marker {seal_path}: {exc}"
+                    ) from exc
                 continue
             try:
                 payload = json.loads(data.decode("utf-8"))
-            except Exception:
+            except Exception as exc:
+                if seal_entry is not None:
+                    raise RetryableCatalogError(f"invalid JSON in {seal_path}: {exc}") from exc
                 continue
             if isinstance(payload, Mapping) and payload.get("sealed") is not False:
                 sealed = True
@@ -961,7 +1157,10 @@ class ShardCatalog:
                     )
                     status, reason = _parse_report_status(json.loads(raw.decode("utf-8")))
                 except Exception as exc:
-                    status, reason = "partial", f"cannot read ingest_report: {exc}"
+                    status, reason = (
+                        ("retrying" if isinstance(exc, RetryableCatalogError) else "partial"),
+                        f"cannot read ingest_report: {exc}",
+                    )
                 if status != "ok":
                     pending.append({
                         "dataset": dataset, "root": root,
@@ -1052,12 +1251,32 @@ class ShardCatalog:
                     "recordings": [dict(r) for r in (globals_data.get("recordings") or [])],
                 }
             except Exception as exc:
+                retryable = isinstance(
+                    exc, (RetryableCatalogError, TimeoutError, ConnectionError)
+                )
                 pending.append({
-                    "dataset": dataset, "root": root, "status": "invalid",
+                    "dataset": dataset, "root": root,
+                    "status": "retrying" if retryable else "invalid",
+                    "retryable": bool(retryable),
                     "reason": f"{type(exc).__name__}: {exc}",
                 })
-        if sealed_rev:
-            revision = sealed_rev
+        # Requested datasets with no visible root at the pinned commit are
+        # pending (possibly still uploading or transient tree lag), never a
+        # reason to report an empty corpus as finished.
+        found_datasets = {
+            root.split("/")[1].lower()
+            for root in groups
+            if len(root.split("/")) >= 2 and root.split("/")[0] == "corpus"
+        }
+        for missing_ds in sorted(self.include_datasets - found_datasets):
+            pending.append({
+                "dataset": missing_ds, "root": f"corpus/{missing_ds}",
+                "status": "missing", "retryable": True,
+                "reason": "no corpus root found at pinned revision",
+            })
+        # Never overwrite transport git commit with SEALED.json.revision:
+        # seal_mirror writes a content/meta hash there, which 404s on resolve.
+        revision = transport_revision
         descriptors.sort(key=self._descriptor_sort_key)
         sequence = sealed_seq or self._sequence_for(descriptors)
         for desc in descriptors:
@@ -1067,6 +1286,7 @@ class ShardCatalog:
             self._remember_batch(desc)
         return {
             "revision": revision,
+            "seal_revision": sealed_rev,
             "sequence": sequence,
             "sealed": bool(sealed),
             "pending": pending,
@@ -1177,7 +1397,12 @@ class ShardCatalog:
         try:
             part.unlink(missing_ok=True)
             with src.open("rb") as inp, part.open("wb") as out:
-                shutil.copyfileobj(inp, out, _CHUNK)
+                while True:
+                    chunk = inp.read(_CHUNK)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    self._notify_progress(len(chunk))
             if expected_size is not None and part.stat().st_size != expected_size:
                 raise CatalogError(
                     f"size mismatch for {src.name}: {part.stat().st_size} != {expected_size}"
@@ -1207,6 +1432,7 @@ class ShardCatalog:
         part = dest.with_name(dest.name + ".part")
         attempts = self._retries + 1
         last: Optional[Exception] = None
+        last_retryable = True
         for attempt in range(attempts):
             try:
                 if part.exists() and not self._resume:
@@ -1225,6 +1451,7 @@ class ShardCatalog:
                             if not chunk:
                                 break
                             out.write(chunk)
+                            self._notify_progress(len(chunk))
                 actual_size = part.stat().st_size
                 if expected_size is not None and actual_size != expected_size:
                     raise CatalogError(
@@ -1236,15 +1463,31 @@ class ShardCatalog:
                     raise CatalogError(f"sha256 mismatch for {path}")
                 os.replace(part, dest)
                 return dest
+            except urllib.error.HTTPError as exc:
+                code = int(getattr(exc, "code", 0) or 0)
+                last = exc
+                last_retryable = code in (408, 425, 429) or code >= 500
+                if code == 404 or not last_retryable:
+                    # 4xx (e.g. 404 on pinned commit): do not hammer inside one fetch;
+                    # surface immediately and let producer back off between polls.
+                    break
+                if attempt + 1 < attempts:
+                    self._sleep_backoff(attempt, exc)
+                continue
+            except CatalogError as exc:
+                last = exc
+                last_retryable = True
+                if "mismatch" in str(exc) or "empty remote" in str(exc):
+                    part.unlink(missing_ok=True)
             except Exception as exc:
                 last = exc
-                if isinstance(exc, CatalogError) and ("mismatch" in str(exc) or "empty remote" in str(exc)):
-                    part.unlink(missing_ok=True)
-                if attempt + 1 < attempts:
-                    time.sleep(min(1.0 * (attempt + 1), 5.0))
+                last_retryable = True
+            if attempt + 1 < attempts:
+                self._sleep_backoff(attempt)
         if isinstance(last, CatalogError):
             raise last
-        raise CatalogError(f"fetch {url} failed after {attempts} attempts: {last}")
+        cls = RetryableCatalogError if last_retryable else CatalogError
+        raise cls(f"fetch {url} failed after {attempts} attempts: {last}") from last
 
 
 # ---------------------------------------------------------------------------

@@ -18,7 +18,10 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+import tempfile
+
 from .acquire import AcquisitionError, _source_release, acquire_recording
+from .stream_config import resolve_growing_config
 
 
 class AcquisitionSession:
@@ -72,10 +75,7 @@ class AcquisitionSession:
             "CREATE TABLE IF NOT EXISTS recording_revisions (logical_uid TEXT PRIMARY KEY, uid TEXT NOT NULL)"
         )
         self.db.commit()
-        self.growing = (
-            str(cfg.get("mode", "")).lower() == "growing"
-            or cfg.get("growing") is not None
-        )
+        self.growing = resolve_growing_config(cfg) is not None
         self.status = dict(
             state="starting", last_progress_at=time.time(), bytes_received=0,
             finished=False,
@@ -243,9 +243,19 @@ class AcquisitionSession:
         return data
 
     def _write_status(self, data: dict) -> None:
-        tmp = self.path.with_suffix(".heartbeat")
-        tmp.write_text(json.dumps(data), encoding="utf-8")
-        os.replace(tmp, self.path)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(self.path.parent), prefix=self.path.name + ".", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle)
+            os.replace(tmp_name, self.path)
+        finally:
+            if os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
 
     def _beat(self):
         self._write_status(self._status_payload())

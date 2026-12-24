@@ -260,7 +260,9 @@ def test_growing_idle_waits_pauses_and_sealed_eof(tmp_path):
     )
     consumer.producer_heartbeat_timeout = 60.0
     stale = consumer._poll_cycle(0.0)
-    assert stale["action"] == "error" and "heartbeat stale" in stale["reason"]
+    assert stale["action"] == "paused_for_data" and "heartbeat stale" in stale["reason"]
+    consumer.apply_cycle_decision(stale, 0)
+    assert consumer.state == "training"  # non-terminal, resumable by supervisor
 
     _write_status(cache_dir, state="idle", finished=True)
     eof = consumer.synchronized_decision(1, distributed=False)
@@ -598,3 +600,91 @@ def test_supervisor_rejects_uncommitted_or_failed_producer(tmp_path, monkeypatch
             "--poll-seconds", "0.01", "--heartbeat-timeout", "0.1", "--", "trainer",
         ])
     assert not called
+
+
+# ---------------------------------------------------------------------------
+# P0 consumer / supervisor defensive status handling
+
+
+def test_growing_consumer_tolerates_corrupt_status_and_bad_heartbeat_types(tmp_path):
+    _setup_cache(tmp_path, install_gen1=False)
+    cache_dir = tmp_path / "cache"
+    cache = ShardCache(cache_dir, quota_bytes=512 * 1024**2)
+    consumer = StreamConsumer(
+        cache, _data_cfg(cache_dir), tmp_path / "ledger.jsonl",
+        growing={"pause_after_idle_seconds": 30.0, "history_generations": 1},
+        starvation={"producer_heartbeat_timeout": 60.0},
+    )
+    try:
+        (cache_dir / "producer_status.json").write_text("{not json", encoding="utf-8")
+        (cache_dir / "producer_state.json").write_text(json.dumps({
+            "state": "idle", "finished": False, "heartbeat_at": time.time(),
+        }), encoding="utf-8")
+        assert consumer._producer_status() == {}
+
+        (cache_dir / "producer_status.json").write_text('["bad"]', encoding="utf-8")
+        assert consumer._producer_status() == {}
+
+        (cache_dir / "producer_status.json").write_text(json.dumps({
+            "state": "idle", "finished": False, "heartbeat_at": "abc",
+        }), encoding="utf-8")
+        (cache_dir / "producer_state.json").unlink()
+        assert consumer._producer_status() == {}
+
+        (cache_dir / "producer_status.json").write_text(json.dumps({
+            "state": "retry_wait", "finished": False, "heartbeat_at": time.time(),
+            "error": "transient leftover from old version",
+        }), encoding="utf-8")
+        assert consumer._producer_status() == {}
+
+        (cache_dir / "producer_status.json").write_text(json.dumps({
+            "state": "failed", "finished": False, "fatal_error": "corrupt ledger",
+            "heartbeat_at": time.time(),
+        }), encoding="utf-8")
+        st = consumer._producer_status()
+        assert st["action"] == "error" and "corrupt ledger" in st["reason"]
+    finally:
+        cache.close()
+
+
+def test_growing_supervisor_waits_through_stale_heartbeat_and_bad_json(tmp_path, monkeypatch):
+    mod = _load_supervisor()
+    cache_dir = tmp_path / "cache"
+    out = tmp_path / "out"
+    ckpt = out / "checkpoints" / "checkpoint_00000001_test"
+    ckpt.mkdir(parents=True)
+    (ckpt / "COMMITTED").write_text("ok", encoding="utf-8")
+    out.mkdir(exist_ok=True)
+    (out / "latest_checkpoint").symlink_to(ckpt)
+    (out / "paused_for_data.json").write_text(json.dumps({
+        "state": "paused_for_data", "generation": 0, "step": 1,
+    }), encoding="utf-8")
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / "producer_status.json").write_text("{broken", encoding="utf-8")
+    _write_status(
+        cache_dir, state="idle", finished=False, heartbeat_at=time.time() - 99999,
+    )
+
+    polls = {"n": 0}
+    calls = []
+
+    def fake_next(cdir, paused_gen):
+        polls["n"] += 1
+        return 1 if polls["n"] >= 3 else None
+
+    def fake_run(argv):
+        calls.append(list(argv))
+        (out / "paused_for_data.json").unlink(missing_ok=True)
+        return 0
+
+    monkeypatch.setattr(mod, "_next_complete_generation", fake_next)
+    monkeypatch.setattr(mod, "_run", fake_run)
+
+    rc = mod.main([
+        "--cache-dir", str(cache_dir), "--output-dir", str(out),
+        "--poll-seconds", "0.01", "--heartbeat-timeout", "0.05", "--", "trainer",
+    ])
+    assert rc == 0
+    assert polls["n"] >= 3
+    assert len(calls) == 1 and calls[0][-2:] == ["--set", "trainer.resume=true"]
