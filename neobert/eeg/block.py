@@ -268,8 +268,8 @@ class SpatialAttention(nn.Module):
         query, key, value = qkv.unbind(dim=0)
 
         if self.q_norm is not None:
-            query = self.q_norm(query)
-            key = self.k_norm(key)
+            query = self.q_norm(query).to(value.dtype)
+            key = self.k_norm(key).to(value.dtype)
         cos, sin = self.rope(coords)
         cos = cos[:, None, :, :]
         sin = sin[:, None, :, :]
@@ -392,8 +392,8 @@ class TemporalAttention(nn.Module):
         query, key, value = qkv.unbind(dim=0)
 
         if self.q_norm is not None:
-            query = self.q_norm(query)
-            key = self.k_norm(key)
+            query = self.q_norm(query).to(value.dtype)
+            key = self.k_norm(key).to(value.dtype)
         cos, sin = self.rope(coords_bc)
         cos = cos[:, None, :, :]
         sin = sin[:, None, :, :]
@@ -532,8 +532,8 @@ class FullAttention(nn.Module):
 
         coords_flat = coords.reshape(batch, tokens, 4)
         if self.q_norm is not None:
-            query = self.q_norm(query)
-            key = self.k_norm(key)
+            query = self.q_norm(query).to(value.dtype)
+            key = self.k_norm(key).to(value.dtype)
         cos, sin = self.rope(coords_flat)
         cos = cos[:, None, :, :]
         sin = sin[:, None, :, :]

@@ -15,6 +15,7 @@ and optional ``valid`` / ``patches2`` / ``coords2`` / ``subject_ids``.
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from collections.abc import Mapping
@@ -33,6 +34,7 @@ from .cache import GenerationStarvationError
 from .exposure import ExposureTracker, load_sidecar, merge_fragments, summarize
 from .ema import gather_fp32_master_params
 from . import checkpoint
+from .milestones import MilestoneExporter
 from .streaming import StreamEOF, StreamPausedForData
 
 __all__ = ["EEGTrainer", "build_trainer", "trainer"]
@@ -184,6 +186,7 @@ class EEGTrainer:
         resume_ignore_fingerprint: bool = False,
         batched_ema_gather: bool = True,
         allow_bf16_ema_fallback: bool = False,
+        milestone_exporter: Optional[MilestoneExporter] = None,
     ):
         if max_steps < 1:
             raise ValueError("max_steps must be >= 1")
@@ -301,6 +304,12 @@ class EEGTrainer:
         self._optimizer_step_start: Optional[float] = None
         self._exposure_stop_reason_text: Optional[str] = None  # unmerged per-step valid tokens, all ranks unknown — used only for the cheap scalar check
         self.exited_paused = False
+        self.milestone_exporter = milestone_exporter
+        self._fresh_tokens_total = 0
+        self._interval_grad_norms: list = []
+        self._interval_clipped_steps = 0
+        self._interval_skipped_steps = 0
+        self._total_skipped_steps = 0
         os.makedirs(self.output_dir, exist_ok=True)
 
     def _prepare_batch(self, batch: Any) -> EEGBatch:
@@ -461,6 +470,7 @@ class EEGTrainer:
         )
 
     def _log(self, out: Dict[str, torch.Tensor]) -> None:
+        depth_names = tuple(sorted(k for k in out.keys() if k.startswith("jepa_loss_depth_")))
         names = (
             "loss",
             "jepa_loss",
@@ -477,12 +487,20 @@ class EEGTrainer:
             "stimulus_loss",
             "contrastive_loss",
             "subject_loss",
-        )
+        ) + depth_names
         diag_names = (
             "repr_std_mean",
             "repr_std_min",
             "repr_eff_rank",
             "online_target_cos",
+            "teacher_std_mean",
+            "teacher_std_min",
+            "student_feature_norm",
+            "teacher_feature_norm",
+            "mean_pairwise_cosine",
+            "temporal_centered_std",
+            "temporal_variance",
+            "channel_wise_variance",
             "sadl_demand",
             "sadl_raw_demand",
             "sadl_calibrated_demand",
@@ -514,6 +532,11 @@ class EEGTrainer:
         }
         now = time.perf_counter()
         dt = max(now - self._interval_start, 1e-6)
+        n_gn = len(self._interval_grad_norms)
+        gn_mean = sum(self._interval_grad_norms) / n_gn if n_gn else 0.0
+        gn_max = max(self._interval_grad_norms) if n_gn else 0.0
+        clip_ratio = float(self._interval_clipped_steps) / n_gn if n_gn else 0.0
+        skipped_interval = int(self._interval_skipped_steps)
         payload.update(
             {
                 "lr": float(self.optimizer.param_groups[0]["lr"]),
@@ -527,6 +550,11 @@ class EEGTrainer:
                 ),
                 "ema_momentum": self.last_momentum,
                 "epoch": float(self.epoch),
+                "optim/grad_norm_pre_clip": gn_mean,
+                "optim/grad_norm_max": gn_max,
+                "optim/clip_ratio": clip_ratio,
+                "optim/skipped_steps_interval": float(skipped_interval),
+                "optim/skipped_steps_total": float(self._total_skipped_steps),
                 "samples_per_sec": float(self._interval_samples) / dt,
                 "tokens_per_sec": float(self._interval_tokens) / dt,
                 "performance/local_valid_tokens_per_sec": float(
@@ -556,13 +584,21 @@ class EEGTrainer:
         self._interval_padded_tokens = 0
         self._interval_step_times = []
         self._interval_loader_wait = 0.0
+        self._interval_grad_norms = []
+        self._interval_clipped_steps = 0
+        self._interval_skipped_steps = 0
         self._interval_start = now
-        if self.stream_consumer is not None and self.stream_consumer.growing:
+        is_growing = self.stream_consumer is not None and self.stream_consumer.growing
+        if is_growing or self.milestone_exporter is not None:
             self._logged_tokens += int(global_valid)
             fresh = self._first_exposure_tokens()
-            self.stream_consumer.publish_consumption(
-                self._logged_tokens, global_valid / dt, self.global_step, fresh_rate=fresh / dt,
-            )
+            self._fresh_tokens_total += int(fresh)
+            if is_growing:
+                self.stream_consumer.publish_consumption(
+                    self._logged_tokens, global_valid / dt, self.global_step, fresh_rate=fresh / dt,
+                )
+        payload["exposure/valid_tokens_total"] = float(self._logged_tokens)
+        payload["exposure/fresh_valid_tokens_total"] = float(self._fresh_tokens_total)
         if self.stream_consumer is not None:
             self._stream_log_metrics(payload)
         self.accelerator.log(payload, step=self.global_step)
@@ -572,7 +608,7 @@ class EEGTrainer:
                 f"loss={payload['loss']:.4f} jepa={payload['jepa_loss']:.4f} "
                 f"vicreg={payload['vicreg_loss']:.4f} sigreg={payload['sigreg_loss']:.4f} "
                 f"eff_rank={payload['repr_eff_rank']:.1f} std_min={payload['repr_std_min']:.3f} "
-                f"tok/s={payload['tokens_per_sec']:.0f}",
+                f"gn={gn_mean:.3f} skip={skipped_interval} tok/s={payload['tokens_per_sec']:.0f}",
                 flush=True,
             )
 
@@ -583,15 +619,25 @@ class EEGTrainer:
         limit = self.eval_max_batches if max_batches is None else int(max_batches)
         if limit < 1:
             raise ValueError("max_batches must be >= 1")
-        eval_names = (
+        eval_names = [
             "loss",
             "jepa_loss",
             "vicreg_loss",
+            "sigreg_loss",
             "repr_std_mean",
             "repr_std_min",
             "repr_eff_rank",
             "online_target_cos",
-        )
+            "teacher_std_mean",
+            "teacher_std_min",
+            "student_feature_norm",
+            "teacher_feature_norm",
+            "mean_pairwise_cosine",
+            "temporal_centered_std",
+            "temporal_variance",
+            "channel_wise_variance",
+            *CAPACITY_DIAGNOSTIC_KEYS,
+        ]
         eval_gen = torch.Generator(device=self.accelerator.device).manual_seed(
             self.seed + 9999 + self.accelerator.process_index
         )
@@ -601,7 +647,7 @@ class EEGTrainer:
         was_training = self.objective.training
         self.objective.eval()
 
-        totals = torch.zeros(len(eval_names), device=self.accelerator.device)
+        totals: Optional[torch.Tensor] = None
         batches_run = 0
         with torch.no_grad():
             for batch in val_dataloader:
@@ -641,6 +687,10 @@ class EEGTrainer:
                             total_steps=self.max_steps,
                             subject_alpha=self._subject_alpha_at_step(),
                         )
+                if totals is None:
+                    depth_names = sorted(k for k in out.keys() if k.startswith("jepa_loss_depth_"))
+                    eval_names.extend(depth_names)
+                    totals = torch.zeros(len(eval_names), device=self.accelerator.device)
                 for i, name in enumerate(eval_names):
                     if name in out:
                         totals[i] += float(out[name].detach())
@@ -648,7 +698,7 @@ class EEGTrainer:
 
         if was_training:
             self.objective.train()
-        if batches_run == 0:
+        if batches_run == 0 or totals is None:
             return {}
         means = self.accelerator.reduce(
             totals / float(batches_run), reduction="mean"
@@ -913,7 +963,11 @@ class EEGTrainer:
         state = dict(step=self.global_step, micro_step=self.micro_step, epoch=self.epoch,
                      epoch_step=self.epoch_step, mask_ratio=self.last_ratios[0],
                      channel_ratio=self.last_ratios[1], ema_momentum=self.last_momentum,
-                     config_fingerprint=self.config_fingerprint, exposure=exposure_summary)
+                     config_fingerprint=self.config_fingerprint, exposure=exposure_summary,
+                     fresh_tokens_total=int(self._fresh_tokens_total),
+                     total_skipped_steps=int(self._total_skipped_steps))
+        if self.milestone_exporter is not None:
+            state["milestone_state"] = self.milestone_exporter.state_dict()
         state.update(getattr(self, "_cycle_state", {}))
         if self.stream_consumer is not None:
             self.stream_consumer.step_offset = self.epoch_step
@@ -969,6 +1023,10 @@ class EEGTrainer:
         self.micro_step = int(state.get("micro_step", 0))
         self.epoch = int(state.get("epoch", 0))
         self.epoch_step = int(state.get("epoch_step", 0))
+        self._fresh_tokens_total = int(state.get("fresh_tokens_total", 0))
+        self._total_skipped_steps = int(state.get("total_skipped_steps", 0))
+        if self.milestone_exporter is not None and state.get("milestone_state"):
+            self.milestone_exporter.load_state_dict(state["milestone_state"])
         return state
 
     def fit(self, dataloader, val_dataloader=None, *, resume_root=None) -> int:
@@ -1076,6 +1134,8 @@ class EEGTrainer:
         self.objective.train()
         self._interval_start = time.perf_counter()
         self.accelerator.wait_for_everyone()
+        if state is None and self.global_step == 0 and self.milestone_exporter is not None:
+            self.milestone_exporter.maybe_export_step0(self)
 
         first_pass = True
         while (not terminal and self.global_step < self.max_steps
@@ -1143,7 +1203,7 @@ class EEGTrainer:
                     if raw_gens is not None and streaming:
                         fresh = raw_gens.detach().cpu().numpy() == self.stream_consumer.generation
                     uids = raw_uids.detach().cpu().numpy()
-                    if streaming and self.stream_consumer.growing:
+                    if (streaming and self.stream_consumer.growing) or self.milestone_exporter is not None:
                         for uid, count in zip(uids, per_draw):
                             self._interval_draws.setdefault(int(uid), int(count))
                     self._exposure_tracker.observe(
@@ -1281,6 +1341,10 @@ class EEGTrainer:
                                 )
                         else:
                             self.optimizer.step()
+                            if grad_norm is None:
+                                get_gn = getattr(self.objective, "get_global_grad_norm", None)
+                                if callable(get_gn):
+                                    grad_norm = get_gn()
                             step_skipped = bool(
                                 getattr(
                                     self.accelerator,
@@ -1289,6 +1353,12 @@ class EEGTrainer:
                                 )
                             )
                             if not step_skipped:
+                                if grad_norm is not None:
+                                    gn_val = float(grad_norm)
+                                    if math.isfinite(gn_val):
+                                        self._interval_grad_norms.append(gn_val)
+                                        if self.grad_clip > 0 and gn_val > self.grad_clip:
+                                            self._interval_clipped_steps += 1
                                 self.scheduler.step()
                                 self._apply_head_lr()
                                 self.global_step += 1
@@ -1298,6 +1368,9 @@ class EEGTrainer:
                                     )
                                     self._optimizer_step_start = None
                                 self.last_momentum = self._update_ema()
+                        if step_skipped:
+                            self._interval_skipped_steps += 1
+                            self._total_skipped_steps += 1
                         self.optimizer.zero_grad(set_to_none=True)
 
                 self.micro_step += 1
@@ -1305,6 +1378,16 @@ class EEGTrainer:
                 if synced and not step_skipped:
                     if self.global_step % self.log_interval == 0:
                         self._log(out)
+                        if self.milestone_exporter is not None:
+                            due = self.milestone_exporter.due_milestones(
+                                self._logged_tokens, self._fresh_tokens_total
+                            )
+                            if due:
+                                summary = self._merge_exposure()
+                                total_tok = max(int(summary["valid_tokens"]), int(self._logged_tokens))
+                                self.milestone_exporter.maybe_export_due(
+                                    self, total_tok, int(self._fresh_tokens_total)
+                                )
                     if (
                         val_dataloader is not None
                         and self.eval_interval > 0
@@ -1368,6 +1451,17 @@ class EEGTrainer:
             and self.global_step % self.save_steps != 0
         ):
             self._save_state()
+        if self.milestone_exporter is not None and not self.exited_paused:
+            summary = self._merge_exposure()
+            if self._interval_draws:
+                self._fresh_tokens_total += int(self._first_exposure_tokens())
+            total_tok = max(int(summary["valid_tokens"]), int(self._logged_tokens))
+            self.milestone_exporter.maybe_export_due(
+                self, total_tok, int(self._fresh_tokens_total)
+            )
+            self.milestone_exporter.maybe_export_final(
+                self, total_tok, int(self._fresh_tokens_total)
+            )
         if self._exposure_stop_reason_text is not None and self.accelerator.is_main_process:
             print(f"[exposure] training stopped: {self._exposure_stop_reason_text}")
         if (
@@ -1640,6 +1734,9 @@ def build_trainer(
     )
     kwargs["allow_bf16_ema_fallback"] = bool(
         trainer_opt_cfg.get("allow_bf16_ema_fallback", False)
+    )
+    kwargs["milestone_exporter"] = MilestoneExporter.from_config(
+        trainer_cfg.get("milestones"), output_dir=output_dir, full_config=cfg
     )
     # The fingerprint certifies which configuration a checkpoint belongs to:
     # computed here so every build_trainer caller gets it, overridable for

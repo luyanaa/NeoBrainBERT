@@ -100,12 +100,48 @@ def _as_states(output) -> Tuple[torch.Tensor, ...]:
     return tuple(states)
 
 
+def _empty_repr_diagnostics(device: torch.device) -> Dict[str, torch.Tensor]:
+    zero = torch.zeros((), device=device, dtype=torch.float32)
+    return {
+        "repr_std_mean": zero,
+        "repr_std_min": zero,
+        "repr_eff_rank": zero,
+        "online_target_cos": zero,
+        "teacher_std_mean": zero,
+        "teacher_std_min": zero,
+        "student_feature_norm": zero,
+        "teacher_feature_norm": zero,
+        "mean_pairwise_cosine": zero,
+        "temporal_centered_std": zero,
+        "temporal_variance": zero,
+        "channel_wise_variance": zero,
+    }
+
+
+def _masked_axis_variance(
+    values: torch.Tensor,
+    mask: torch.Tensor,
+    axis: int,
+) -> torch.Tensor:
+    """Mean variance along ``axis`` over slices with >=2 valid positions."""
+    valid_f = mask.float().unsqueeze(-1)
+    counts = valid_f.sum(dim=axis, keepdim=True)
+    safe_counts = counts.clamp_min(1.0)
+    mean = (values * valid_f).sum(dim=axis, keepdim=True) / safe_counts
+    sq = ((values - mean) * valid_f).pow(2).sum(dim=axis, keepdim=True)
+    has_pair = (counts >= 2.0).float()
+    var = sq / (counts - 1.0).clamp_min(1.0)
+    denom = (has_pair.sum() * values.shape[-1]).clamp_min(1.0)
+    return (var * has_pair).sum() / denom
+
+
 @torch.no_grad()
 def representation_diagnostics(
     online: torch.Tensor,
     target: torch.Tensor,
     valid: Optional[torch.Tensor] = None,
     max_tokens: int = 2048,
+    grid: Optional[Tuple[int, int]] = None,
 ) -> Dict[str, torch.Tensor]:
     """Compute anti-collapse diagnostics for JEPA representations.
 
@@ -117,27 +153,32 @@ def representation_diagnostics(
       features; drops sharply under dimensional collapse).
     - ``online_target_cos``: mean cosine similarity between online and target
       representations on the selected tokens.
+    - ``teacher_std_mean`` / ``teacher_std_min``: per-dim std of unmasked
+      target representations on valid tokens.
+    - ``student_feature_norm`` / ``teacher_feature_norm``: mean token L2 norm.
+    - ``mean_pairwise_cosine``: mean off-diagonal cosine among up to 256
+      subsampled valid online token embeddings.
+    - ``temporal_centered_std``, ``temporal_variance``,
+      ``channel_wise_variance``: computed over valid tokens only when
+      ``grid=(T_w, C)`` is provided (0 otherwise).
     """
     device = online.device
     zero = torch.zeros((), device=device, dtype=torch.float32)
+    out = _empty_repr_diagnostics(device)
     if valid is not None:
-        mask = valid.to(device=device)
+        mask = valid.to(device=device, dtype=torch.bool)
         if mask.shape != online.shape[:-1]:
             mask = mask.reshape(online.shape[:-1])
         x = online[mask].detach().float()
         y = target[mask].detach().float()
     else:
+        mask = None
         x = online.detach().float().reshape(-1, online.shape[-1])
         y = target.detach().float().reshape(-1, target.shape[-1])
 
     n = x.shape[0]
     if n == 0:
-        return {
-            "repr_std_mean": zero,
-            "repr_std_min": zero,
-            "repr_eff_rank": zero,
-            "online_target_cos": zero,
-        }
+        return out
     if max_tokens > 0 and n > max_tokens:
         stride = max(1, n // max_tokens)
         x = x[::stride]
@@ -145,16 +186,50 @@ def representation_diagnostics(
         n = x.shape[0]
 
     cos = F.cosine_similarity(x, y, dim=-1).mean()
+    out["online_target_cos"] = cos
+    out["student_feature_norm"] = x.norm(dim=-1).mean()
+    out["teacher_feature_norm"] = y.norm(dim=-1).mean()
     if n < 2:
-        return {
-            "repr_std_mean": zero,
-            "repr_std_min": zero,
-            "repr_eff_rank": zero,
-            "online_target_cos": cos,
-        }
+        return out
 
     with torch.autocast(device_type=device.type, enabled=False):
         std = x.std(dim=0, unbiased=False)
+        t_std = y.std(dim=0, unbiased=False)
+        out["repr_std_mean"] = std.mean()
+        out["repr_std_min"] = std.min()
+        out["teacher_std_mean"] = t_std.mean()
+        out["teacher_std_min"] = t_std.min()
+
+        pw_n = min(n, 256)
+        if pw_n >= 2:
+            pw_stride = max(1, n // pw_n)
+            pw = x[::pw_stride][:pw_n]
+            pw = F.normalize(pw, dim=-1, eps=1e-8)
+            gram = pw @ pw.t()
+            m = gram.shape[0]
+            out["mean_pairwise_cosine"] = (gram.sum() - gram.diagonal().sum()) / float(m * (m - 1))
+
+        if grid is not None and online.ndim == 3:
+            num_times, channels = int(grid[0]), int(grid[1])
+            if num_times > 0 and channels > 0 and online.shape[1] == num_times * channels:
+                bsz = online.shape[0]
+                hid = online.shape[-1]
+                o4 = online.detach().float().reshape(bsz, num_times, channels, hid)
+                m3 = (
+                    mask.reshape(bsz, num_times, channels)
+                    if mask is not None
+                    else torch.ones((bsz, num_times, channels), device=device, dtype=torch.bool)
+                )
+                out["temporal_variance"] = _masked_axis_variance(o4, m3, axis=1)
+                out["channel_wise_variance"] = _masked_axis_variance(o4, m3, axis=2)
+                m3_f = m3.float().unsqueeze(-1)
+                t_counts = m3_f.sum(dim=1, keepdim=True)
+                t_mean = (o4 * m3_f).sum(dim=1, keepdim=True) / t_counts.clamp_min(1.0)
+                keep = m3 & (t_counts.squeeze(-1) >= 2.0)
+                if int(keep.sum().item()) >= 2:
+                    tc = (o4 - t_mean)[keep]
+                    out["temporal_centered_std"] = tc.std(dim=0, unbiased=False).mean()
+
         centered = x - x.mean(dim=0, keepdim=True)
         if not bool(torch.isfinite(centered).all()):
             singular = None
@@ -183,12 +258,8 @@ def representation_diagnostics(
         eff_rank = entropy.exp()
     else:
         eff_rank = zero
-    return {
-        "repr_std_mean": std.mean(),
-        "repr_std_min": std.min(),
-        "repr_eff_rank": eff_rank,
-        "online_target_cos": cos,
-    }
+    out["repr_eff_rank"] = eff_rank
+    return out
 
 
 class EEGPretrainObjective(nn.Module):
@@ -1070,20 +1141,25 @@ class EEGPretrainObjective(nn.Module):
         has_mask = bool(loss_mask.any())
 
         jepa_loss = zero
+        jepa_depth_losses: Dict[str, torch.Tensor] = {
+            f"jepa_loss_depth_{d}": zero.detach() for d in self.depths
+        }
         visible_loss = zero
         vicreg = zero
         predictions_by_depth = [[] for _ in self.predictors]
         if has_mask:
-            for index, (predictor, online_tap, target_tap) in enumerate(
-                zip(self.predictors, online_taps, target_taps)
+            for index, (depth, predictor, online_tap, target_tap) in enumerate(
+                zip(self.depths, self.predictors, online_taps, target_taps)
             ):
                 prediction = predictor(online_tap.float(), loss_mask)
                 target = F.layer_norm(
                     target_tap[loss_mask].float(), (self.hidden_size,)
                 )
-                jepa_loss = jepa_loss + self._jepa_loss(
+                depth_loss = self._jepa_loss(
                     prediction, target.detach()
                 )
+                jepa_depth_losses[f"jepa_loss_depth_{depth}"] = depth_loss.detach().float()
+                jepa_loss = jepa_loss + depth_loss
                 predictions_by_depth[index].append(prediction)
             jepa_loss = jepa_loss / len(self.predictors)
 
@@ -1474,7 +1550,7 @@ class EEGPretrainObjective(nn.Module):
         )
         if run_diag:
             diag = representation_diagnostics(
-                online_taps[-1], target_taps[-1], valid=valid
+                online_taps[-1], target_taps[-1], valid=valid, grid=grid
             )
             if self.sadl_diagnostics:
                 valid3 = valid.reshape(batch_size, num_times, channels)
@@ -1487,17 +1563,12 @@ class EEGPretrainObjective(nn.Module):
                     )
                 )
         else:
-            z_diag = zero.detach()
-            diag = {
-                "repr_std_mean": z_diag,
-                "repr_std_min": z_diag,
-                "repr_eff_rank": z_diag,
-                "online_target_cos": z_diag,
-            }
+            diag = _empty_repr_diagnostics(zero.device)
 
         return {
             "loss": total,
             "jepa_loss": jepa_loss,
+            **jepa_depth_losses,
             "vicreg_loss": vicreg,
             "sigreg_loss": sigreg,
             "sadl_loss": sadl_loss_value,
@@ -1518,10 +1589,23 @@ class EEGPretrainObjective(nn.Module):
             "contrastive_loss": contrastive_loss,
             "subject_loss": subject_loss,
             **{name: diag.get(name, zero.detach()) for name in CAPACITY_DIAGNOSTIC_KEYS},
-            "repr_std_mean": diag["repr_std_mean"],
-            "repr_std_min": diag["repr_std_min"],
-            "repr_eff_rank": diag["repr_eff_rank"],
-            "online_target_cos": diag["online_target_cos"],
+            **{
+                k: diag[k]
+                for k in (
+                    "repr_std_mean",
+                    "repr_std_min",
+                    "repr_eff_rank",
+                    "online_target_cos",
+                    "teacher_std_mean",
+                    "teacher_std_min",
+                    "student_feature_norm",
+                    "teacher_feature_norm",
+                    "mean_pairwise_cosine",
+                    "temporal_centered_std",
+                    "temporal_variance",
+                    "channel_wise_variance",
+                )
+            },
             "weights": weights,
             "mask": loss_mask,
             "reconstruct_mask": reconstruct_mask,
