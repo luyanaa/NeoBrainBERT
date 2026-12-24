@@ -8,6 +8,7 @@ enabled, or ``None`` when the stream is a regular (non-growing) producer/consume
 from __future__ import annotations
 
 from collections.abc import Mapping
+import math
 from typing import Any, Dict, Optional
 
 __all__ = [
@@ -78,13 +79,13 @@ def resolve_token_buffer_config(stream_cfg: Any) -> Dict[str, Any]:
     - ``unit``: ``valid_tokens`` (thresholds resolved to token counts)
     - ``low_watermark_tokens`` / ``high_watermark_tokens`` (explicit token counts)
     - ``low_watermark_seconds`` (default 600) / ``high_watermark_seconds``
-      (default 5400) / ``startup_seconds`` (default 1800): converted to token
+      (default 5400) / ``startup_seconds`` (default 0): converted to token
       thresholds via ``reference_tokens_per_second`` when explicit token
       thresholds are not supplied.
     - ``reference_tokens_per_second``: fallback consumption rate for converting
       second budgets and estimating remaining buffer time (default 20000).
     - ``tokens_per_window``: optional explicit valid-token count per window
-      (otherwise derived from patch geometry and per-recording channel count).
+      (otherwise derived from patch geometry and window valid masks).
     - ``consumer_status_timeout_seconds``: freshness bound for trainer-reported
       consumption rate (default 3600s).
     """
@@ -109,7 +110,7 @@ def resolve_token_buffer_config(stream_cfg: Any) -> Dict[str, Any]:
 
     low_s = float(buf.get("low_watermark_seconds", 600.0))
     high_s = float(buf.get("high_watermark_seconds", 5400.0))
-    startup_s = float(buf.get("startup_seconds", 1800.0))
+    startup_s = float(buf.get("startup_seconds", 0.0))
     if low_s < 0 or high_s <= 0 or startup_s < 0:
         raise ValueError("buffer watermark seconds must be non-negative (high > 0)")
 
@@ -122,6 +123,21 @@ def resolve_token_buffer_config(stream_cfg: Any) -> Dict[str, Any]:
     low_t = _tokens("low_watermark_tokens", low_s)
     high_t = _tokens("high_watermark_tokens", high_s)
     startup_t = _tokens("startup_tokens", startup_s)
+    minimum = int(buf.get("min_startup_generations", cfg.get("min_startup_generations", 1)))
+    ahead = int(cfg.get("max_prefetch_ahead", 2))
+    if enabled:
+        if not 1 <= minimum <= ahead:
+            raise ValueError("min_startup_generations must be within max_prefetch_ahead")
+        if not 0 <= startup_t <= high_t:
+            raise ValueError("startup_tokens must be non-negative and <= high_watermark_tokens")
+        # Compressed sizes cannot be inferred from tokens. Check the configured
+        # worst-case reservation here, then gate on actual resident tokens.
+        growing = resolve_growing_config(cfg) or {}
+        quota = int(cfg.get("quota_bytes") or 0)
+        reserve = int(growing.get("validation_max_bytes") or 0)
+        gen_bytes = int(cfg.get("generation_max_bytes") or 0)
+        if quota and (reserve >= quota or minimum * gen_bytes + reserve > quota):
+            raise ValueError("quota_bytes cannot guarantee startup generation and validation budgets")
     if low_t < 0 or high_t <= 0 or low_t >= high_t:
         raise ValueError(
             f"buffer watermarks must satisfy 0 <= low < high tokens, got low={low_t}, high={high_t}"
@@ -139,6 +155,8 @@ def resolve_token_buffer_config(stream_cfg: Any) -> Dict[str, Any]:
         "low_watermark_tokens": low_t,
         "high_watermark_tokens": high_t,
         "startup_tokens": startup_t,
+        "min_startup_generations": minimum,
+        "max_prefetch_ahead": ahead,
         "low_watermark_seconds": low_s,
         "high_watermark_seconds": high_s,
         "startup_seconds": startup_s,
@@ -146,3 +164,16 @@ def resolve_token_buffer_config(stream_cfg: Any) -> Dict[str, Any]:
         "tokens_per_window": tokens_per_window,
         "consumer_status_timeout_seconds": status_timeout,
     }
+
+
+def resolve_watchdog(stream_cfg: Mapping[str, Any]) -> Dict[str, float]:
+    raw = stream_cfg.get("watchdog") or {}
+    result = {
+        key: float(raw.get(key, default)) for key, default in (
+            ("heartbeat_timeout_seconds", 120), ("no_progress_timeout_seconds", 1800),
+            ("supervisor_max_wait_seconds", 7200),
+        )
+    }
+    if any(not math.isfinite(v) or v <= 0 for v in result.values()):
+        raise ValueError("watchdog timeouts must be positive and finite")
+    return result

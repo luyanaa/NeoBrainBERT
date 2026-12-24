@@ -561,7 +561,11 @@ class ShardCache:
             else:
                 self._txn_depth = depth
                 if depth == 0:
-                    self.db.commit()
+                    try:
+                        self.db.commit()
+                    except BaseException:
+                        self.db.rollback()
+                        raise
                 else:
                     self.db.execute(f"RELEASE SAVEPOINT {sp_name}")
 
@@ -586,7 +590,7 @@ class ShardCache:
 
     @staticmethod
     def _safe_pin_id(pin_id: str) -> str:
-        text = re.sub(r"[^A-Za-z0-9._-]+", "_", str(pin_id)).strip("._")
+        text = re.sub(r"[^A-Za-z0-9._-]+", "_", str(pin_id)).strip(".")
         if not text:
             raise ValueError(f"invalid snapshot pin_id {pin_id!r}")
         return text
@@ -642,19 +646,17 @@ class ShardCache:
     ) -> Dict[str, Any]:
         """Persistently pin an immutable snapshot across process restarts.
 
-        Hardlinks the exact view layout (payloads, manifests and metadata, so
-        ``build_meta.json`` is bit-identical for contract fingerprints) into
-        ``root_dir/snapshots/<pin_id>`` and records its shard relpaths in SQLite
-        inside one atomic transaction.  Rolling eviction never unlinks pinned
-        store files.  Re-pinning an existing ``pin_id`` swaps the new snapshot
-        in atomically before removing the old one, so a previous checkpoint
-        pin is only released after its replacement is durable.
+        A pin ID is single-use. Publish the new directory before its DB row
+        becomes visible. A crash can strand an unreferenced directory, never
+        move a committed snapshot out from under an older checkpoint.
         """
         gen = int(self.current_generation if generation is None else generation)
         if gen < 0:
             raise ValueError(f"snapshot pin generation must be >= 0, got {gen}")
         pin_id = str(pin_id)
         dest = self._snapshot_dir(pin_id)
+        if dest.name != pin_id or dest.exists() or self.get_snapshot_pin(pin_id):
+            raise InfraError(f"invalid or already allocated snapshot pin {pin_id!r}")
         snaps_root = dest.parent
         snaps_root.mkdir(parents=True, exist_ok=True)
         if source_view is not None:
@@ -665,6 +667,8 @@ class ShardCache:
         if not (src / "build_meta.json").is_file():
             raise InfraError(f"cannot pin missing snapshot view {src}")
         meta = json.loads((src / "build_meta.json").read_text(encoding="utf-8"))
+        if meta.get("generation") != gen:
+            raise InfraError(f"snapshot view {src} is not generation {gen}")
         index_name = str(meta.get("shard_index_file") or "shard_index.parquet")
         index_path = src / index_name
         if not index_path.is_file():
@@ -672,22 +676,22 @@ class ShardCache:
         fmt = "parquet" if index_name.endswith(".parquet") else "jsonl"
         shard_relpaths = sorted({str(r["shard_relpath"]) for r in _read_table(index_path, fmt)})
 
-        # Clean stale build/swap debris left by an interrupted earlier call.
-        for leftover in snaps_root.glob(dest.name + ".tmp*"):
-            self._reap(leftover)
-        for leftover in snaps_root.glob(dest.name + ".old-*"):
-            self._reap(leftover)
         tmp = snaps_root / f"{dest.name}.tmp{os.getpid()}.{time.time_ns()}"
         tmp.mkdir(parents=True)
         try:
             for path in sorted(src.rglob("*")):
                 if path.is_file():
                     rel = path.relative_to(src)
-                    _link_or_copy(path, tmp / rel)
+                    # Leases lock the metadata inode. Give each pin its own
+                    # inode so an unrelated lease cannot block its collection.
+                    if rel == Path("build_meta.json"):
+                        shutil.copyfile(path, tmp / rel)
+                    else:
+                        _link_or_copy(path, tmp / rel)
             created_at = time.time()
             with self.transaction():
                 self.db.execute(
-                    """INSERT OR REPLACE INTO snapshot_pins
+                    """INSERT INTO snapshot_pins
                          (pin_id, generation, shard_relpaths_json, snapshot_dir,
                           created_at, reason, checkpoint_step)
                        VALUES (?, ?, ?, ?, ?, ?, ?)""",
@@ -697,13 +701,7 @@ class ShardCache:
                         None if checkpoint_step is None else int(checkpoint_step),
                     ),
                 )
-                trash = None
-                if dest.exists():
-                    trash = snaps_root / f"{dest.name}.old-{time.time_ns()}"
-                    os.rename(dest, trash)
                 os.rename(tmp, dest)
-            if trash is not None:
-                self._reap(trash)
         finally:
             if tmp.exists():
                 shutil.rmtree(tmp, ignore_errors=True)
@@ -718,6 +716,12 @@ class ShardCache:
         if removed:
             self._reap(self._snapshot_dir(pin_id))
         return bool(removed)
+
+    def _oldest_resume_generation(self) -> int:
+        # Keep intermediate immutable views for logical catch-up after a
+        # crash. Rebuilding them from today's resident pool changes membership.
+        row = self.db.execute("SELECT MIN(generation) FROM snapshot_pins").fetchone()
+        return self.current_generation if row[0] is None else int(row[0])
 
     def physical_bytes(self):
         """Bytes allocated to the store and all views, counting hardlinks once."""
@@ -784,6 +788,7 @@ class ShardCache:
             self._publish_generation(link_gen)
 
         current = self.current_generation
+        oldest_resume = self._oldest_resume_generation()
         for stale in sorted(self.root_dir.glob("view_gen*")):
             try:
                 stale_gen = int(stale.name[len("view_gen"):])
@@ -795,6 +800,7 @@ class ShardCache:
                 and stale_gen != current
                 and stale_gen != current - 1
                 and stale_gen != link_gen
+                and (stale_gen <= oldest_resume or stale_gen > current)
             ):
                 self._reap(stale)
 
@@ -914,12 +920,14 @@ class ShardCache:
         # non-managing rank observed through the symlink may still be
         # mid-cycle on the previous generation — and drop anything older.
         # Live leases extend that grace for arbitrarily slow consumers.
+        oldest_resume = self._oldest_resume_generation()
         for stale in sorted(self.root_dir.glob("view_gen*")):
             try:
                 stale_gen = int(stale.name[len("view_gen"):])
             except ValueError:
                 continue
-            if stale_gen < generation - 1 and stale.is_dir() and not stale.is_symlink():
+            if (stale_gen <= oldest_resume and stale_gen < generation - 1
+                    and stale.is_dir() and not stale.is_symlink()):
                 self._reap(stale)
 
         # Admission owns eviction. A consumer must not mistake the producer's
@@ -1298,6 +1306,8 @@ class ShardCache:
         generation re-charges its usage exactly once (P0-1).
         """
         config = dict(config)
+        if int(generation) == VAL_METADATA_GENERATION and self.validation_panel_hash():
+            raise InfraError("cannot replace frozen validation metadata")
         fp = config.setdefault("preprocess_fingerprint", preprocess_fingerprint(config))
         prior = self.db.execute("SELECT config_json FROM metadata LIMIT 1").fetchone()
         if prior and json.loads(prior[0]).get("preprocess_fingerprint", fp) != fp:
@@ -1433,6 +1443,49 @@ class ShardCache:
             return None
         return json.loads(row[0]), json.loads(row[1]), json.loads(row[2])
 
+    def validation_panel_hash(self, rows=None, subjects=None) -> Optional[str]:
+        row = self.db.execute("SELECT value FROM cache_meta WHERE key='validation_panel'").fetchone()
+        if not row:
+            return None
+        panel = json.loads(row[0])
+        digest = panel.get("validation_panel_sha256")
+        if digest and digest != self.panel_digest(panel):
+            raise InfraError("validation panel SHA-256 mismatch")
+        if digest and rows is not None:
+            hashes = {r["shard_relpath"]: [r["payload_sha256"], r["manifest_sha256"]]
+                      for r in rows if r["split"] == SPLIT_TO_ID["val"]}
+            if hashes != panel["shard_hashes"] or sorted(subjects) != panel["subjects"]:
+                raise InfraError("published validation membership differs from frozen panel")
+        return digest
+
+    @staticmethod
+    def panel_digest(panel: Mapping[str, Any]) -> str:
+        identity = {k: panel[k] for k in (
+            "campaign", "dataset_ids", "subjects", "window_ids", "shard_hashes"
+        )}
+        return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+    def validation_ready(self) -> bool:
+        if not self.generation_is_complete(VAL_METADATA_GENERATION):
+            return False
+        required = self.db.execute(
+            "SELECT 1 FROM cache_meta WHERE key='validation_required'"
+        ).fetchone()
+        return not required or bool(self.validation_panel_hash())
+
+    def ready_generations(self, after: int) -> Dict[int, int]:
+        """Count tokens only for complete, resident, unpublished train sets."""
+        rows = self.db.execute(
+            """SELECT generation, config_json, shards_json FROM metadata
+               WHERE generation > ? ORDER BY generation""", (max(-1, after),)
+        )
+        resident = {r[0] for r in self.db.execute(
+            "SELECT shard_relpath FROM shards WHERE state='resident' AND split=0 AND generation>?",
+            (after,),
+        )}
+        return {int(g): int(json.loads(cfg).get("valid_tokens", 0))
+                for g, cfg, shards in rows if resident.issuperset(json.loads(shards or "[]"))}
+
     def generation_is_complete(self, generation: int) -> bool:
         """True when metadata is registered and every shard it lists is resident."""
         row = self.db.execute(
@@ -1495,6 +1548,9 @@ class ShardCache:
         such generations are abandoned by design (generation numbers are
         monotonic, never reused).
         """
+        if self.db.execute("SELECT 1 FROM cache_meta WHERE key='catalog_replay'").fetchone():
+            nxt = max(-1, self.current_generation) + 1
+            return nxt if self.generation_is_complete(nxt) else None
         rows = self.db.execute(
             "SELECT generation FROM metadata WHERE generation > ? ORDER BY generation ASC",
             # Clamp at -1: validation rows live at generation -1 and must never
@@ -1521,10 +1577,7 @@ class ShardCache:
         # starvation rather than erroring, since the streaming producer
         # legitimately registers early train generations while validation is
         # still being filled.
-        val_ready = self.db.execute(
-            "SELECT 1 FROM metadata WHERE generation = ?", (VAL_METADATA_GENERATION,)
-        ).fetchone() is not None
-        nxt = self.next_complete_generation() if val_ready else None
+        nxt = self.next_complete_generation() if self.validation_ready() else None
         if nxt is None:
             if strict_determinism:
                 raise GenerationStarvationError(
@@ -1551,6 +1604,8 @@ class ShardCache:
                 f"cannot advance backwards: current generation is {self.current_generation}"
             )
         with self._mutation_locked():
+            if not self.validation_ready():
+                raise ValueError("no complete validation metadata or frozen validation panel")
             # Re-check under the lock: another process may have completed
             # this very advance while we waited.
             if generation == self.current_generation and self._symlink_generation() == generation:
@@ -1692,6 +1747,7 @@ class ShardCache:
             "recordings_sha256": _sha256_file(recordings_path),
             "splits_sha256": _sha256_file(splits_path),
             "generation": generation,
+            "validation_panel_sha256": self.validation_panel_hash(rows, val_subjects),
             "campaign_id": self.db.execute("SELECT value FROM cache_meta WHERE key='campaign_id'").fetchone()[0],
             "identity_registry": identity,
             "preprocess_fingerprint": config.get("preprocess_fingerprint"),

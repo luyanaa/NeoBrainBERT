@@ -287,6 +287,10 @@ class EEGTrainer:
         self._exposure: Dict[str, Any] = {}
         self._exposure_since_check = 0
         self._exposure_window_sum = 0
+        self._interval_draws = {}
+        self._logged_windows = set()
+        self._logged_base = ()
+        self._logged_tokens = 0
         # Data-wait accounting: time spent inside next() on the loader —
         # the honest measure of whether input pipeline or compute is the
         # bottleneck.  Accumulated per rank, merged with exposure.
@@ -500,7 +504,7 @@ class EEGTrainer:
         # Global throughput: sum valid/padded tokens across ranks over the
         # wall-clock interval.  samples/tokens_per_sec above stay rank-local.
         counts = torch.tensor(
-            [float(self._interval_tokens), float(self._interval_padded_tokens)],
+            [self._interval_tokens, self._interval_padded_tokens], dtype=torch.int64,
             device=self.accelerator.device,
         )
         counts = self.accelerator.reduce(counts, reduction="sum")
@@ -553,6 +557,12 @@ class EEGTrainer:
         self._interval_step_times = []
         self._interval_loader_wait = 0.0
         self._interval_start = now
+        if self.stream_consumer is not None and self.stream_consumer.growing:
+            self._logged_tokens += int(global_valid)
+            fresh = self._first_exposure_tokens()
+            self.stream_consumer.publish_consumption(
+                self._logged_tokens, global_valid / dt, self.global_step, fresh_rate=fresh / dt,
+            )
         if self.stream_consumer is not None:
             self._stream_log_metrics(payload)
         self.accelerator.log(payload, step=self.global_step)
@@ -771,14 +781,37 @@ class EEGTrainer:
         except FileNotFoundError:
             pass
 
+    def _first_exposure_tokens(self) -> int:
+        """Deduplicate actual draws across ranks, intervals and checkpoint resumes.
+
+        Generation of birth is not freshness: a replay can draw a previously
+        unseen window, and a new generation can repeat a window in one batch.
+        """
+        draws = self._interval_draws
+        if self.accelerator.num_processes > 1:
+            pairs = torch.tensor(list(draws.items()), dtype=torch.int64,
+                                 device=self.accelerator.device).reshape(-1, 2)
+            pairs = self.accelerator.pad_across_processes(pairs, dim=0, pad_index=-1)
+            draws = dict(self.accelerator.gather(pairs).cpu().tolist())
+            draws.pop(-1, None)
+        base = self._logged_base
+        seen = self._logged_windows
+        fresh = sum(tokens for uid, tokens in draws.items()
+                    if uid not in seen and (uid >= len(base) or not base[uid]))
+        # A merge replaces the histogram, never mutates it. Compare against
+        # the previous interval's baseline even if a save happened mid-log.
+        self._logged_base = self._exposure.get("window_counts", ())
+        if base is not self._logged_base:
+            seen.clear()
+        seen.update(draws)
+        self._interval_draws.clear()
+        return fresh
+
     def _stream_log_metrics(self, payload: Dict[str, Any]) -> None:
         consumer = self.stream_consumer
         if consumer is None or not hasattr(consumer, "status_snapshot"):
             return
-        try:
-            snap = consumer.status_snapshot()
-        except Exception:
-            return
+        snap = consumer.status_snapshot()
         for key, value in snap.items():
             if isinstance(value, (int, float)) and not isinstance(value, bool):
                 name = str(key)
@@ -787,20 +820,10 @@ class EEGTrainer:
                 payload[name] = float(value)
         limit = getattr(self, "exposure_max_valid_tokens", 0)
         rate = float(payload.get("performance/global_valid_tokens_per_sec", 0.0) or 0.0)
-        acc = getattr(self, "accelerator", None)
-        if (
-            (acc is None or getattr(acc, "is_main_process", False))
-            and getattr(consumer, "growing", False)
-            and hasattr(consumer, "publish_consumption")
-            and hasattr(self, "_exposure")
-        ):
-            try:
-                consumed_tokens = int(self._exposure.get("valid_tokens", 0)) + int(self._exposure_window_sum)
-                consumer.publish_consumption(consumed_tokens, rate, self.global_step)
-            except Exception:
-                pass
         if limit:
-            current = int(self._exposure.get("valid_tokens", 0)) + int(self._exposure_window_sum)
+            current = self._logged_tokens if consumer.growing else (
+                int(self._exposure.get("valid_tokens", 0)) + int(self._exposure_window_sum)
+            )
             remaining_tokens = max(0, int(limit) - current)
             payload["stream/exposure_remaining_tokens"] = float(remaining_tokens)
             if rate > 0:
@@ -873,6 +896,9 @@ class EEGTrainer:
         }
         consumer.configure_sampling(self._exposure, resuming=state is not None)
         return bool(
+            ((state or {}).get("stream_state", {}).get("paused_for_data")
+             and state["stream_state"]["generation"] == consumer.generation)
+            or
             (consumer.max_cycle_steps and
              self.global_step - self._cycle_state["cycle_start_step"] >= consumer.max_cycle_steps)
             or (consumer.max_cycle_tokens and
@@ -898,8 +924,9 @@ class EEGTrainer:
                 exposure_summary["snapshot_token_mix"] = mix
         checkpoint.publish(self, state)
 
-    def _load_state(self) -> Optional[dict]:
-        root = checkpoint.resolve(self)
+    def _load_state(self, root=None) -> Optional[dict]:
+        if root is None:
+            root = checkpoint.resolve(self.output_dir, self.accelerator)
         if root is None:
             return None
         state = json.loads((root / "trainer_state.json").read_text())
@@ -931,6 +958,10 @@ class EEGTrainer:
                 "trainer.resume_ignore_fingerprint."
             )
         self._exposure = load_sidecar(str(root / "exposure_state.npz"))
+        self._logged_windows.clear()
+        self._interval_draws.clear()
+        self._logged_base = self._exposure.get("window_counts", ())
+        self._logged_tokens = int(self._exposure.get("valid_tokens", 0))
         self.accelerator.load_state(input_dir=str(root))
         rng_path = root / f"mask_rng_rank{self.accelerator.process_index}.pt"
         self.generator.set_state(torch.load(rng_path, map_location="cpu", weights_only=True))
@@ -940,7 +971,7 @@ class EEGTrainer:
         self.epoch_step = int(state.get("epoch_step", 0))
         return state
 
-    def fit(self, dataloader, val_dataloader=None) -> int:
+    def fit(self, dataloader, val_dataloader=None, *, resume_root=None) -> int:
         """Run until ``max_steps`` optimizer steps have completed."""
         bucket_sampler = getattr(dataloader, "batch_sampler", None)
         is_bucket_sampler = bool(
@@ -993,7 +1024,7 @@ class EEGTrainer:
         self._train_dataset = None if streaming else getattr(dataloader, "dataset", None)
         state = None
         if self.resume:
-            state = self._load_state()
+            state = self._load_state(resume_root)
             if state is not None:
                 self._exposure_stop_reason_text = self._exposure_stop_reason(summarize(self._exposure))
                 if streaming and state.get("stream_state"):
@@ -1111,8 +1142,12 @@ class EEGTrainer:
                     fresh = None
                     if raw_gens is not None and streaming:
                         fresh = raw_gens.detach().cpu().numpy() == self.stream_consumer.generation
+                    uids = raw_uids.detach().cpu().numpy()
+                    if streaming and self.stream_consumer.growing:
+                        for uid, count in zip(uids, per_draw):
+                            self._interval_draws.setdefault(int(uid), int(count))
                     self._exposure_tracker.observe(
-                        raw_uids.detach().cpu().numpy(),
+                        uids,
                         None if raw_sids is None else raw_sids.detach().cpu().numpy(),
                         valid_now,
                         total_now - valid_now,

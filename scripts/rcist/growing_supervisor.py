@@ -3,7 +3,8 @@
 
 Usage:
     growing_supervisor.py --cache-dir DIR --output-dir DIR \
-        [--poll-seconds 10] [--heartbeat-timeout 900] -- <trainer argv>
+        [--stream-config FILE] [--poll-seconds 10] [--heartbeat-timeout 120]
+        [--no-progress-timeout 1800] [--supervisor-max-wait 7200] -- <trainer argv>
 
 Never writes training markers; the trainer owns output_dir/paused_for_data.json.
 Runs argv, waits for the next complete cache generation after a clean pause,
@@ -14,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import subprocess
@@ -74,7 +76,10 @@ def _next_complete_generation(cache_dir: Path, paused_generation: int) -> Option
                 "SELECT shard_relpath FROM shards WHERE state='resident'"
             ).fetchall()
         }
+        replay = db.execute("SELECT 1 FROM cache_meta WHERE key='catalog_replay'").fetchone()
         for generation, shards_json in rows:
+            if replay and generation != paused_generation + 1:
+                return None
             expected = json.loads(shards_json) if shards_json else []
             if all(rel in resident for rel in expected):
                 return int(generation)
@@ -98,10 +103,17 @@ def _wait_for_next_generation(
     paused_generation: int,
     poll_seconds: float,
     heartbeat_timeout: float,
+    no_progress_timeout: float = 1800,
+    supervisor_max_wait: float = 7200,
 ) -> Tuple[str, Optional[int]]:
     started = time.monotonic()
     last_notice = started
+    progress_at = started
+    progress = None
+    deadline = started + supervisor_max_wait
     while True:
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"supervisor maximum wait exceeded after generation {paused_generation}")
         generation = _next_complete_generation(cache_dir, paused_generation)
         if generation is not None:
             return "generation", generation
@@ -121,16 +133,25 @@ def _wait_for_next_generation(
                     fresh = (time.time() - float(heartbeat)) < heartbeat_timeout
                 except (TypeError, ValueError):
                     fresh = False
-            if not fresh and now - last_notice >= max(30.0, heartbeat_timeout):
+            marker = (status.get("generation"), status.get("last_progress_at"),
+                      status.get("bytes_downloaded"))
+            if marker != progress:
+                progress, progress_at = marker, now
+            if fresh and now - progress_at >= no_progress_timeout:
+                raise RuntimeError(f"producer alive but no progress for {no_progress_timeout:g}s")
+            if not fresh and now - last_notice >= heartbeat_timeout:
                 print(
                     "[supervisor] producer heartbeat missing/stale; waiting for producer recovery",
                     flush=True,
                 )
                 last_notice = now
-        elif now - last_notice >= max(30.0, heartbeat_timeout):
+        elif now - last_notice >= heartbeat_timeout:
             print("[supervisor] producer status missing; waiting for producer", flush=True)
             last_notice = now
-        time.sleep(max(0.01, poll_seconds))
+        remaining = deadline - now
+        if status and fresh:
+            remaining = min(remaining, progress_at + no_progress_timeout - now)
+        time.sleep(max(0.0, min(remaining, poll_seconds, heartbeat_timeout)))
 
 
 def _run(argv: list[str]) -> int:
@@ -146,7 +167,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--cache-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--poll-seconds", type=float, default=10.0)
-    parser.add_argument("--heartbeat-timeout", type=float, default=900.0)
+    parser.add_argument("--stream-config", type=Path)
+    parser.add_argument("--heartbeat-timeout", type=float)
+    parser.add_argument("--no-progress-timeout", type=float)
+    parser.add_argument("--supervisor-max-wait", type=float)
     parser.add_argument("trainer_argv", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     trainer_argv = list(args.trainer_argv)
@@ -154,8 +178,24 @@ def main(argv: Optional[list[str]] = None) -> int:
         trainer_argv = trainer_argv[1:]
     if not trainer_argv:
         parser.error("missing trainer argv after --")
-    if args.poll_seconds <= 0 or args.heartbeat_timeout <= 0:
-        parser.error("poll-seconds and heartbeat-timeout must be positive")
+    config = args.stream_config
+    if config is None and "--stream-config" in trainer_argv:
+        config = Path(trainer_argv[trainer_argv.index("--stream-config") + 1])
+    watchdog = {}
+    if config is not None:
+        import yaml
+        watchdog = yaml.safe_load(config.read_text(encoding="utf-8"))["stream"].get("watchdog", {})
+    for attr, key, default in (
+        ("heartbeat_timeout", "heartbeat_timeout_seconds", 120),
+        ("no_progress_timeout", "no_progress_timeout_seconds", 1800),
+        ("supervisor_max_wait", "supervisor_max_wait_seconds", 7200),
+    ):
+        if getattr(args, attr) is None:
+            setattr(args, attr, float(watchdog.get(key, default)))
+    if any(not math.isfinite(v) or v <= 0 for v in (
+        args.poll_seconds, args.heartbeat_timeout, args.no_progress_timeout, args.supervisor_max_wait
+    )):
+        parser.error("watchdog and poll intervals must be positive and finite")
 
     cache_dir = args.cache_dir.expanduser()
     output_dir = args.output_dir.expanduser()
@@ -189,6 +229,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             int(generation),
             args.poll_seconds,
             args.heartbeat_timeout,
+            args.no_progress_timeout,
+            args.supervisor_max_wait,
         )
         if result == "finished":
             print(

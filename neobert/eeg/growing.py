@@ -28,6 +28,10 @@ from .cache import CachePressureError, InfraError, VAL_METADATA_GENERATION, prep
 from .ingest import _get
 from .producer import Producer, ProducerError
 from .shards import IdAllocator, _read_table, _write_table, _sha256_file
+from .shard_catalog import (
+    CatalogAccessError, CatalogError, IncompleteBatchError, RedirectSecurityError,
+    RetryableCatalogError,
+)
 from .stream_config import resolve_growing_config, resolve_token_buffer_config
 
 log = logging.getLogger("neobert.eeg.growing")
@@ -134,6 +138,10 @@ class GrowingProducer(Producer):
         self.validation_datasets = {
             str(ds).lower() for ds in (growing.get("validation_datasets") or [])
         }
+        validation = self.stream_cfg.get("validation") or {}
+        self.require_all_validation = validation.get("require_all_datasets", True)
+        if not validation.get("freeze_before_training", True) or not validation.get("immutable_after_start", True):
+            raise ValueError("growing campaigns require frozen, immutable validation")
         self.history_generations = int(growing.get("history_generations", 1) or 0)
         vmax = growing.get("validation_max_bytes")
         self.validation_max_bytes = None if vmax in (None, 0) else int(vmax)
@@ -250,9 +258,17 @@ class GrowingProducer(Producer):
         self._state = self._load_state()
         self._buffer_paused = bool(self._state.get("buffer_paused", False))
         self._val_panel = self._load_validation_panel()
+        self._configure_validation()
         self._normalize_state()
         self._load_metrics()
+        self._rate_baseline = dict(self._metrics)
+        self._ledger_dirty = False
         self._resolve_replay_ledger(growing)
+        if self._replay_mode:
+            with self.cache.transaction():
+                self.cache.db.execute("INSERT OR IGNORE INTO cache_meta VALUES ('catalog_replay', '1')")
+        elif self.cache.db.execute("SELECT 1 FROM growing_batches LIMIT 1").fetchone():
+            self._export_ledger()
         # Fresh process: never inherit a stale terminal-looking error/finished
         # from a previous run.  Publish immediately before the first long fetch.
         self._state.pop("error", None)
@@ -389,21 +405,24 @@ class GrowingProducer(Producer):
         if not plans:
             self._write_status("failed", finished=False, error=f"replay ledger has no plans: {path}")
             raise ProducerError(f"replay ledger has no plans: {path}")
+        expected = 0
+        for plan in plans:
+            if plan.get("status", "admitted") != "admitted" or plan.get("split") == "val":
+                continue
+            if plan.get("generation") != expected:
+                raise ProducerError(f"non-contiguous replay ledger: expected generation {expected}")
+            expected += 1
         self._replay_lines = plans
         log.info("replay mode: loaded %d plans from %s", len(plans), path)
 
     def _normalize_state(self) -> None:
         state = self._state
-        val_registered = self.cache.db.execute(
-            "SELECT 1 FROM metadata WHERE generation = ?", (VAL_METADATA_GENERATION,)
-        ).fetchone() is not None
-        if val_registered:
-            state["val_done"] = True
+        state["val_done"] = self.cache.validation_ready()
         row = self.cache.db.execute(
             "SELECT MAX(generation) FROM metadata WHERE generation >= 0"
         ).fetchone()
         registered_next = int(row[0]) + 1 if row and row[0] is not None else 0
-        state["next_generation"] = max(int(state.get("next_generation", 0)), registered_next)
+        state["next_generation"] = registered_next
         # Retire unregistered train debris left by a crashed batch (fail-closed:
         # never let a half-admitted generation look complete).
         for (gen,) in self.cache.db.execute(
@@ -413,10 +432,7 @@ class GrowingProducer(Producer):
             if self.cache.db.execute(
                 "SELECT 1 FROM metadata WHERE generation = ?", (int(gen),)
             ).fetchone() is None:
-                try:
-                    self.cache.retire_generation(int(gen))
-                except Exception:
-                    pass
+                self.cache.retire_generation(int(gen))
         self._allocator = IdAllocator(
             db=self.cache.db,
             recording_id=int(state.get("next_recording_id", 0)),
@@ -434,32 +450,38 @@ class GrowingProducer(Producer):
         into a new generation with the same recording_ids).
         """
         rows = self.cache.db.execute(
-            "SELECT generation, config_json FROM metadata WHERE generation >= 0"
+            "SELECT generation, config_json FROM metadata ORDER BY generation"
         ).fetchall()
+        for dataset, entry in self._val_panel["datasets"].items():
+            rows.append((VAL_METADATA_GENERATION, json.dumps(dict(entry, dataset=dataset, split="val"))))
         backfilled = 0
         with self.cache.transaction():
             for gen, config_json in rows:
-                try:
-                    cfg = json.loads(config_json or "{}")
-                except ValueError:
-                    continue
+                cfg = json.loads(config_json or "{}")
                 batch_key = cfg.get("batch_key")
                 if not batch_key:
                     continue
                 existing = self.cache.db.execute(
-                    "SELECT status FROM growing_batches WHERE batch_key = ?",
+                    "SELECT status, plan_json FROM growing_batches WHERE batch_key = ?",
                     (str(batch_key),),
                 ).fetchone()
                 if existing is not None and existing[0] == "admitted":
                     continue
+                fields = batch_key.split("|")
+                source = cfg.get("source") or fields[0]
+                sha = cfg.get("meta_sha256") or (fields[-2] if len(fields) >= 5 else "")
                 split_raw = str(cfg.get("split") or "train").lower()
                 split_name = "val" if split_raw in ("val", "validation", "1") else "train"
                 plan = {
+                    **(json.loads(existing[1]) if existing and existing[1] else {}),
+                    "source": source, "meta_sha256": sha, "revision": cfg.get("catalog_revision"),
                     "event": "batch_plan", "version": 1, "reconciled": True,
                     "batch_key": str(batch_key), "status": "admitted",
                     "generation": int(gen), "split": split_name,
                     "dataset": cfg.get("dataset"), "batch_id": cfg.get("batch_id"),
                 }
+                if cfg.get("batch"):
+                    plan["batch"] = cfg["batch"]
                 self.cache.db.execute(
                     """INSERT OR REPLACE INTO growing_batches
                          (batch_key, source, dataset, batch_id, revision, meta_sha256,
@@ -467,12 +489,19 @@ class GrowingProducer(Producer):
                           retry_count, next_retry_at, retry_kind)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'admitted', NULL, ?, ?, 0, NULL, NULL)""",
                     (
-                        str(batch_key), str(cfg.get("source") or ""), str(cfg.get("dataset") or ""),
+                        str(batch_key), source, str(cfg.get("dataset") or ""),
                         str(cfg.get("batch_id") or ""), str(cfg.get("catalog_revision") or ""),
-                        str(cfg.get("meta_sha256") or ""), split_name, int(gen),
+                        sha, split_name, int(gen),
                         time.time(), json.dumps(plan, sort_keys=True),
                     ),
                 )
+                # A deleted validation row must not move to the end of the
+                # ledger: replay would assign different recording/window IDs.
+                if cfg.get("ledger_position") is not None:
+                    self.cache.db.execute(
+                        "UPDATE OR IGNORE growing_batches SET rowid=? WHERE batch_key=?",
+                        (cfg["ledger_position"], batch_key),
+                    )
                 backfilled += 1
         if backfilled:
             log.warning("startup reconciliation backfilled %d admitted batch ledger rows", backfilled)
@@ -517,14 +546,15 @@ class GrowingProducer(Producer):
     # status / metrics
 
     def _update_rates(self) -> None:
-        elapsed_h = max((time.monotonic() - self._started_at) / 3600.0, 1.0 / 3600.0)
-        self._metrics["new_windows_per_hour"] = round(self._metrics["new_windows"] / elapsed_h, 3)
-        self._metrics["growth_windows_per_hour"] = round(
-            self._metrics["growth_windows"] / elapsed_h, 3
-        )
-        self._metrics["batches_per_hour"] = round(
-            self._metrics["admitted_batches"] / elapsed_h, 3
-        )
+        elapsed = max(time.monotonic() - self._started_at, 1e-3)
+        for key, label in (("new_windows", "new_windows"), ("growth_windows", "growth_windows"),
+                           ("admitted_batches", "batches")):
+            self._metrics[label + "_per_hour"] = round(
+                (self._metrics[key] - self._rate_baseline[key]) * 3600 / elapsed, 3
+            )
+        rate = (self._metrics["admitted_valid_tokens"] - self._rate_baseline["admitted_valid_tokens"]) / elapsed
+        self._metrics["producer_admitted_valid_tokens_per_second"] = round(rate, 3)
+        self._metrics["admitted_valid_tokens_per_second"] = round(rate, 3)
 
     def _write_status(
         self,
@@ -561,6 +591,8 @@ class GrowingProducer(Producer):
                 "generation": int(self._state.get("next_generation", 0)),
                 "consumer_generation": int(self.cache.current_generation),
                 "validation_fixed": bool(self._state.get("val_done")),
+                "validation_panel_sha256": self._val_panel.get("validation_panel_sha256"),
+                "ledger_export_pending": self._ledger_dirty,
                 "metrics": metrics,
             }
             for k, v in metrics.items():
@@ -658,6 +690,34 @@ class GrowingProducer(Producer):
         with self._ledger_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(dict(event), sort_keys=True) + "\n")
 
+    def _ledger_failed(self, exc: OSError) -> None:
+        self._ledger_dirty = True
+        self._metrics["ledger_export_errors"] = self._metrics.get("ledger_export_errors", 0) + 1
+        log.error("catalog ledger export failed; SQLite plans retained for re-export: %s", exc)
+
+    def _export_ledger(self) -> None:
+        """Replace even a torn final line from authoritative terminal plans."""
+        path = self._ledger_path
+        tmp = path.with_suffix(".jsonl.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tmp.open("w", encoding="utf-8") as handle:
+                for (plan,) in self.cache.db.execute(
+                    "SELECT plan_json FROM growing_batches WHERE status != 'retry_wait' ORDER BY rowid"
+                ):
+                    handle.write(plan + "\n")
+            os.replace(tmp, path)
+            self._ledger_dirty = False
+        except OSError as exc:
+            self._ledger_failed(exc)
+
+    def _emit_ledger(self, event: Mapping[str, Any]) -> None:
+        if not self._ledger_dirty:
+            try:
+                self._append_ledger(event)
+            except OSError as exc:
+                self._ledger_failed(exc)
+
     def _batch_key(
         self, source_id: str, desc: Mapping[str, Any], dataset: str, batch_id: str
     ) -> str:
@@ -720,6 +780,7 @@ class GrowingProducer(Producer):
         plan = {
             "event": "batch_plan",
             "version": 1,
+            "batch_key": key,
             "source": source_id,
             "dataset": dataset,
             "batch_id": batch_id,
@@ -743,8 +804,10 @@ class GrowingProducer(Producer):
                 "priority_low_watermark": bool(self._metrics.get("prefetch_priority_low_watermark", 0)),
             }
         prior_row = self.cache.db.execute(
-            "SELECT retry_count FROM growing_batches WHERE batch_key = ?", (key,)
+            "SELECT retry_count, status FROM growing_batches WHERE batch_key = ?", (key,)
         ).fetchone()
+        if prior_row and prior_row[1] == "admitted":
+            raise InfraError(f"refusing to overwrite admitted batch {key} with {status}")
         prev_retries = int(prior_row[0]) if prior_row and prior_row[0] is not None else 0
         if status == "retry_wait":
             retry_count = prev_retries + 1
@@ -810,7 +873,7 @@ class GrowingProducer(Producer):
             log.info("skipped batch %s/%s: %s", dataset, batch_id, reason)
         elif status == "admitted":
             self._metrics["admitted_batches"] += 1
-        self._append_ledger(plan)
+        self._emit_ledger(plan)
 
     def _record_batch(
         self,
@@ -853,22 +916,26 @@ class GrowingProducer(Producer):
         dest.parent.mkdir(parents=True, exist_ok=True)
         try:
             returned = catalog.fetch(batch, relpath, dest, size, sha256)
-        except Exception as exc:
+        except (CatalogAccessError, RedirectSecurityError):
+            raise
+        except (RetryableCatalogError, IncompleteBatchError, ConnectionError, TimeoutError) as exc:
             if strict:
                 raise TransientBatchError(
                     f"fetch failed for {relpath}: {type(exc).__name__}: {exc}"
                 ) from exc
             log.debug("optional metadata fetch failed for %s: %s", relpath, exc)
             return None
+        except CatalogError as exc:
+            raise QuarantineError(f"invalid file {relpath}: {exc}") from exc
         path = Path(returned) if returned is not None else dest
         if not path.is_file():
             path = dest
         if not path.is_file():
             if strict:
-                raise TransientBatchError(f"fetch produced no file for {relpath}")
+                raise InfraError(f"fetch produced no file for {relpath}")
             return None
         if size is not None and path.stat().st_size != int(size):
-            exc = TransientBatchError(
+            exc = QuarantineError(
                 f"size mismatch for {relpath}: expected {size}, got {path.stat().st_size}"
             )
             if strict:
@@ -876,7 +943,7 @@ class GrowingProducer(Producer):
             log.warning("%s", exc)
             return None
         if sha256 and _sha256_file(path).lower() != str(sha256).lower():
-            exc = TransientBatchError(f"sha256 mismatch for {relpath}")
+            exc = QuarantineError(f"sha256 mismatch for {relpath}")
             if strict:
                 raise exc
             log.warning("%s", exc)
@@ -986,15 +1053,13 @@ class GrowingProducer(Producer):
             "SELECT value FROM cache_meta WHERE key = 'validation_panel'"
         ).fetchone()
         if row is not None and row[0]:
-            try:
-                payload = json.loads(row[0])
-            except ValueError:
-                payload = None
+            payload = json.loads(row[0])
             if isinstance(payload, Mapping) and isinstance(payload.get("datasets"), Mapping):
                 out = dict(payload)
                 out["datasets"] = dict(payload["datasets"])
                 out.setdefault("version", 1)
                 return out
+            raise InfraError("malformed validation panel in cache")
         datasets: Dict[str, Any] = {}
         for ds, bkey, bid, msha in self.cache.db.execute(
             "SELECT dataset, batch_key, batch_id, meta_sha256 FROM growing_batches "
@@ -1014,6 +1079,52 @@ class GrowingProducer(Producer):
             if val_row[1]:
                 panel["shard_relpaths"] = list(json.loads(val_row[1]))
         return panel
+
+    def _configure_validation(self) -> None:
+        if not self.validation_datasets and not self._val_panel["datasets"]:
+            return
+        policy = json.dumps([self.campaign, sorted(self.validation_datasets), self.require_all_validation])
+        with self.cache.transaction():
+            db = self.cache.db
+            db.execute("INSERT OR IGNORE INTO cache_meta(key,value) VALUES ('validation_required', ?)", (policy,))
+            if db.execute("SELECT value FROM cache_meta WHERE key='validation_required'").fetchone()[0] != policy:
+                raise ProducerError("validation campaign or dataset selection changed; use a fresh cache")
+            panel = self._val_panel
+            previous = self.cache.validation_panel_hash()
+            if panel["datasets"]:
+                self._freeze_panel(panel)
+                if previous and previous != panel.get("validation_panel_sha256"):
+                    raise ProducerError("frozen validation panel changed")
+                db.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES ('validation_panel', ?)",
+                           (json.dumps(panel, sort_keys=True),))
+
+    def _freeze_panel(self, panel: Dict[str, Any]) -> None:
+        datasets = set(panel["datasets"])
+        if not datasets.issubset(self.validation_datasets):
+            raise ProducerError("validation panel contains unconfigured datasets")
+        if self.require_all_validation and datasets != self.validation_datasets:
+            return
+        # Read the committed identity, not publisher-local IDs. Also upgrades
+        # pre-freeze caches without making up window or subject membership.
+        subjects, shards = self.cache.db.execute(
+            "SELECT subjects_json, shards_json FROM metadata WHERE generation=-1"
+        ).fetchone()
+        rels = set(json.loads(shards))
+        hashes = {}
+        windows = []
+        for rel, payload_sha, mrel, manifest_sha in self.cache.db.execute(
+            "SELECT shard_relpath,payload_sha256,manifest_relpath,manifest_sha256 "
+            "FROM shards WHERE state='resident' AND split=1"
+        ):
+            if rel in rels:
+                hashes[rel] = [payload_sha, manifest_sha]
+                fmt = "parquet" if mrel.endswith(".parquet") else "jsonl"
+                windows.extend(int(r["window_uid"]) for r in _read_table(self.cache.store_dir / mrel, fmt))
+        if not windows or rels != hashes.keys():
+            raise InfraError("incomplete validation panel cannot be frozen")
+        panel.update(version=2, campaign=self.campaign, dataset_ids=sorted(datasets),
+                     subjects=sorted(json.loads(subjects)), window_ids=sorted(windows), shard_hashes=hashes)
+        panel["validation_panel_sha256"] = self.cache.panel_digest(panel)
 
     def _plan_sub_batches(self, selected: Sequence[Mapping[str, Any]]) -> List[List[Mapping[str, Any]]]:
         """Partition train shard rows into target-sized logical sub-batches.
@@ -1057,97 +1168,30 @@ class GrowingProducer(Producer):
         cfg = self.config if isinstance(self.config, Mapping) else {}
         data_cfg = cfg.get("data") if isinstance(cfg.get("data"), Mapping) else {}
         model_cfg = cfg.get("model") if isinstance(cfg.get("model"), Mapping) else {}
-        patch = (
-            data_cfg.get("patch_samples") or data_cfg.get("patch_len")
-            or model_cfg.get("patch_len") or model_cfg.get("patch_samples")
-        )
-        stride = data_cfg.get("patch_stride") or model_cfg.get("patch_stride") or patch
-        ws = int(self.preprocess.window_samples)
-        try:
-            p = int(patch) if patch else 0
-            st = max(1, int(stride)) if stride else 1
-        except (TypeError, ValueError):
-            p, st = 0, 1
-        if p <= 0 or ws <= 0 or ws < p:
-            return 1
-        return max(1, 1 + (ws - p) // st)
+        buf = self.stream_cfg.get("buffer")
+        buf = buf if isinstance(buf, Mapping) else {}
+        patch = int(buf.get("patch_samples") or data_cfg.get("patch_samples") or data_cfg.get("patch_len")
+                    or model_cfg.get("patch_len") or model_cfg.get("patch_samples") or 32)
+        stride = int(buf.get("patch_stride") or data_cfg.get("patch_stride") or model_cfg.get("patch_stride") or patch)
+        if not 0 < patch <= self.preprocess.window_samples or stride <= 0:
+            raise ValueError("invalid stream patch geometry")
+        return 1 + (int(self.preprocess.window_samples) - patch) // stride
 
-    def _window_valid_tokens(self, n_channels: Any) -> int:
+    def _batch_rows_valid_tokens(self, manifests: Mapping[str, list]) -> int:
         override = self.token_buffer_cfg.get("tokens_per_window")
         if override is not None:
-            return max(1, int(override))
+            return int(override) * sum(map(len, manifests.values()))
         try:
-            ch = int(n_channels)
-        except (TypeError, ValueError):
-            ch = 0
-        return max(1, ch) * self._time_tokens_per_window()
+            channels = sum(int(win["valid_mask_hex"], 16).bit_count()
+                           for rows in manifests.values() for win in rows)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise QuarantineError("invalid window channel mask") from exc
+        return channels * self._time_tokens_per_window()
 
-    def _batch_rows_valid_tokens(
-        self, selected: Sequence[Mapping[str, Any]], rec_by_ext: Mapping[int, Mapping[str, Any]]
-    ) -> int:
-        """Estimate valid tokens of index rows using per-recording channel counts.
-
-        Recordings carry ``n_channels`` so 19-channel and 128-channel batches
-        with identical window counts are weighted by their real token cost.
-        """
-        total = 0
-        default_chs = [
-            int(r["n_channels"]) for r in rec_by_ext.values() if r.get("n_channels")
-        ]
-        default_ch = int(round(sum(default_chs) / len(default_chs))) if default_chs else 19
-        for row in selected:
-            w = int(row.get("n_rows", 0) or 0)
-            if "n_channels" in row and row.get("n_channels"):
-                ch = int(row["n_channels"])
-            else:
-                ch = default_ch
-            total += w * self._window_valid_tokens(ch)
-        return int(total)
-
-    def _metadata_tokens_map(self) -> Tuple[Dict[int, int], set]:
-        tokens_map: Dict[int, int] = {}
-        resident_gens: set = set()
-        rows_by_gen = {
-            int(g): int(n or 0)
-            for g, n in self.cache.db.execute(
-                "SELECT generation, SUM(n_rows) FROM shards "
-                "WHERE generation >= 0 AND split = 0 GROUP BY generation"
-            ).fetchall()
-        }
-        for gen, n in self.cache.db.execute(
-            "SELECT generation, SUM(n_rows) FROM shards "
-            "WHERE generation >= 0 AND split = 0 AND state = 'resident' GROUP BY generation"
-        ).fetchall():
-            if int(n or 0) > 0:
-                resident_gens.add(int(gen))
-        for gen, recs_json, cfg_json in self.cache.db.execute(
-            "SELECT generation, recordings_json, config_json FROM metadata WHERE generation >= 0"
-        ).fetchall():
-            g = int(gen)
-            try:
-                cfg = json.loads(cfg_json or "{}")
-            except ValueError:
-                cfg = {}
-            val = cfg.get("valid_tokens")
-            if isinstance(val, (int, float)) and not isinstance(val, bool) and int(val) > 0:
-                tokens_map[g] = int(val)
-                continue
-            try:
-                recs = json.loads(recs_json or "[]")
-            except ValueError:
-                recs = []
-            chs = [int(r["n_channels"]) for r in recs if isinstance(r, Mapping) and r.get("n_channels")]
-            avg_ch = sum(chs) / len(chs) if chs else 19.0
-            tokens_map[g] = int(round(rows_by_gen.get(g, 0) * avg_ch * self._time_tokens_per_window()))
-        return tokens_map, resident_gens
-
-    def _observe_token_consumption(
-        self, tokens_map: Mapping[int, int]
-    ) -> Tuple[float, int]:
+    def _observe_token_consumption(self) -> Tuple[float, float]:
         now = time.time()
-        cur_gen = int(self.cache.current_generation)
         report_tps = 0.0
-        report_tokens = 0
+        fresh_tps = 0.0
         try:
             data = json.loads(
                 (self.cache_dir / "consumer_status.json").read_text(encoding="utf-8")
@@ -1159,34 +1203,11 @@ class GrowingProducer(Producer):
                 )
                 if now - updated <= timeout:
                     report_tps = max(0.0, float(data.get("global_valid_tokens_per_sec", 0.0) or 0.0))
-                    report_tokens = max(0, int(data.get("valid_tokens_consumed", 0) or 0))
+                    fresh_tps = max(0.0, float(data.get("fresh_valid_tokens_per_second", 0) or 0))
         except (OSError, ValueError, TypeError):
             pass
 
-        st_raw = self._state.get("token_consumption")
-        st = dict(st_raw) if isinstance(st_raw, Mapping) else {}
-        prev_gen = st.get("generation")
-        if prev_gen is None or cur_gen < int(prev_gen):
-            st = {"generation": cur_gen, "ts": now, "total_tokens": 0, "rate_tps": 0.0}
-            self._state["token_consumption"] = st
-        elif cur_gen > int(prev_gen):
-            delta = sum(
-                int(t) for g, t in tokens_map.items() if int(prev_gen) < int(g) <= cur_gen
-            )
-            dt = max(now - float(st.get("ts", now)), 1e-3)
-            obs_tps = float(st.get("rate_tps", 0.0) or 0.0)
-            if delta > 0:
-                obs_tps = delta / dt
-            st.update({
-                "generation": cur_gen, "ts": now,
-                "total_tokens": int(st.get("total_tokens", 0) or 0) + delta,
-                "rate_tps": obs_tps,
-            })
-            self._state["token_consumption"] = st
-        obs_tps = float(st.get("rate_tps", 0.0) or 0.0)
-        total_tokens = int(st.get("total_tokens", 0) or 0)
-        measured_tps = report_tps if report_tps > 0 else max(0.0, obs_tps)
-        return measured_tps, max(total_tokens, report_tokens)
+        return report_tps, fresh_tps
 
     def _token_watermark_decision(
         self, *, is_val: bool, forced_generation: Optional[int] = None
@@ -1194,28 +1215,21 @@ class GrowingProducer(Producer):
         """Single token-watermark gate and metrics snapshot entry.
 
         High watermark pauses NEW train downloads once ready tokens exceed the
-        high watermark and keeps them paused until ready tokens drop strictly
-        below the low watermark (hysteresis).  Validation, replay and explicit
+        high watermark and keeps them paused until ready tokens reach or
+        fall below the low watermark. Validation, replay and explicit
         ``force=True`` never block on token watermarks; ``max_prefetch_ahead``
         and ``quota_bytes`` remain independent hard caps.
         """
         enabled = bool(self.token_buffer_cfg.get("enabled", False))
         ready_tokens = 0
         n_ready = 0
-        measured_tps = 0.0
+        measured_tps, fresh_tps = self._observe_token_consumption()
         low_t = 0
         high_t = 0
         if enabled:
-            tokens_map, resident_gens = self._metadata_tokens_map()
-            current = int(self.cache.current_generation)
-            min_gen = max(0, current + 1)
-            ready_gens = [
-                g for g in sorted(tokens_map)
-                if g >= min_gen and g in resident_gens and tokens_map[g] > 0
-            ]
-            ready_tokens = sum(tokens_map[g] for g in ready_gens)
-            n_ready = len(ready_gens)
-            measured_tps, _ = self._observe_token_consumption(tokens_map)
+            ready = self.cache.ready_generations(self.cache.current_generation)
+            ready_tokens = sum(ready.values())
+            n_ready = len(ready)
             low_t = int(self.token_buffer_cfg["low_watermark_tokens"])
             high_t = int(self.token_buffer_cfg["high_watermark_tokens"])
 
@@ -1228,7 +1242,7 @@ class GrowingProducer(Producer):
         block = False
         if not bypass:
             if self._buffer_paused:
-                if ready_tokens < low_t:
+                if ready_tokens <= low_t:
                     self._buffer_paused = False
                 else:
                     block = True
@@ -1239,19 +1253,17 @@ class GrowingProducer(Producer):
             self._state["buffer_paused"] = self._buffer_paused
 
         low_active = bool(enabled and ready_tokens < low_t)
-        elapsed_s = max(time.monotonic() - self._started_at, 1e-3)
         self._metrics.update(
             ready_buffer_tokens=int(ready_tokens),
             ready_buffer_generations=int(n_ready),
-            consumed_valid_tokens_per_second=round(eff_tps, 3) if enabled else 0,
+            consumed_valid_tokens_per_second=round(measured_tps, 3),
+            trainer_consumed_valid_tokens_per_second=round(measured_tps, 3),
+            fresh_valid_tokens_per_second=round(fresh_tps, 3),
             buffer_remaining_seconds=round(ready_tokens / eff_tps, 3) if enabled else 0,
             low_watermark_tokens=int(low_t),
             high_watermark_tokens=int(high_t),
             buffer_paused_high_watermark=int(self._buffer_paused),
             prefetch_priority_low_watermark=int(low_active),
-            admitted_valid_tokens_per_second=round(
-                float(self._metrics.get("admitted_valid_tokens", 0)) / elapsed_s, 3
-            ),
         )
         return block, {
             "ready_buffer_tokens": int(ready_tokens),
@@ -1333,7 +1345,7 @@ class GrowingProducer(Producer):
         fmt = "parquet" if mrel.endswith(".parquet") else "jsonl"
         try:
             rows = _read_table(raw_path, fmt)
-        except Exception as exc:
+        except (ValueError, TypeError, KeyError) as exc:
             raise QuarantineError(f"cannot read manifest {mrel}: {exc}") from exc
         if len(rows) != int(row.get("n_rows", len(rows))):
             raise QuarantineError(
@@ -1457,8 +1469,10 @@ class GrowingProducer(Producer):
         if forced_split is not None and not desc.get("split") and desc_split:
             desc["split"] = desc_split
         key = self._batch_key(source_id, desc, dataset, batch_id)
-        prior = self._db_status(key)
-        if self._is_terminal_status(prior):
+        prior = self._retry_row(key)
+        if prior and prior[0] == "retry_wait" and prior[2] and time.time() < prior[2]:
+            return {"status": "retry_wait", "batch_key": key, "backpressure": prior[3] == "pressure"}
+        if prior and self._is_terminal_status(prior[0]):
             return {"status": "exists", "batch_key": key, "dataset": dataset, "batch_id": batch_id}
 
         # Immutable batch identity: the same (source,dataset,batch_id,split)
@@ -1512,16 +1526,24 @@ class GrowingProducer(Producer):
         try:
             try:
                 payload = catalog.metadata(desc)
-            except Exception as exc:
+            except (CatalogAccessError, RedirectSecurityError):
+                raise
+            except (RetryableCatalogError, IncompleteBatchError, ConnectionError, TimeoutError) as exc:
                 raise TransientBatchError(
                     f"catalog metadata fetch failed: {type(exc).__name__}: {exc}"
                 ) from exc
+            except (CatalogError, ValueError, KeyError, TypeError) as exc:
+                raise QuarantineError(f"invalid catalog metadata: {exc}") from exc
             if not isinstance(payload, Mapping):
                 raise QuarantineError("catalog metadata returned non-mapping")
             meta = payload.get("meta") or {}
             splits = payload.get("splits") or {}
             index_rows = list(payload.get("index") or [])
             recordings = list(payload.get("recordings") or [])
+            if (not isinstance(meta, Mapping) or not isinstance(splits, Mapping)
+                    or any(not isinstance(row, Mapping) for row in index_rows)
+                    or any(not isinstance(row, Mapping) for row in recordings)):
+                raise QuarantineError("invalid metadata schema")
             if not meta or not splits or not index_rows or not recordings:
                 raise QuarantineError("metadata incomplete (meta/splits/index/recordings)")
             if meta.get("version") not in (None, "layer2_v2"):
@@ -1586,20 +1608,18 @@ class GrowingProducer(Producer):
                     and all(s == 1 for s in split_flags)
                 )
             split_name = "val" if is_val else "train"
-            if is_val and self._val_dataset_admitted(dataset):
+            if is_val and (self._val_panel.get("validation_panel_sha256") or self._val_dataset_admitted(dataset)):
                 return decide(
                     "skipped", f"validation dataset {dataset} already admitted",
                     split="val",
                 )
 
-            if forced_generation is not None:
-                generation = int(forced_generation)
-            elif is_val:
-                generation = VAL_METADATA_GENERATION
-            else:
-                generation = int(self._state.get("next_generation", 0))
+            generation = VAL_METADATA_GENERATION if is_val else int(self._state["next_generation"])
+            if forced_generation is not None and int(forced_generation) != generation:
+                raise ProducerError(f"replay expected {forced_generation}, next generation is {generation}")
+            if not is_val:
                 current = max(int(self.cache.current_generation), -1)
-                if not self._force_once and generation - current > self.max_prefetch_ahead:
+                if (forced_generation is not None or not self._force_once) and generation - current > self.max_prefetch_ahead:
                     return {
                         "status": "blocked", "batch_key": key,
                         "generation": generation, "split": split_name,
@@ -1948,13 +1968,13 @@ class GrowingProducer(Producer):
                     raise
                 except QuarantineError:
                     raise
-                except Exception as exc:
+                except ValueError as exc:
                     raise QuarantineError(
                         f"cache admission failed for {row['shard_relpath']}: {exc}"
                     ) from exc
                 admitted.append(str(row["shard_relpath"]))
 
-            batch_valid_tokens = self._batch_rows_valid_tokens(selected, rec_by_ext)
+            batch_valid_tokens = self._batch_rows_valid_tokens(manifest_rows)
             reg_config = {
                 **asdict(self.preprocess),
                 "target_sfreq": float(meta.get("target_sfreq", self.preprocess.target_sfreq)),
@@ -1970,6 +1990,7 @@ class GrowingProducer(Producer):
                 "dataset": dataset,
                 "batch_id": batch_id,
                 "batch_key": key,
+                "source": source_id, "meta_sha256": meta_sha_value, "batch": dict(desc),
                 "source_batch_id": str(desc.get("source_batch_id") or batch_id),
                 "split": split_name,
                 "valid_tokens": int(batch_valid_tokens),
@@ -1984,6 +2005,9 @@ class GrowingProducer(Producer):
             # admitted ledger row (or vice versa).
             new_panel: Optional[Dict[str, Any]] = None
             with self.cache.transaction():
+                reg_config["ledger_position"] = self.cache.db.execute(
+                    "SELECT COALESCE(MAX(rowid), 0) + 1 FROM growing_batches"
+                ).fetchone()[0]
                 if is_val:
                     prior_val = self.cache.db.execute(
                         "SELECT recordings_json, subjects_json, shards_json "
@@ -2034,6 +2058,8 @@ class GrowingProducer(Producer):
                         "batch_key": key,
                         "batch_id": batch_id,
                         "meta_sha256": meta_sha_value,
+                        "source": source_id, "batch": dict(desc), "catalog_revision": desc.get("revision"),
+                        "ledger_position": reg_config["ledger_position"],
                         "shard_relpaths": sorted(admitted),
                         "subjects": sorted(used_subjects),
                         "recording_ids": sorted(int(r["recording_id"]) for r in new_recordings),
@@ -2053,6 +2079,7 @@ class GrowingProducer(Producer):
                         ),
                         "updated_at": time.time(),
                     }
+                    self._freeze_panel(new_panel)
                     self.cache.db.execute(
                         "INSERT OR REPLACE INTO cache_meta (key, value) VALUES ('validation_panel', ?)",
                         (json.dumps(new_panel, sort_keys=True),),
@@ -2071,40 +2098,6 @@ class GrowingProducer(Producer):
                     key, source_id, desc, dataset, batch_id, "admitted", None,
                     split_name, int(generation),
                 )
-            if new_panel is not None:
-                self._val_panel = new_panel
-
-            # Transaction committed: emit non-DB side effects and advance cursors.
-            self._record_batch_effects(
-                key, source_id, dataset, batch_id, "admitted", None, batch_plan
-            )
-            windows = sum(int(row.get("n_rows", 0)) for row in selected)
-            batch_bytes = sum(int(row.get("size_bytes", 0)) for row, *_ in rows_to_admit)
-            self._metrics["admitted_shards"] += len(admitted)
-            self._metrics["bytes_admitted"] += batch_bytes
-            self._metrics["admitted_windows"] += windows
-            self._metrics["new_windows"] += windows
-            if is_val:
-                self._metrics["validation_windows"] += windows
-                self._state["val_done"] = True
-            else:
-                self._metrics["growth_windows"] += windows
-                self._metrics["train_windows"] += windows
-                self._metrics["admitted_valid_tokens"] += int(batch_valid_tokens)
-                self._state["next_generation"] = max(
-                    int(self._state.get("next_generation", 0)), int(generation) + 1
-                )
-            self._state["next_recording_id"], self._state["next_window_uid"] = (
-                self._allocator.snapshot()
-            )
-            self._save_state()
-            self._mark_progress()
-            shutil.rmtree(stage_dir, ignore_errors=True)
-            return {
-                "status": "admitted", "batch_key": key, "dataset": dataset,
-                "batch_id": batch_id, "split": split_name, "generation": int(generation),
-                "windows": windows, "shards": len(admitted),
-            }
         except QuarantineError as exc:
             # Deterministic data rejection: discard staging, quarantine forever.
             shutil.rmtree(stage_dir, ignore_errors=True)
@@ -2121,16 +2114,45 @@ class GrowingProducer(Producer):
                     "retry_wait", f"backpressure: ENOSPC ({exc})", retry_kind="pressure",
                     backpressure=True, retry_after_seconds=max(0.05, float(self.backpressure_poll_seconds)),
                 )
-            return decide("retry_wait", f"OS error: {type(exc).__name__}: {exc}", retry_kind="io")
+            raise
         except TransientBatchError as exc:
             return decide("retry_wait", str(exc), retry_kind="network")
-        except InfraError:
-            # Non-quota infrastructure errors surface to poll_once retry handling;
-            # never delete staged downloads.
-            raise
-        except Exception as exc:
-            log.warning("unexpected batch processing error for %s/%s (retrying): %s", dataset, batch_id, exc)
-            return decide("retry_wait", f"{type(exc).__name__}: {exc}", retry_kind="io")
+        else:
+            # SQLite COMMIT is irreversible. No exception here is eligible
+            # for decide("retry_wait"), including a failed state/ledger write.
+            if not is_val:
+                self._state["next_generation"] = int(generation) + 1
+            if new_panel is not None:
+                self._val_panel = new_panel
+
+            # Transaction committed: emit non-DB side effects and advance cursors.
+            self._record_batch_effects(
+                key, source_id, dataset, batch_id, "admitted", None, batch_plan
+            )
+            windows = sum(int(row.get("n_rows", 0)) for row in selected)
+            batch_bytes = sum(int(row.get("size_bytes", 0)) for row, *_ in rows_to_admit)
+            self._metrics["admitted_shards"] += len(admitted)
+            self._metrics["bytes_admitted"] += batch_bytes
+            self._metrics["admitted_windows"] += windows
+            self._metrics["new_windows"] += windows
+            if is_val:
+                self._metrics["validation_windows"] += windows
+                self._state["val_done"] = bool(self._val_panel.get("validation_panel_sha256"))
+            else:
+                self._metrics["growth_windows"] += windows
+                self._metrics["train_windows"] += windows
+                self._metrics["admitted_valid_tokens"] += int(batch_valid_tokens)
+            self._state["next_recording_id"], self._state["next_window_uid"] = (
+                self._allocator.snapshot()
+            )
+            self._save_state()
+            self._mark_progress()
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            return {
+                "status": "admitted", "batch_key": key, "dataset": dataset,
+                "batch_id": batch_id, "split": split_name, "generation": int(generation),
+                "windows": windows, "shards": len(admitted),
+            }
 
     # ------------------------------------------------------------------
     # polling
@@ -2139,6 +2161,7 @@ class GrowingProducer(Producer):
         self._force_once = bool(force)
         self._metrics["catalog_polls"] += 1
         ready: List[Tuple[str, Any, Mapping[str, Any]]] = []
+        quarantined: List[Dict[str, Any]] = []
         pending_total = 0
         all_sealed = bool(self._sources)
         poll_failed = 0
@@ -2149,7 +2172,7 @@ class GrowingProducer(Producer):
             catalog = self._catalog_for(source_id)
             try:
                 result = catalog.poll()
-            except Exception as exc:
+            except (RetryableCatalogError, TimeoutError, ConnectionError) as exc:
                 # A 429/5xx/network blip during discovery must never kill the
                 # producer or masquerade as sealed EOF.  Back off and retry.
                 poll_failed += 1
@@ -2160,7 +2183,17 @@ class GrowingProducer(Producer):
             result = dict(result or {})
             all_sealed = all_sealed and bool(result.get("sealed"))
             pending = result.get("pending") or []
-            pending_total += len(pending) if isinstance(pending, (list, tuple, set)) else int(bool(pending))
+            for item in pending:
+                if not isinstance(item, Mapping) or item.get("status") != "invalid":
+                    pending_total += 1
+                    continue
+                dataset = str(item.get("dataset", "")).lower()
+                batch_id = "invalid:" + str(item.get("root", dataset))
+                key = self._batch_key(source_id, item, dataset, batch_id)
+                if not self._db_status(key):
+                    self._record_batch(key, source_id, item, dataset, batch_id, "quarantined",
+                                       str(item.get("reason")), None, None)
+                    quarantined.append({"dataset": dataset, "batch_id": batch_id, "reason": item.get("reason")})
             batches = result.get("batches") or []
             self._metrics["catalog_ready"] += len(batches)
             last_revision = result.get("revision", last_revision)
@@ -2209,7 +2242,7 @@ class GrowingProducer(Producer):
                     ]
                     sig = (str(self._current_sequence or ""), tuple(order_keys))
                     if sig != self._last_priority_ledger_sig:
-                        self._append_ledger({
+                        self._emit_ledger({
                             "event": "prefetch_priority",
                             "version": 1,
                             "time": time.time(),
@@ -2237,7 +2270,6 @@ class GrowingProducer(Producer):
                 )
 
         admitted: List[Dict[str, Any]] = []
-        quarantined: List[Dict[str, Any]] = []
         blocked = False
         buffer_paused_poll = False
         unprocessed_ready = 0
@@ -2264,7 +2296,9 @@ class GrowingProducer(Producer):
             ):
                 # Deferred retry: not due yet this poll.
                 continue
-            if blocked:
+            if blocked and not (
+                dataset in self.validation_datasets and self._normalize_split(desc.get("split")) == "val"
+            ):
                 unprocessed_ready += 1
                 continue
             try:
@@ -2284,16 +2318,6 @@ class GrowingProducer(Producer):
                     f"backpressure: {exc}", None, None, retry_kind="pressure",
                 )
                 blocked = True
-                continue
-            except Exception as exc:
-                log.warning("retryable error on %s/%s: %s", dataset, batch_id, exc)
-                try:
-                    self._record_batch(
-                        key, source_id, desc, dataset, batch_id, "retry_wait",
-                        f"{type(exc).__name__}: {exc}", None, None, retry_kind="io",
-                    )
-                except Exception:
-                    pass
                 continue
             if result.get("status") == "split":
                 sub_blocked = False
@@ -2398,6 +2422,7 @@ class GrowingProducer(Producer):
         admitted: List[Dict[str, Any]] = []
         quarantined: List[Dict[str, Any]] = []
         blocked = False
+        self._state["finished"] = False
         for plan in self._replay_lines:
             batch = plan.get("batch")
             if not isinstance(batch, Mapping):
@@ -2420,11 +2445,20 @@ class GrowingProducer(Producer):
             ).lower()
             batch_id = str(batch.get("batch_id") or batch.get("id") or plan.get("batch_id") or "")
             key = self._batch_key(source_id, batch, dataset, batch_id)
-            if self._is_terminal_status(self._db_status(key)):
-                continue
-            if blocked:
-                continue
+            if source_id not in {sid for sid, _ in self._sources}:
+                raise ProducerError(f"unknown replay source {source_id!r}")
             recorded_status = str(plan.get("status") or "admitted")
+            row = self.cache.db.execute(
+                "SELECT status,generation,next_retry_at,retry_kind FROM growing_batches WHERE batch_key=?",
+                (key,),
+            ).fetchone()
+            if row and self._is_terminal_status(row[0]):
+                if row[:2] != (recorded_status, plan.get("generation")):
+                    raise ProducerError(f"replay diverged for {key}: {row[:2]}")
+                continue
+            if row and row[2] and time.time() < row[2]:
+                blocked = row[3] == "pressure"
+                break
             if recorded_status in ("quarantined", "skipped"):
                 self._record_batch(
                     key, source_id, batch, dataset, batch_id, recorded_status,
@@ -2436,8 +2470,6 @@ class GrowingProducer(Producer):
                         "reason": plan.get("reason"),
                     })
                 continue
-            if source_id not in {sid for sid, _ in self._sources}:
-                source_id = self._sources[0][0]
             try:
                 result = self._process_batch(
                     source_id,
@@ -2455,44 +2487,17 @@ class GrowingProducer(Producer):
                     "status": "quarantined", "reason": reason,
                     "dataset": dataset, "batch_id": batch_id,
                 }
-            except Exception as exc:
-                reason = f"{type(exc).__name__}: {exc}"
-                self._record_batch(
-                    key, source_id, batch, dataset, batch_id, "retry_wait",
-                    reason, plan.get("split"), plan.get("generation"),
-                    retry_kind="network",
-                )
-                result = {
-                    "status": "retry_wait", "reason": reason,
-                    "dataset": dataset, "batch_id": batch_id,
-                }
-            if result.get("status") == "blocked":
-                blocked = True
-                continue
-            if result.get("status") == "admitted":
-                admitted.append(result)
-            elif result.get("status") == "quarantined":
-                quarantined.append(result)
-
-        remaining = False
-        for plan in self._replay_lines:
-            batch = plan.get("batch") if isinstance(plan.get("batch"), Mapping) else plan
-            source_id = str(plan.get("source") or (self._sources[0][0] if self._sources else ""))
-            dataset = str(
-                batch.get("dataset") or batch.get("dataset_id") or plan.get("dataset") or ""
-            ).lower()
-            batch_id = str(batch.get("batch_id") or batch.get("id") or plan.get("batch_id") or "")
-            key = self._batch_key(source_id, batch, dataset, batch_id)
-            if not self._is_terminal_status(self._db_status(key)):
-                remaining = True
+            if result["status"] in ("blocked", "retry_wait"):
+                blocked = result["status"] == "blocked" or bool(result.get("backpressure"))
                 break
-        finished = (not remaining) and (not blocked)
-        if finished:
-            state_name = "finished"
-        elif blocked:
-            state_name = "backpressure"
+            if result["status"] != "admitted":
+                raise ProducerError(f"replay expected admitted batch {key}, got {result}")
+            admitted.append(result)
         else:
-            state_name = "idle"
+            self._state["finished"] = True
+        finished = self._state["finished"]
+        remaining = not finished
+        state_name = "finished" if finished else "backpressure" if blocked else "retry_wait"
         self._state["finished"] = bool(finished)
         self._save_state()
         status = self._write_status(state_name, finished=finished, pending_count=int(remaining))
@@ -2511,24 +2516,19 @@ class GrowingProducer(Producer):
         any stale ``error`` key.
         """
         try:
+            if self._ledger_dirty:
+                self._export_ledger()
             if self._replay_mode:
                 return self._poll_replay(force)
             return self._poll_normal(force)
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"
-            log.warning("poll iteration failed (will retry): %s", message)
             self._state["finished"] = False
-            self._state.pop("error", None)
-            self._state["last_error"] = message
-            try:
-                self._save_state()
-            except Exception:
-                pass
-            status = self._write_status(
-                "retry_wait", finished=False, pending_count=1, last_error=message
-            )
-            status["retry_after_seconds"] = max(0.05, self.retry_initial_seconds)
-            return status
+            if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
+                return self._write_status("backpressure", finished=False, pending_count=1, last_error=message)
+            self._state["error"] = message
+            self._write_status("failed", finished=False, error=message)
+            raise
 
     # ------------------------------------------------------------------
     # daemon loop

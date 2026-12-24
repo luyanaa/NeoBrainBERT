@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import shutil
+import logging
 import sqlite3
 import threading
 import time
@@ -264,7 +265,8 @@ class AcquisitionSession:
         while not self.stopped.wait(self.interval):
             try:
                 self._beat()
-            except OSError as error:
+            except Exception as error:
+                logging.getLogger(__name__).exception("producer heartbeat failed")
                 self.error = error
                 break
 
@@ -279,8 +281,6 @@ class AcquisitionSession:
         try:
             self.release_committed()
             yield
-            if self.error:
-                raise self.error
         except BaseException as exc:
             failure = exc
             raise
@@ -302,6 +302,8 @@ class AcquisitionSession:
                     pass
             else:
                 self.path.unlink(missing_ok=True)
+            if failure is None and self.error is not None:
+                raise self.error
 
     # ------------------------------------------------------------------
     # network quota and transfer

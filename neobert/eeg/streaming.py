@@ -22,10 +22,12 @@ newest available generation, which is the replay-padding-consistent policy.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import os
+import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
 import tempfile
@@ -37,8 +39,8 @@ from torch.utils.data import DataLoader
 
 from .cache import GenerationStarvationError, ShardCache, ViewLease
 from .data import EEGCollator, resolve_pin_memory
-from .shards import DistributedChannelBucketSampler, ShardedEEGDataset
-from .stream_config import resolve_growing_config
+from .shards import DistributedChannelBucketSampler, ShardedEEGDataset, _sha256_file
+from .stream_config import resolve_growing_config, resolve_token_buffer_config, resolve_watchdog
 
 log = logging.getLogger(__name__)
 
@@ -94,6 +96,8 @@ class StreamConsumer:
         recover_terminal: bool = False,
         growing: Optional[Mapping[str, Any]] = None,
         recovery: Optional[Mapping[str, Any]] = None,
+        buffer: Optional[Mapping[str, Any]] = None,
+        watchdog: Optional[Mapping[str, Any]] = None,
     ) -> None:
         self.cache = cache
         from .pipeline import EEGDataConfig  # lazy: pipeline imports streaming
@@ -142,6 +146,10 @@ class StreamConsumer:
             stv.get("producer_heartbeat_timeout", 900.0)
         )
         self.progress_timeout = float(stv.get("progress_timeout_seconds", 0))
+        if watchdog is not None:
+            limits = resolve_watchdog({"watchdog": watchdog})
+            self.producer_heartbeat_timeout = limits["heartbeat_timeout_seconds"]
+            self.progress_timeout = limits["no_progress_timeout_seconds"]
         if (self.starvation_poll_seconds <= 0 or self.producer_heartbeat_timeout <= 0
                 or self.max_starvation_wait_seconds < 0 or self.progress_timeout < 0):
             raise ValueError("invalid starvation poll/heartbeat/progress timeout")
@@ -190,6 +198,13 @@ class StreamConsumer:
         self.growing = grow_resolved is not None
         grow = dict(grow_resolved or {})
         self.growing_cfg = grow
+        self.buffer = resolve_token_buffer_config({
+            "buffer": buffer, "max_prefetch_ahead": (buffer or {}).get("max_prefetch_ahead", 2)
+        })
+        self._configured_panel = {str(ds).lower() for ds in grow.get("validation_datasets", [])}
+        self._last_fresh_rate = 0.0
+        self._context_generation = None
+        self._context = {}
         self.pause_after_idle_seconds = float(
             grow.get("pause_after_idle_seconds", 1800.0)
         )
@@ -236,17 +251,19 @@ class StreamConsumer:
     def _metadata_context(self, generation: Optional[int] = None) -> Dict[str, Any]:
         """Catalog/hash/sequence provenance from cache metadata if present."""
         gen = self.generation if generation is None else int(generation)
-        try:
-            row = self.cache.db.execute(
-                "SELECT config_json, shards_json FROM metadata WHERE generation = ?",
-                (gen,),
-            ).fetchone()
-            if row is None:
-                return {}
-            cfg = json.loads(row[0] or "{}")
-            shards = json.loads(row[1]) if row[1] else []
-        except Exception:
+        if gen == self._context_generation:
+            return self._context
+        rows = self.cache.db.execute(
+            """SELECT config_json,shards_json,NULL,NULL FROM metadata WHERE generation=?
+               UNION ALL
+               SELECT NULL,NULL,payload_sha256,manifest_sha256 FROM shards
+               WHERE generation=? AND split=0 AND state='resident' ORDER BY 3,4""",
+            (gen, gen),
+        )
+        first = next(rows, None)
+        if first is None or first[0] is None:
             return {}
+        cfg = json.loads(first[0])
         out: Dict[str, Any] = {}
         for key in ("catalog_hash", "sequence", "catalog_sequence"):
             if key in cfg:
@@ -255,23 +272,16 @@ class StreamConsumer:
             out["sequence"] = cfg["catalog_sequence"]
         if "campaign" in cfg:
             out["campaign"] = cfg["campaign"]
-        rows = self.cache.db.execute(
-            """SELECT payload_sha256, manifest_sha256 FROM shards
-                 WHERE state = 'resident' AND split = 0 AND generation = ?""",
-            (gen,),
-        ).fetchall()
-        if rows:
-            import hashlib
-            digest = hashlib.sha256()
-            for payload, manifest in sorted(rows):
-                digest.update(str(payload).encode("ascii"))
-                digest.update(b":")
-                digest.update(str(manifest).encode("ascii"))
-                digest.update(b"\n")
-            out.setdefault("members_sha256", digest.hexdigest())
-            out.setdefault("member_count", len(rows))
-        if shards and not out.get("member_count"):
-            out["member_count"] = len(shards)
+        digest = hashlib.sha256()
+        count = 0
+        for _, _, payload, manifest in rows:
+            digest.update(f"{payload}:{manifest}\n".encode("ascii"))
+            count += 1
+        if count:
+            out.update(members_sha256=digest.hexdigest(), member_count=count)
+        elif first[1]:
+            out["member_count"] = len(json.loads(first[1]))
+        self._context_generation, self._context = gen, out
         return out
 
     def _append_ledger(self, event: Dict[str, Any]) -> None:
@@ -351,7 +361,7 @@ class StreamConsumer:
             kwargs["prefetch_factor"] = cfg.prefetch_factor
         return DataLoader(dataset, **kwargs)
 
-    def open(self, *, view_override: Optional[Path] = None) -> DataLoader:
+    def open(self, *, view_override: Optional[Path] = None, resuming: bool = False) -> DataLoader:
         """Build (or rebuild) the train loader over the current generation view.
 
         Called once before training starts and internally after every
@@ -366,7 +376,8 @@ class StreamConsumer:
         import weakref
 
         if view_override is None:
-            self._await_view()
+            if not resuming and self._loader is None:
+                self._await_view()
             lease = self.cache.lease_view()
             self._pinned_view_path = None
         else:
@@ -374,6 +385,15 @@ class StreamConsumer:
             self._pinned_view_path = lease.path
         try:
             dataset = self._build_dataset(lease.path)
+            digest = self.cache.validation_panel_hash()
+            if digest != dataset.meta.get("validation_panel_sha256") or (self._configured_panel and not digest):
+                raise StreamStateError("view does not match the frozen validation panel")
+            if self._configured_panel:
+                policy = self.cache.db.execute(
+                    "SELECT value FROM cache_meta WHERE key='validation_required'"
+                ).fetchone()
+                if not policy or set(json.loads(policy[0])[1]) != self._configured_panel:
+                    raise StreamStateError("configured validation datasets differ from frozen campaign")
         except BaseException:
             lease.close()
             raise
@@ -395,7 +415,7 @@ class StreamConsumer:
         return self._loader
 
     def publish_consumption(
-        self, valid_tokens: int, tokens_per_sec: float, global_step: int
+        self, valid_tokens: int, tokens_per_sec: float, global_step: int, *, fresh_rate: Optional[float] = None
     ) -> None:
         """Publish consumption rate/progress for growing producer token watermarks.
 
@@ -405,6 +425,8 @@ class StreamConsumer:
         """
         self._last_consumption_tokens = int(valid_tokens)
         self._last_consumption_rate = max(0.0, float(tokens_per_sec or 0.0))
+        if fresh_rate is not None:
+            self._last_fresh_rate = float(fresh_rate)
         self._last_global_step = int(global_step)
         if not (self.growing and self.manages_cache):
             return
@@ -415,6 +437,9 @@ class StreamConsumer:
             "global_step": int(global_step),
             "valid_tokens_consumed": int(valid_tokens),
             "global_valid_tokens_per_sec": float(self._last_consumption_rate),
+            "trainer_consumed_valid_tokens_per_second": self._last_consumption_rate,
+            "fresh_valid_tokens_per_second": self._last_fresh_rate,
+            "repeat_valid_tokens_per_second": max(0.0, self._last_consumption_rate - self._last_fresh_rate),
             "state": str(self.state),
         }
         path = self.cache.root_dir / "consumer_status.json"
@@ -564,24 +589,52 @@ class StreamConsumer:
         torch.distributed.broadcast_object_list(objects, src=0)
         return objects[0]
 
+    def _startup_decision(self) -> dict:
+        published = (self.cache.root_dir / "view").exists()
+        status = self._producer_status()
+        if status.get("action") == "error" and self.growing:
+            return status
+        if self.growing and self._configured_panel and not self.cache.validation_panel_hash():
+            if status.get("action") == "eof":
+                return {"action": "error", "reason": "sealed EOF before validation panel was frozen"}
+            return {}
+        if self.growing and self.buffer["enabled"]:
+            current = self.cache.current_generation
+            ready = self.cache.ready_generations(current - 1 if published else -1)
+            tokens = sum(ready.values())
+            minimum = self.buffer["min_startup_generations"]
+            target = self.buffer["startup_tokens"]
+            if len(ready) < minimum or tokens < target:
+                if status.get("action") == "eof":
+                    if not ready or (target and not tokens):
+                        return {"action": "error", "reason": "sealed EOF without usable training tokens"}
+                    log.warning("sealed EOF: starting with %d generations, %d tokens", len(ready), tokens)
+                else:
+                    producer = self._read_producer_file("producer_status.json") or {}
+                    if (len(ready) >= self.buffer["max_prefetch_ahead"] + int(published)
+                            or tokens >= self.buffer["high_watermark_tokens"]
+                            or producer.get("state") == "backpressure"):
+                        return {"action": "error", "reason": (
+                            f"unreachable startup buffer: {len(ready)}/{minimum} generations, "
+                            f"{tokens}/{target} valid tokens; check max_prefetch_ahead and disk quota"
+                        )}
+                    return {}
+        if published or (self.manages_cache and self.cache.try_advance(
+                strict_determinism=self.strict_determinism and not self.growing) is not None):
+            return {"action": "ready"}
+        return {} if status.get("action") == "paused_for_data" else status
+
     def _await_view(self) -> None:
         deadline = time.monotonic() + self.startup_timeout
         while True:
             result = None
             if self.manages_cache or self.world_size == 1:
                 try:
-                    ready = (self.cache.root_dir / "view").exists()
-                    if not ready and self.manages_cache:
-                        ready = self.cache.try_advance(strict_determinism=self.strict_determinism) is not None
-                    result = {"action": "ready"} if ready else self._producer_status()
+                    result = self._startup_decision()
                     if not result and time.monotonic() >= deadline:
                         result = {"action": "timeout"}
                 except Exception as exc:
-                    if self.growing and time.monotonic() < deadline:
-                        log.warning("transient startup poll error (will retry): %s", exc)
-                        result = {}
-                    else:
-                        result = {"action": "error", "reason": str(exc)}
+                    result = {"action": "error", "reason": str(exc)}
             result = self._broadcast(result) or {}
             action = result.get("action")
             if action == "ready":
@@ -592,14 +645,12 @@ class StreamConsumer:
                 raise GenerationStarvationError(result.get("reason", "producer finished without a view"))
             if not self.growing and result:
                 raise GenerationStarvationError(result.get("reason", "producer finished without a view"))
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"no complete generation published within {self.startup_timeout}s")
             # 5s, not 0.1s: a tighter loop makes non-zero ranks busy-spin inside
             # broadcast_object_list collectives — on MTT hardware that spins
             # the GPU at ~100% util for hours of starvation wait. Startup
             # timeouts are measured in tens of minutes; 5s poll latency is
             # noise against that budget.
-            time.sleep(5.0)
+            time.sleep(min(5.0, max(0.0, deadline - time.monotonic())))
 
     def _final_decision(self):
         if self.exhausted:
@@ -623,6 +674,13 @@ class StreamConsumer:
             return dict(self._terminal_decision)
         if self.final_cycles and self.eof_policy in ("freeze_snapshot", "fixed_epochs"):
             return self._final_decision()
+        if self._pinned_view_path is not None and self.generation < self.cache.current_generation:
+            target = self.generation + 1
+            path = self.cache.root_dir / f"view_gen{target}"
+            if not path.is_dir():
+                return {"action": "error", "reason": f"missing intermediate snapshot generation {target}"}
+            self._idle_since = None
+            return {"action": "advance", "generation": target, "view_override": str(path)}
         view = self.cache.try_advance()
         if view is not None:
             self._idle_since = None
@@ -758,7 +816,7 @@ class StreamConsumer:
             if "waited_seconds" in decision:
                 event["waited_seconds"] = decision["waited_seconds"]
             self._append_ledger(event)
-            self.open()
+            self.open(view_override=decision.get("view_override"))
             return True
 
         if action == "replay":
@@ -880,60 +938,55 @@ class StreamConsumer:
                 out["cache_usage_bytes"] / out["cache_quota_bytes"]
                 if out["cache_quota_bytes"] else 0.0
             )
-        except Exception:
-            pass
+        except (OSError, sqlite3.Error):
+            log.warning("cache usage unavailable", exc_info=True)
         try:
-            rows = self.cache.db.execute(
-                "SELECT generation, config_json FROM metadata WHERE generation > ? ORDER BY generation",
-                (int(self.generation),),
-            ).fetchall()
-            ready_tokens = 0
-            ready_gens = 0
-            for _gen, cfg_raw in rows:
-                cfg = json.loads(cfg_raw or "{}")
-                vt = cfg.get("valid_tokens")
-                if isinstance(vt, (int, float)) and not isinstance(vt, bool) and int(vt) > 0:
-                    ready_tokens += int(vt)
-                    ready_gens += 1
-            out["ready_buffer_tokens"] = int(ready_tokens)
-            out["ready_buffer_generations"] = int(ready_gens)
+            ready = self.cache.ready_generations(self.generation)
+            ready_tokens = sum(ready.values())
+            out["ready_buffer_tokens"] = ready_tokens
+            out["ready_buffer_generations"] = len(ready)
+            out["trainer_consumed_valid_tokens_per_second"] = self._last_consumption_rate
+            out["fresh_valid_tokens_per_second"] = self._last_fresh_rate
+            out["repeat_valid_tokens_per_second"] = max(0.0, self._last_consumption_rate - self._last_fresh_rate)
+            if self.buffer["enabled"]:
+                out["buffer_remaining_seconds"] = ready_tokens / self.buffer["reference_tokens_per_second"]
             if self._last_consumption_rate > 0:
                 out["consumed_valid_tokens_per_second"] = float(self._last_consumption_rate)
                 out["buffer_remaining_seconds"] = float(ready_tokens) / self._last_consumption_rate
-        except Exception:
-            pass
-        for name in ("producer_status.json", "producer_state.json"):
-            try:
-                st = json.loads((self.cache.root_dir / name).read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            if not isinstance(st, Mapping):
+        except (ValueError, TypeError, sqlite3.Error):
+            log.warning("stream buffer status unavailable", exc_info=True)
+        metrics = {}
+        for name in ("producer_state.json", "producer_status.json"):
+            st = self._read_producer_file(name)
+            if st is None:
                 continue
             hb = self._as_finite_float(st.get("heartbeat_at"))
             if hb is not None:
                 out["producer_heartbeat_age_seconds"] = max(0.0, time.time() - hb)
-            out["producer_finished"] = 1.0 if st.get("finished") else 0.0
-            metrics = st.get("metrics")
-            if isinstance(metrics, Mapping):
-                for raw_key, value in metrics.items():
-                    if isinstance(value, bool) or not isinstance(value, (int, float)):
-                        continue
-                    key = str(raw_key)
-                    if key.startswith("catalog_"):
-                        out[f"catalog/{key[len('catalog_'):]}"] = float(value)
-                    elif key.startswith("next_") or key in (
-                        "qc_accepted_windows", "admitted_bytes_total", "bytes_received",
-                    ):
-                        out[f"stream/{key}"] = float(value)
-                    elif (
-                        key.startswith(("admitted_", "new_windows", "growth_windows"))
-                        or key.endswith("_per_hour")
-                        or key in ("bytes_admitted", "validation_windows", "train_windows")
-                    ):
-                        out[f"growth/{key}"] = float(value)
-                    else:
-                        out[f"growth/{key}"] = float(value)
-            break
+            if "finished" in st:
+                out["producer_finished"] = float(bool(st["finished"]))
+            for key, value in st.items():
+                if key.startswith("next_") or key in (
+                    "qc_accepted_windows", "admitted_bytes_total", "bytes_received",
+                    "producer_admitted_valid_tokens_per_second",
+                ):
+                    metrics[key] = value
+            for field in ("growing_metrics", "metrics"):
+                if isinstance(st.get(field), Mapping):
+                    metrics.update(st[field])
+        for key, value in metrics.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            if key.startswith("catalog_"):
+                out[f"catalog/{key[len('catalog_'):]}"] = float(value)
+            elif key.startswith("next_") or key in (
+                "qc_accepted_windows", "admitted_bytes_total", "bytes_received",
+            ):
+                out[f"stream/{key}"] = float(value)
+            else:
+                out[f"growth/{key}"] = float(value)
+            if key == "producer_admitted_valid_tokens_per_second":
+                out[key] = float(value)
         return out
 
     # ------------------------------------------------------------------
@@ -942,6 +995,7 @@ class StreamConsumer:
     def state_dict(self) -> Dict[str, Any]:
         return {
             "generation": int(self.generation),
+            "validation_panel_sha256": self._dataset.meta.get("validation_panel_sha256") if self._dataset is not None else None,
             "cycle": int(self.cycle),
             "step_offset": int(self.step_offset),
             "seed": int(self.seed),
@@ -958,24 +1012,46 @@ class StreamConsumer:
             "growing": bool(self.growing),
         }
 
-    def pin_checkpoint_snapshot(self, global_step: int) -> Optional[Dict[str, Any]]:
-        """Persistently pin the consumer's current view for crash-exact resume.
-
-        Called by ``checkpoint.publish`` AFTER the new checkpoint has been
-        atomically committed and published via ``latest_checkpoint``: replacing
-        the single ``checkpoint`` pin in one SQLite transaction releases the
-        previous checkpoint's pin only once its successor is safely durable.
-        """
-        if not self.pin_checkpoint_generation or not self.manages_cache:
-            return None
-        view = Path(self._view).resolve() if self._view is not None else None
+    def pin_checkpoint_snapshot(self, global_step: int, *, pin_id: str, owner: str) -> Dict[str, Any]:
+        """Prepare a single immutable pin before publishing its checkpoint."""
+        if not self.pin_checkpoint_generation or not self.manages_cache or self._view is None:
+            raise StreamStateError("only the cache manager can pin an open snapshot")
         return self.cache.pin_snapshot(
-            generation=int(self.generation),
-            pin_id="checkpoint",
-            source_view=view,
-            reason=f"checkpoint:{int(global_step)}",
-            checkpoint_step=int(global_step),
+            self.generation, pin_id=pin_id, source_view=self._view,
+            reason=owner, checkpoint_step=global_step,
         )
+
+    def resume_view(self, state: Mapping[str, Any], step: int) -> Optional[Path]:
+        """Validate lineage before constructing either train or validation loaders."""
+        panel = self.cache.validation_panel_hash()
+        if panel != state.get("validation_panel_sha256"):
+            raise StreamStateError("checkpoint validation panel SHA-256 mismatch")
+        if not self.pin_checkpoint_generation:
+            return None
+        generation = int(state["generation"])
+        pin_id = state.get("snapshot_pin_id", "checkpoint")
+        pin = self.cache.get_snapshot_pin(pin_id)
+        if (pin and pin["generation"] == generation and pin["checkpoint_step"] == step
+                and state.get("checkpoint_step", step) == step
+                and state.get("snapshot_generation", generation) == generation):
+            path = Path(pin["path"])
+            meta_file = path / "build_meta.json"
+            if meta_file.is_file():
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                digest = hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()
+                if (meta["generation"] != generation or meta.get("validation_panel_sha256") != panel
+                        or (pin_id != "checkpoint" and digest != state.get("snapshot_sha256"))):
+                    raise StreamStateError("checkpoint snapshot SHA-256 or generation mismatch")
+                for key in ("shard_index", "recordings", "splits"):
+                    if _sha256_file(path / meta[key + "_file"]) != meta[key + "_sha256"]:
+                        raise StreamStateError(f"checkpoint snapshot {key} SHA-256 mismatch")
+                return path.resolve()
+        if self.exact_resume:
+            raise StreamStateError(
+                f"recovery.exact_resume requires a durable snapshot pin for "
+                f"checkpoint generation {generation} at step {step}"
+            )
+        return None
 
     def load_state_dict(self, state: Mapping[str, Any], *, global_step: int = 0) -> None:
         """Restore stream coordinates, reconciling with the monotonic cache.
@@ -1001,7 +1077,8 @@ class StreamConsumer:
         cache_generation = self.cache.current_generation
         self._set_final_cycles(int(state.get("final_cycles", 0)))
         frozen_final = bool(self.final_cycles and self.eof_policy in ("freeze_snapshot", "fixed_epochs"))
-        if cache_generation != generation and (
+        pin_path = self.resume_view(state, global_step)
+        if pin_path is None and cache_generation != generation and (
             frozen_final or restored_state in ("error", "stop", "eof")
         ):
             raise StreamStateError("recovery or frozen snapshot requires the same generation")
@@ -1028,37 +1105,20 @@ class StreamConsumer:
             )
 
         non_terminal = self.state not in ("eof", "error", "stop")
-        pinned = self.cache.get_snapshot_pin("checkpoint") if self.pin_checkpoint_generation else None
-        pin_usable = (
-            pinned is not None
-            and int(pinned["generation"]) == generation
-            and (pinned["checkpoint_step"] is None or int(pinned["checkpoint_step"]) == int(global_step))
-            and Path(pinned["path"]).is_dir()
-            and (Path(pinned["path"]) / "build_meta.json").is_file()
-        )
-        if non_terminal and not frozen_final:
-            if pin_usable:
-                self.generation = generation
-                self.state = "training" if restored_state in ("training", "paused_for_data") else "starved"
-                pin_path = Path(pinned["path"])
+        if pin_path is not None:
+            if self._view != pin_path:
                 self.open(view_override=pin_path)
-                self._append_ledger(
-                    {
-                        "event": "resume",
-                        "step": int(global_step),
-                        "generation": self.generation,
-                        "cycle": self.cycle,
-                        "step_offset": self.step_offset,
-                        "recovered_terminal": recovered,
-                        "pinned_snapshot": str(pin_path),
-                    }
-                )
-                return
-            if self.exact_resume:
-                raise StreamStateError(
-                    f"recovery.exact_resume requires a durable snapshot pin for "
-                    f"checkpoint generation {generation} at step {int(global_step)}"
-                )
+            else:
+                self._pinned_view_path = pin_path
+                self._sampler.set_epoch(self.cycle)
+                self._sampler.set_step_offset(self.step_offset)
+            self._append_ledger({
+                "event": "resume", "step": int(global_step), "generation": self.generation,
+                "cycle": self.cycle, "step_offset": self.step_offset,
+                "recovered_terminal": recovered, "pinned_snapshot": str(pin_path),
+            })
+            return
+        if non_terminal and not frozen_final:
             # Resume immediate advance: when paused, the consumer is the only
             # process that advances the cache pointer, so a checkpoint at the
             # current pointer with newer complete generations already admitted
@@ -1130,7 +1190,7 @@ class StreamConsumer:
                 "recovered_terminal": recovered,
             }
         )
-        self.open()
+        self.open(resuming=True)
 
     def checkpoint_row(self, global_step: int) -> Dict[str, Any]:
         """Ledger payload recorded alongside every trainer checkpoint."""

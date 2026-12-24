@@ -18,7 +18,7 @@ from neobert.eeg.cache import CachePressureError, InfraError, ShardCache, prepro
 from neobert.eeg.governance import CorpusGovernancePolicy
 from neobert.eeg.growing import GrowingProducer
 from neobert.eeg.preprocess import PreprocessConfig
-from neobert.eeg.producer import Producer
+from neobert.eeg.producer import Producer, ProducerError
 from neobert.eeg.shard_catalog import (
     CatalogError,
     RedirectSecurityError,
@@ -1095,19 +1095,18 @@ def test_growing_admission_atomic_rollback_and_restart_reconcile(tmp_path, monke
         return result
 
     monkeypatch.setattr(prod.cache, "register_metadata", crashing_reg)
-    s1 = prod.poll_once(force=True)
-    assert s1["finished"] is False
+    with pytest.raises(RuntimeError, match="simulated power loss"):
+        prod.poll_once(force=True)
     assert prod.cache.db.execute(
         "SELECT COUNT(*) FROM metadata WHERE generation >= 0"
     ).fetchone()[0] == 0  # metadata rolled back with ledger row!
     assert prod.cache.db.execute(
         "SELECT COUNT(*) FROM growing_batches WHERE status = 'admitted'"
     ).fetchone()[0] == 0
-    assert prod.cache.db.execute(
-        "SELECT status FROM growing_batches"
-    ).fetchone()[0] == "retry_wait"
+    assert not prod.cache.db.execute(
+        "SELECT 1 FROM growing_batches WHERE status='retry_wait'"
+    ).fetchone()
     monkeypatch.setattr(prod.cache, "register_metadata", real_reg)
-    time.sleep(0.03)
     s2 = prod.poll_once(force=True)
     assert len(s2["admitted"]) == 1
     assert s2["admitted"][0]["generation"] == 0
@@ -1311,6 +1310,13 @@ def test_sub_batch_split_prefetch_gate_idempotency_and_replay(tmp_path):
     replay_cfg["stream"]["max_prefetch_ahead"] = 2
     with GrowingProducer(replay_cfg) as rprod:
         rs = rprod.poll_once(force=True)
+        assert not rs["finished"] and rs["blocked"]
+        assert [b["generation"] for b in rs["admitted"] if b["split"] == "train"] == [0, 1]
+        for _ in sub_gens:
+            if rs["finished"]:
+                break
+            assert rprod.cache.try_advance() is not None
+            rs = rprod.poll_once(force=True)
         assert rs["finished"] is True and rs["state"] == "finished"
     got_meta, got_shards = snapshot_tables(fresh_cache)
     assert got_meta == expected_meta
@@ -2057,7 +2063,7 @@ def test_download_workers_transient_failure_keeps_staging_and_recovers(tmp_path,
             try:
                 time.sleep(0.015)
                 if failing["enabled"] and relpath == first_rel:
-                    raise OSError("simulated connection reset by peer")
+                    raise ConnectionResetError("simulated connection reset by peer")
                 return real_fetch(self, desc, relpath, dest, size, sha256)
             finally:
                 with lock:
@@ -2090,7 +2096,8 @@ def test_download_workers_transient_failure_keeps_staging_and_recovers(tmp_path,
 # Token watermark prefetch and default config merge
 
 
-def test_token_watermark_hysteresis_respects_caps_and_exempts_val(tmp_path):
+@pytest.mark.parametrize("low_t", [0, 500])
+def test_token_watermark_hysteresis_respects_caps_and_exempts_val(tmp_path, low_t):
     mirror = tmp_path / "mirror"
     _write_dataset(
         mirror, "ds_wm", train_subjects=("s0", "s1", "s2", "s3", "s4", "s5"),
@@ -2098,7 +2105,7 @@ def test_token_watermark_hysteresis_respects_caps_and_exempts_val(tmp_path):
     )
     # 12 train windows / 4 windows per generation -> 4 logical train generations.
     # Explicit tokens_per_window=190 -> each train generation is exactly 760 tokens.
-    low_t, high_t = 500, 700
+    high_t = 700
     cfg = _growing_config(
         mirror, tmp_path / "cache", tmp_path / "staging",
         generation_target_windows=4,
@@ -2138,7 +2145,7 @@ def test_token_watermark_hysteresis_respects_caps_and_exempts_val(tmp_path):
             "SELECT COUNT(*) FROM metadata WHERE generation >= 0"
         ).fetchone()[0] == 1
 
-        # Consumer advances past generation 0 -> ready unpublished tokens drop to 0 < low -> resume.
+        # Even at low=0 the fully drained buffer must resume.
         prod.cache.advance_generation(0)
         s3 = prod.poll_once(force=False)
         assert s3["quarantined"] == []
@@ -2266,10 +2273,8 @@ def test_token_watermark_channel_weighting_and_consumer_rate_feedback(tmp_path):
     }
     with GrowingProducer(cfg) as prod:
         assert prod._time_tokens_per_window() == 5
-        t19 = prod._batch_rows_valid_tokens([{"n_rows": 10}], {})  # 10 * avg(19 or fallback) * 5
-        assert t19 == 10 * prod._window_valid_tokens(19)
-        w19 = prod._window_valid_tokens(19)
-        w128 = prod._window_valid_tokens(128)
+        w19 = prod._batch_rows_valid_tokens({"m": [{"valid_mask_hex": "ffff07"}]})
+        w128 = prod._batch_rows_valid_tokens({"m": [{"valid_mask_hex": "ff" * 16}]})
         assert (w128, w19) == (640, 95)  # 128-channel windows cost proportionally more tokens
 
         # Publish consumer_status.json with an explicit consumption rate.
@@ -2287,3 +2292,164 @@ def test_token_watermark_channel_weighting_and_consumer_rate_feedback(tmp_path):
         assert prod._metrics["ready_buffer_tokens"] > 0
         assert prod._metrics["admitted_valid_tokens"] > 0
 
+
+
+@pytest.mark.parametrize("failure_generation", [-1, 0])
+def test_sql_commit_survives_torn_ledger_and_recovers_train_and_validation(tmp_path, monkeypatch, failure_generation):
+    mirror, cache = tmp_path / "mirror", tmp_path / "cache"
+    _write_dataset(mirror, "nmt")
+    cfg = _growing_config(mirror, cache, tmp_path / "stage", validation_datasets=["nmt"])
+    ledger = cache / "catalog_ledger.jsonl"
+    with GrowingProducer(cfg) as prod:
+        original_append = prod._append_ledger
+        def disk_full(plan):
+            if plan["generation"] != failure_generation:
+                return original_append(plan)
+            assert prod._db_status(plan["batch_key"]) == "admitted"
+            assert prod._state["next_generation"] == plan["generation"] + 1
+            ledger.write_text('{"event":')
+            raise OSError(errno.ENOSPC, "full")
+
+        monkeypatch.setattr(prod, "_append_ledger", disk_full)
+        status = prod.poll_once()
+        assert status["ledger_export_pending"]
+        db = prod.cache.db
+        assert db.execute("SELECT generation,status FROM growing_batches ORDER BY generation").fetchall() == [
+            (-1, "admitted"), (0, "admitted"),
+        ]
+        assert prod._state["next_generation"] == 1
+        assert prod.cache.try_advance() is not None
+        monkeypatch.setattr(prod.cache, "register_metadata", lambda *a, **kw: pytest.fail("re-admission"))
+        assert prod.poll_once()["admitted"] == []
+        plans = [json.loads(line) for line in ledger.read_text().splitlines()]
+        assert [p["generation"] for p in plans] == [-1, 0]
+        plan = plans[-1]
+        with pytest.raises(InfraError, match="overwrite admitted"):
+            prod._record_batch(plan["batch_key"], "mirror", plan["batch"], "nmt", plan["batch_id"],
+                               "retry_wait", "late error", "train", None)
+        with db:
+            db.execute("DELETE FROM growing_batches WHERE split='val'")
+        ledger.unlink()
+    with GrowingProducer(cfg) as restarted:
+        assert restarted.poll_once()["admitted"] == []
+        recovered = [json.loads(line) for line in ledger.read_text().splitlines()]
+        assert [(p["generation"], p["status"]) for p in recovered] == [
+            (-1, "admitted"), (0, "admitted"),
+        ]
+        assert restarted.cache.current_generation == 0
+
+
+def test_campaign_validation_waits_freezes_and_rejects_changed_hash(tmp_path):
+    from neobert.eeg.streaming import StreamConsumer, StreamStateError
+    from .test_eeg_growing_consumer import _data_cfg
+
+    mirror, cache = tmp_path / "mirror", tmp_path / "cache"
+    cfg = _growing_config(mirror, cache, tmp_path / "stage", validation_datasets=["ds_a", "ds_b"])
+    _write_dataset(mirror, "ds_a")
+    with GrowingProducer(cfg) as prod:
+        assert not prod.poll_once()["validation_fixed"]
+        assert prod.cache.try_advance() is None
+        with pytest.raises(ValueError, match="validation"):
+            prod.cache.advance_generation(0)
+        _write_dataset(mirror, "ds_b", train_subjects=("t2",), val_subjects=("v2",))
+        assert prod.poll_once()["validation_fixed"]
+        sc = StreamConsumer(prod.cache, _data_cfg(cache), tmp_path / "events",
+                            growing=cfg["stream"]["growing"])
+        sc.open()
+        state = sc.state_dict()
+        panel = json.loads(prod.cache.db.execute(
+            "SELECT value FROM cache_meta WHERE key='validation_panel'"
+        ).fetchone()[0])
+        assert panel["dataset_ids"] == ["ds_a", "ds_b"]
+        assert set(panel["subjects"]) == {"ds_a:p_va", "ds_b:v2"}
+        assert len(set(panel["window_ids"])) == 4
+        assert set(panel["shard_hashes"]) == set(panel["shard_relpaths"])
+        assert state["validation_panel_sha256"] == panel["validation_panel_sha256"]
+        with pytest.raises(StreamStateError, match="validation panel"):
+            sc.load_state_dict(dict(state, validation_panel_sha256="0" * 64))
+        panel["subjects"].pop()
+        with prod.cache.db:
+            prod.cache.db.execute("UPDATE cache_meta SET value=? WHERE key='validation_panel'",
+                                  (json.dumps(panel),))
+        with pytest.raises(InfraError, match="validation panel"):
+            sc.load_state_dict(state)
+
+
+@pytest.mark.parametrize("failure", ["transient", "quarantine"])
+def test_replay_does_not_pass_failed_predecessor(tmp_path, monkeypatch, failure):
+    mirror = tmp_path / "mirror"
+    for ds in ("ds_a", "ds_b", "ds_c"):
+        _write_dataset(mirror, ds, val_subjects=())
+    original = tmp_path / "live"
+    with GrowingProducer(_growing_config(mirror, original, tmp_path / "stage")) as live:
+        assert len(live.poll_once()["admitted"]) == 3
+    cfg = _growing_config(mirror, tmp_path / "replay", tmp_path / "stage2", replay_dir=str(original))
+    with GrowingProducer(cfg) as replay:
+        catalog = replay._catalog_for("mirror")
+        metadata = catalog.metadata
+        def fail_second(batch):
+            if batch["dataset"] == "ds_b":
+                if failure == "transient":
+                    raise TimeoutError("network timeout")
+                return {}
+            return metadata(batch)
+
+        monkeypatch.setattr(catalog, "metadata", fail_second)
+        if failure == "quarantine":
+            with pytest.raises(ProducerError, match="expected admitted"):
+                replay.poll_once()
+            with pytest.raises(ProducerError, match="diverged"):
+                replay.poll_once()
+        else:
+            assert replay.poll_once()["state"] == "retry_wait"
+            monkeypatch.setattr(catalog, "metadata", metadata)
+            assert replay.poll_once()["admitted"] == []
+        assert replay.cache.db.execute("SELECT generation FROM metadata").fetchall() == [(0,)]
+        if failure == "transient":
+            with replay.cache.db:
+                replay.cache.db.execute("UPDATE growing_batches SET next_retry_at=0")
+            assert [item["generation"] for item in replay.poll_once()["admitted"]] == [1, 2]
+
+
+@pytest.mark.parametrize("failure", [401, 403, 429, 502, 503, 504, "redirect", "sha", "full"])
+def test_growing_transport_error_policy(tmp_path, monkeypatch, failure):
+    mirror = tmp_path / "m"
+    _write_dataset(mirror, "nmt", val_subjects=())
+    attempts = []
+
+    def bad_payload(url, parsed, request):
+        if not parsed.path.endswith(".bin"):
+            return None
+        attempts.append(url)
+        if failure == "redirect":
+            raise RedirectSecurityError("insecure redirect")
+        if failure == "full":
+            raise OSError(errno.ENOSPC, "disk full")
+        if failure == "sha":
+            payload = next((mirror / "corpus" / "nmt").rglob("*.bin")).read_bytes()
+            return _FakeResponse(bytes(len(payload)))
+        raise urllib.error.HTTPError(url, failure, "test", {}, None)
+
+    fake, _ = _make_remote_fake(mirror, "a" * 40, hooks=bad_payload)
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+    cfg = _growing_config(mirror, tmp_path / "cache", tmp_path / "stage")
+    src = cfg["sources"][0]
+    src.pop("mirror_dir")
+    src.update(include_datasets=["nmt"], download={"retries": 1, "backoff_base_seconds": 0})
+    with GrowingProducer(cfg) as prod:
+        if failure in (401, 403, "redirect"):
+            with pytest.raises(CatalogError, match="authentication|redirect"):
+                prod.poll_once()
+            assert json.loads(prod.status_path.read_text())["state"] == "failed"
+            assert len(attempts) == 1
+        else:
+            status = prod.poll_once()
+            if failure == "full":
+                assert status["state"] == "backpressure" and len(attempts) == 1
+            elif failure == "sha":
+                assert "sha256 mismatch" in status["quarantined"][0]["reason"]
+                assert len(attempts) == 2 and not prod.poll_once()["admitted"]
+                assert len(attempts) == 2
+            else:
+                assert status["state"] == "retry_wait" and len(attempts) == 2
+        assert not prod.cache.generation_is_complete(0)

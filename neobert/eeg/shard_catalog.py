@@ -76,6 +76,10 @@ class IncompleteBatchError(CatalogError):
     """Manifest visible but referenced files not yet committed (still uploading)."""
 
 
+class CatalogAccessError(CatalogError):
+    """Authorization or permanent HTTP failure; operator action required."""
+
+
 class RedirectSecurityError(CatalogError):
     """Non-retryable URL scheme / redirect security policy violation."""
 
@@ -703,7 +707,7 @@ class ShardCatalog:
                     )
                     meta_hashes.append(descriptors[0]["meta_sha256"])
                     raw_batches.extend(descriptors)
-                except Exception as exc:
+                except (CatalogError, ValueError, KeyError, TypeError, FileNotFoundError) as exc:
                     pending.append({
                         "dataset": dataset, "root": rel_root.as_posix(),
                         "status": "invalid",
@@ -981,6 +985,8 @@ class ShardCatalog:
             f"GET {url} business failure: Code={code_raw!r} Success={success!r} "
             f"Message={message[:200]!r}"
         )
+        if code_int in (401, 403):
+            raise CatalogAccessError(f"{text} (check ModelScope authentication/permission)")
         if retryable:
             raise RetryableCatalogError(text)
         raise CatalogError(text)
@@ -1005,7 +1011,7 @@ class ShardCatalog:
                 if code == 404:
                     raise RemoteNotFoundError(f"GET {url} failed: HTTP 404") from exc
                 if code in (401, 403):
-                    raise CatalogError(
+                    raise CatalogAccessError(
                         f"GET {url} failed: HTTP {code} (ModelScope authentication/permission failed)"
                     ) from exc
                 if code in (408, 425, 429) or code >= 500:
@@ -1014,7 +1020,7 @@ class ShardCatalog:
                         self._sleep_backoff(attempt, exc)
                         continue
                     break
-                raise CatalogError(f"GET {url} failed: HTTP {code}: {exc.reason}") from exc
+                raise CatalogAccessError(f"GET {url} failed: HTTP {code}: {exc.reason}") from exc
             except RetryableCatalogError as exc:
                 last = exc
                 last_retryable = True
@@ -1024,10 +1030,7 @@ class ShardCatalog:
                 # Gateways/proxies can serve HTML error bodies with HTTP 200.
                 last = exc
                 last_retryable = True
-            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError) as exc:
-                last = exc
-                last_retryable = True
-            except Exception as exc:  # pragma: no cover - defensive transport catch
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
                 last = exc
                 last_retryable = True
             if attempt + 1 < attempts:
@@ -1337,24 +1340,22 @@ class ShardCatalog:
                 last = exc
                 last_retryable = code in (408, 425, 429) or code >= 500
                 if not last_retryable:
-                    raise CatalogError(f"remote GET {url} failed: HTTP {code}") from exc
+                    raise CatalogAccessError(
+                        f"remote GET {url} failed: HTTP {code} (check authentication/permission)"
+                    ) from exc
                 if attempt + 1 < attempts:
                     self._sleep_backoff(attempt, exc)
                     continue
                 break
             except CatalogError as exc:
-                # Size/SHA mismatch on an immutable URL: already retried if needed.
+                # Never accept mismatched metadata. Re-fetch only within the retry budget.
                 last = exc
                 last_retryable = False
-                break
             except FileNotFoundError as exc:
                 last = exc
                 last_retryable = False
                 break
-            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError) as exc:
-                last = exc
-                last_retryable = True
-            except Exception as exc:
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
                 last = exc
                 last_retryable = True
             if attempt + 1 < attempts:
@@ -1419,7 +1420,7 @@ class ShardCatalog:
                         f"listed seal marker {seal_path} returned 404 at {transport_revision}"
                     ) from exc
                 continue
-            except RetryableCatalogError:
+            except (RetryableCatalogError, CatalogAccessError, RedirectSecurityError):
                 raise
             except CatalogError as exc:
                 if seal_entry is not None:
@@ -1455,9 +1456,11 @@ class ShardCatalog:
                         _entry_size(report), _entry_sha(report),
                     )
                     status, reason = _parse_report_status(json.loads(raw.decode("utf-8")))
-                except Exception as exc:
+                except (CatalogAccessError, RedirectSecurityError):
+                    raise
+                except (CatalogError, ValueError, TypeError) as exc:
                     status, reason = (
-                        ("retrying" if isinstance(exc, RetryableCatalogError) else "partial"),
+                        ("retrying" if isinstance(exc, RetryableCatalogError) else "invalid"),
                         f"cannot read ingest_report: {exc}",
                     )
                 if status != "ok":
@@ -1556,7 +1559,9 @@ class ShardCatalog:
                     "retryable": True,
                     "reason": f"referenced files not yet committed at pinned revision: {exc}",
                 })
-            except Exception as exc:
+            except (CatalogAccessError, RedirectSecurityError):
+                raise
+            except (CatalogError, TimeoutError, ConnectionError, ValueError, TypeError, KeyError) as exc:
                 retryable = isinstance(
                     exc, (RetryableCatalogError, TimeoutError, ConnectionError)
                 )
@@ -1808,19 +1813,20 @@ class ShardCatalog:
                 code = int(getattr(exc, "code", 0) or 0)
                 last = exc
                 last_retryable = code in (408, 425, 429) or code >= 500
-                if code == 404 or not last_retryable:
-                    # 4xx (e.g. 404 on pinned commit): do not hammer inside one fetch;
-                    # surface immediately and let producer back off between polls.
-                    break
+                if code == 404:
+                    raise RemoteNotFoundError(f"fetch {url} failed: HTTP 404") from exc
+                if not last_retryable:
+                    raise CatalogAccessError(
+                        f"fetch {url} failed: HTTP {code} (check authentication/permission)"
+                    ) from exc
                 if attempt + 1 < attempts:
                     self._sleep_backoff(attempt, exc)
                 continue
             except CatalogError as exc:
                 last = exc
-                last_retryable = True
-                if "mismatch" in str(exc) or "empty remote" in str(exc):
-                    part.unlink(missing_ok=True)
-            except Exception as exc:
+                last_retryable = False
+                part.unlink(missing_ok=True)
+            except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as exc:
                 last = exc
                 last_retryable = True
             if attempt + 1 < attempts:

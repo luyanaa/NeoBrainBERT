@@ -45,6 +45,10 @@ def _worker(rank, root, port):
                         dataset_ids=np.array([0, 65 + rank]), tokens_per_draw=np.array([3, 7 + rank]),
                         fresh=np.array([True, False]))
         trainer._data_wait_seconds = 0.5 + rank
+        trainer._interval_draws = {1: 3, 4 + rank: 7 + rank}
+        assert trainer._first_exposure_tokens() == 18  # UID 1 on both ranks
+        trainer._interval_draws = {1: 3, 4 + rank: 7 + rank}
+        assert trainer._first_exposure_tokens() == 0
         trainer.global_step = 1
         mask_rng = trainer.generator.get_state()
         trainer._save_state()
@@ -73,6 +77,8 @@ def _worker(rank, root, port):
         assert torch.equal(mask_rng, trainer.generator.get_state())
         np.testing.assert_array_equal(trainer._exposure["window_counts"], [0, 2, 0, 0, 1, 1])
         assert trainer._exposure["valid_tokens"] == 21
+        trainer._interval_draws = {1: 3, 4 + rank: 7 + rank, 10: 4}
+        assert trainer._first_exposure_tokens() == 4
         assert trainer._merge_exposure()["new_token_fraction"] == 6 / 21
 
         with ShardCache(cache_dir, quota_bytes=1 << 27) as cache:

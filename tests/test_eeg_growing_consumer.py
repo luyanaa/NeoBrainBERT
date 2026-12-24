@@ -1,6 +1,7 @@
 """Focused tests for growing-stream consumer, trainer pause/resume, supervisor."""
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import time
@@ -334,7 +335,8 @@ def test_growing_startup_awaits_idle_producer_until_complete(tmp_path, monkeypat
     assert not errors
 
 
-def test_growing_trainer_pauses_checkpoints_and_resumes_clean(tmp_path):
+@pytest.mark.parametrize("exact", [False, True])
+def test_growing_trainer_pauses_checkpoints_and_resumes_clean(tmp_path, exact):
     cache_dir = tmp_path / "cache"
     val = _make_generation(tmp_path / "val_src", 0, n_records=2, val=True, seed=90)
     gen0 = _make_generation(tmp_path / "gen0_src", 0, n_records=3, seed=1)
@@ -346,6 +348,7 @@ def test_growing_trainer_pauses_checkpoints_and_resumes_clean(tmp_path):
 
     out_dir = tmp_path / "out"
     cfg = _stream_cfg(cache_dir, out_dir, pause_after=0.03, max_steps=100)
+    cfg["stream"]["recovery"] = {"exact_resume": exact}
     trainer = run_pretraining(cfg, accelerator=_accelerator(out_dir))
     assert trainer.exited_paused is True
     assert trainer.global_step > 0
@@ -377,6 +380,7 @@ def test_growing_trainer_pauses_checkpoints_and_resumes_clean(tmp_path):
     _write_status(cache_dir, state="idle", finished=True)
 
     cfg_resume = _stream_cfg(cache_dir, out_dir, pause_after=0.03, resume=True, max_steps=100)
+    cfg_resume["stream"]["recovery"] = {"exact_resume": exact}
     resumed = run_pretraining(cfg_resume, accelerator=_accelerator(out_dir))
     assert resumed.global_step >= trainer.global_step
     assert not marker_path.exists(), "resume marker was not cleared"
@@ -417,6 +421,9 @@ def test_growing_producer_metrics_snapshot_and_trainer_logging(tmp_path):
         "catalog_sequence": "ignore-non-numeric",
     }
     _write_status(cache_dir, state="idle", finished=True, metrics=metrics)
+    (cache_dir / "producer_state.json").write_text(json.dumps({
+        "next_window_uid": 77, "growing_metrics": {"catalog_polls": 1, "growth_batches": 9}
+    }))
     cache = ShardCache(cache_dir, quota_bytes=512 * 1024**2)
     consumer = StreamConsumer(
         cache, _data_cfg(cache_dir), tmp_path / "ledger.jsonl",
@@ -425,6 +432,8 @@ def test_growing_producer_metrics_snapshot_and_trainer_logging(tmp_path):
     consumer.open()
     snap = consumer.status_snapshot()
     assert snap["catalog/polls"] == 7.0
+    assert snap["stream/next_window_uid"] == 77.0
+    assert snap["growth/growth_batches"] == 9.0
     assert snap["catalog/ready"] == 3.0
     assert snap["catalog/pending"] == 2.0
     assert snap["growth/admitted_batches"] == 4.0
@@ -723,10 +732,13 @@ def test_durable_checkpoint_pin_exact_resume_after_restart(tmp_path):
     consumer.open()
     ref_plan = list(consumer.sampler)
     assert ref_plan
-    pin = consumer.pin_checkpoint_snapshot(11)
+    pin = consumer.pin_checkpoint_snapshot(11, pin_id="ckpt_11", owner="test")
     assert pin is not None and pin["generation"] == 0 and pin["checkpoint_step"] == 11
     state = consumer.state_dict()
+    state.update(snapshot_pin_id=pin["pin_id"], checkpoint_step=11, snapshot_generation=0,
+                 snapshot_sha256=hashlib.sha256(json.dumps(consumer.dataset.meta, sort_keys=True).encode()).hexdigest())
     # Another process advances the live cache pointer well past the checkpoint.
+    cache.advance_generation(1)
     cache.advance_generation(2)
     assert cache.current_generation == 2
     cache.close()
@@ -742,6 +754,12 @@ def test_durable_checkpoint_pin_exact_resume_after_restart(tmp_path):
     assert cache2.current_generation == 2  # live pointer not rolled backwards
     assert list(resumed.sampler) == ref_plan
     assert resumed._paused_for_data is False
+    with pytest.raises(StreamStateError, match="SHA-256"):
+        resumed.load_state_dict(dict(state, snapshot_sha256="0" * 64), global_step=11)
+    resumed.load_state_dict(state, global_step=11)
+    for target in (1, 2):
+        assert resumed.cycle_end(global_step=11 + target)
+        assert resumed.generation == target and cache2.current_generation == 2
 
     # A checkpoint whose step does not match the pin must fail loud under
     # exact_resume rather than silently jumping generations.
@@ -904,3 +922,167 @@ def test_growing_consumer_ready_buffer_tokens_and_consumption_status(tmp_path):
         assert snap2["buffer_remaining_seconds"] == pytest.approx(10.0)
     finally:
         cache.close()
+
+
+def test_checkpoint_publication_interruptions_keep_resolvable_pins(tmp_path, monkeypatch):
+    from neobert.eeg import checkpoint
+    from neobert.eeg.cache import InfraError
+    from neobert.eeg.shards import verify_shard_corpus
+
+    cache_dir, _, _ = _setup_cache(tmp_path, install_gen1=True)
+    out = tmp_path / "out"
+    cfg = _stream_cfg(cache_dir, out, max_steps=2)
+    cfg["stream"]["recovery"] = {"exact_resume": True}
+    cfg["trainer"]["save_steps"] = 2
+    acc = _accelerator(out)
+    acc.project_configuration.total_limit = 1
+    trainer = run_pretraining(cfg, accelerator=acc)
+    sc = trainer.stream_consumer
+    cache = sc.cache
+    latest = out / "latest_checkpoint"
+
+    def validate_latest():
+        target = latest.resolve(strict=True)
+        checkpoint.validate(target)
+        saved = json.loads((target / "trainer_state.json").read_text())
+        state = saved["stream_state"]
+        assert state["snapshot_pin_id"] == target.name
+        assert state["snapshot_sha256"] == saved["contract"]["membership"]
+        assert state["checkpoint_step"] == saved["step"]
+        path = sc.resume_view(state, saved["step"])
+        assert path.name == target.name
+        verify_shard_corpus(path, deep=True)
+        return target
+
+    original = validate_latest()
+    with pytest.raises(InfraError, match="already allocated"):
+        cache.pin_snapshot(0, pin_id=original.name)
+    assert sc.cycle_end(trainer.global_step)
+    trainer.epoch = trainer.epoch_step = 0
+    real_link = checkpoint._link
+    for after in (False, True):
+        def interrupted_link(target, link):
+            if link == latest:
+                if after:
+                    real_link(target, link)
+                raise OSError("interrupted switch")
+            real_link(target, link)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(checkpoint, "_link", interrupted_link)
+            with pytest.raises(OSError, match="interrupted switch"):
+                trainer._save_state()
+        assert (validate_latest() == original) is not after
+        assert cache.get_snapshot_pin(original.name)["generation"] == 0
+        if not after:
+            cfg["trainer"]["resume"] = True
+            restored = run_pretraining(cfg, accelerator=_accelerator(out))
+            assert restored.stream_consumer.generation == 0
+            assert restored.stream_consumer.cache.current_generation == 1
+            restored.stream_consumer.cache.close()
+    trainer._save_state()
+    final = validate_latest()
+    assert [row["pin_id"] for row in cache.list_snapshot_pins()] == [final.name]
+    assert not original.exists()
+    cache.close()
+
+
+def test_pin_rename_failure_leaves_previous_snapshot(tmp_path, monkeypatch):
+    import os
+    cache_dir, _, _ = _setup_cache(tmp_path)
+    with ShardCache(cache_dir, quota_bytes=512 * 1024**2) as cache:
+        cache.advance_generation(0)
+        previous = cache.pin_snapshot(0, "old", checkpoint_step=4)
+        rename = os.rename
+        def fail_new(src, dst):
+            if Path(dst).name == "new":
+                raise OSError("pin rename")
+            return rename(src, dst)
+        monkeypatch.setattr(os, "rename", fail_new)
+        with pytest.raises(OSError, match="pin rename"):
+            cache.pin_snapshot(0, "new", checkpoint_step=5)
+        assert cache.get_snapshot_pin("new") is None
+        assert cache.get_snapshot_pin("old") == previous
+        assert (Path(previous["path"]) / "build_meta.json").is_file()
+
+
+def test_startup_reservoir_gate_and_eof(tmp_path):
+    from neobert.eeg.stream_config import resolve_token_buffer_config
+    from neobert.eeg.cache import GenerationStarvationError
+    with pytest.raises(ValueError, match="max_prefetch"):
+        resolve_token_buffer_config({"buffer": {"min_startup_generations": 3}, "max_prefetch_ahead": 2})
+    with pytest.raises(ValueError, match="quota_bytes"):
+        resolve_token_buffer_config({"buffer": {"min_startup_generations": 2}, "quota_bytes": 100,
+                                     "generation_max_bytes": 60})
+    with pytest.raises(ValueError, match="startup_tokens"):
+        resolve_token_buffer_config({"buffer": {"startup_seconds": 6000}})
+    cache_dir = tmp_path / "cache"
+    with ShardCache(cache_dir, quota_bytes=512 * 1024**2) as cache:
+        _install(cache, -1, _make_generation(tmp_path / "v", 0, val=True))
+        buf = dict(startup_seconds=2, reference_tokens_per_second=100, min_startup_generations=2)
+        def consumer(**options):
+            return StreamConsumer(cache, _data_cfg(cache_dir), tmp_path / "ledger", growing=True,
+                                  buffer={**buf, **options}, startup_timeout=0.01)
+        waiting = consumer()
+        _write_status(cache_dir, finished=True, sealed=True)
+        with pytest.raises(GenerationStarvationError, match="without usable"):
+            waiting.open()
+        _write_status(cache_dir)
+        _install(cache, 0, _make_generation(tmp_path / "g0", 0, extra_config={"valid_tokens": 130}))
+        assert not waiting._startup_decision()
+        assert not consumer(startup_tokens=100)._startup_decision()
+        assert not consumer(min_startup_generations=1)._startup_decision()
+        assert not (cache_dir / "view").exists()
+        _install(cache, 1, _make_generation(tmp_path / "g1", 1, extra_config={"valid_tokens": 70}))
+        with pytest.raises(GenerationStarvationError, match="unreachable startup"):
+            consumer(startup_tokens=201).open()
+        waiting.open()
+        assert waiting.generation == 0
+        # A prepublished view does not waive the fresh-run gate.
+        degraded = consumer(startup_tokens=201)
+        assert not degraded._startup_decision()
+        _write_status(cache_dir, finished=True, sealed=True)
+        degraded.open()
+        assert degraded.generation == 0
+
+
+@pytest.mark.parametrize("mode,reason", [
+    ("missing", "maximum wait"), ("stale", "maximum wait"),
+    ("stalled", "no progress"), ("downloading", "maximum wait"),
+])
+def test_supervisor_deadlines_without_sleep(tmp_path, monkeypatch, mode, reason):
+    from types import SimpleNamespace
+    supervisor = _load_supervisor()
+    now = [0.0]
+    clock = lambda: now[0]
+    def advance(seconds):
+        now[0] += seconds
+    def status(_):
+        if mode == "missing":
+            return None
+        return {"heartbeat_at": -100 if mode == "stale" else clock(),
+                "last_progress_at": clock() if mode == "downloading" else 0}
+    monkeypatch.setattr(supervisor, "time", SimpleNamespace(time=clock, monotonic=clock, sleep=advance))
+    monkeypatch.setattr(supervisor, "_producer_status", status)
+    with pytest.raises(RuntimeError, match=reason):
+        supervisor._wait_for_next_generation(tmp_path, 0, 1, 2, 4, 9)
+    assert now[0] == (4 if mode == "stalled" else 9)
+
+
+def test_regular_session_surfaces_heartbeat_exception(tmp_path, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from neobert.eeg.acquisition_session import AcquisitionSession
+    with ShardCache(tmp_path, quota_bytes=1 << 27) as cache:
+        producer = SimpleNamespace(cache=cache, cache_dir=tmp_path, state_path=tmp_path / "state",
+                                   stream_cfg={"heartbeat_interval_seconds": 0.001})
+        session = AcquisitionSession(producer)
+        entered = threading.Event()
+        def beat():
+            if threading.current_thread() is not threading.main_thread():
+                entered.set()
+                raise ValueError("bad heartbeat payload")
+        monkeypatch.setattr(session, "_beat", beat)
+        with pytest.raises(ValueError, match="bad heartbeat"):
+            with session.running():
+                assert entered.wait(2)

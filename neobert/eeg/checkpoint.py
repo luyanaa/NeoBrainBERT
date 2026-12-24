@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -97,13 +98,27 @@ def publish(trainer, state):
         if not all((stage / f).is_file() for f in files):
             raise ValueError('missing rank RNG state')
         state['contract'] = contract(trainer)
+        final = base / f'checkpoint_{trainer.global_step:08d}_{stage.name[8:]}'
+        consumer = trainer.stream_consumer
+        pin = consumer is not None and consumer.pin_checkpoint_generation
+        if pin:
+            state['stream_state'].update(
+                snapshot_pin_id=final.name,
+                snapshot_generation=state['contract']['generation'],
+                snapshot_sha256=state['contract']['membership'],
+                checkpoint_step=trainer.global_step,
+            )
         (stage / 'trainer_state.json').write_text(json.dumps(state, sort_keys=True))
         save_sidecar(trainer._exposure, str(stage / 'exposure_state.npz'))
         manifest = stage / 'manifest.json'
         manifest.write_text(json.dumps(_manifest(stage), sort_keys=True))
         (stage / 'COMMITTED').write_text(_sha256_file(manifest))
         validate(stage)
-        final = base / f'checkpoint_{trainer.global_step:08d}_{stage.name[8:]}'
+        owner = f'checkpoint:{base.resolve()}'
+        if pin:
+            consumer.pin_checkpoint_snapshot(trainer.global_step, pin_id=final.name, owner=owner)
+            if consumer.resume_view(state['stream_state'], trainer.global_step) is None:
+                raise ValueError('checkpoint snapshot verification failed')
         stage.rename(final)
         # Compatibility paths are read-only projections of the same pointer.
         for name in ['trainer_state.json', 'exposure_state.npz', *files]:
@@ -114,16 +129,23 @@ def publish(trainer, state):
                               key=lambda p: p.stat().st_mtime_ns, reverse=True)
             for old in obsolete[max(0, project.total_limit - 1):]:
                 shutil.rmtree(old)
-        if trainer.stream_consumer is not None:
-            trainer.stream_consumer.checkpoint_row(trainer.global_step)
-            if getattr(trainer.stream_consumer, "pin_checkpoint_generation", False):
-                trainer.stream_consumer.pin_checkpoint_snapshot(trainer.global_step)
+        if consumer is not None:
+            # Collect only pins owned by this output directory, and only
+            # after its checkpoint has gone. Also reaps an interrupted save
+            # between pinning and rename, or GC between rmtree and unpin.
+            for row in consumer.cache.list_snapshot_pins():
+                if row['reason'] == owner and not (base / row['pin_id']).exists():
+                    consumer.cache.release_snapshot_pin(row['pin_id'])
+            try:
+                consumer.checkpoint_row(trainer.global_step)
+            except OSError:
+                logging.getLogger(__name__).exception('checkpoint published; stream ledger write failed')
 
     _main(acc, commit)
 
 
-def resolve(trainer):
-    out = Path(trainer.output_dir)
+def resolve(output_dir, accelerator):
+    out = Path(output_dir)
     pointer = out / 'latest_checkpoint'
     if not pointer.is_symlink():
         if (out / 'trainer_state.json').exists():
@@ -133,5 +155,5 @@ def resolve(trainer):
         selected = pointer.resolve(strict=True)
         validate(selected)
         return str(selected)
-    root = Path(_main(trainer.accelerator, load))
+    root = Path(_main(accelerator, load))
     return root

@@ -56,8 +56,11 @@ producer merges validation batches into one metadata row and admits configured
 validation descriptors ahead of training descriptors. The fixed panel manifest
 is persisted atomically in SQLite `cache_meta.validation_panel` (and in
 `metadata` generation -1 `shards_json`, which bounds the validation shard set of
-every published view) and survives restarts; later val descriptors for an
-already-fixed dataset are skipped without growing the panel. Cumulative
+every published view). With `stream.validation.require_all_datasets: true`,
+publication waits for **every** configured dataset. `freeze_before_training`
+and `immutable_after_start` are required: dataset, subject and window IDs
+and shard/manifest hashes form `validation_panel_sha256`. A different panel
+requires a fresh campaign/cache, not a resume. Later validation is skipped.
 `validation_max_bytes` caps the whole panel, not just individual batches. The
 same datasets' train descriptors still become training generations (subject
 leakage is rejected).
@@ -126,7 +129,8 @@ inside each fetch; failures cancel queued downloads and preserve staging for
 resume (`retry_wait`), keeping admission order and results identical to serial.
 
 For a bounded single-dataset smoke or targeted campaign, restrict discovery
-with `sources[].include_datasets: [ds002778]`; remote listing then scopes the
+with `sources[].include_datasets: [ds002778]` **and** set
+`stream.growing.validation_datasets: [ds002778]`; remote listing then scopes the
 tree request to `corpus/<dataset>` and downloads metadata only for selected
 datasets:
 
@@ -196,6 +200,9 @@ buffer valid tokens. Validation admission is never blocked by token watermarks.
 stream:
   buffer:
     unit: valid_tokens
+    min_startup_generations: 2
+    patch_samples: 128
+    patch_stride: 128
     startup_seconds: 1800
     low_watermark_seconds: 600
     high_watermark_seconds: 5400
@@ -206,14 +213,23 @@ stream:
     # tokens_per_window: 190   # optional explicit override
 ```
 
+- Startup requires the frozen panel, `min_startup_generations` and `startup_tokens`
+  (or `startup_seconds` × reference rate) together. At sealed EOF only, a
+  smaller nonempty training buffer suffices. Exact resume does not wait for
+  another startup buffer. The example 30-minute target is **122,400,000** tokens,
+  not a promise that two generations hold that much. Check the first full
+  prefetch against the target before renting GPUs. Capacity conflicts fail
+  rather than wait for the consumer to free space; size prefetch and quota
+  together or explicitly lower the target. Budget extra disk for staging,
+  checkpoints, leased views, retained generations and SQLite/WAL.
 - `ready_buffer_tokens` is the sum of `valid_tokens` of complete admitted train
   generations ahead of `cache.current_generation` (persisted per generation in
-  `metadata.config_json["valid_tokens"]`, computed from per-recording channel
-  counts x patch time-tokens so 19ch and 128ch generations weigh differently).
+  `metadata.config_json["valid_tokens"]`, computed from valid channels in each
+  window mask × patch time-tokens). Match patch geometry to the trainer.
 - Hysteresis gate (`_token_watermark_decision`): once `ready_buffer_tokens >=
   high_watermark_tokens` new train downloads pause (`status: buffer_paused`,
   `state: backpressure`, `buffer_paused: true`) until consumer advance drops
-  `ready_buffer_tokens < low_watermark_tokens`. Explicit token thresholds take
+  `ready_buffer_tokens <= low_watermark_tokens`. Explicit token thresholds take
   precedence; otherwise `*_seconds` convert via `reference_tokens_per_second`.
 - Low watermark (`ready_buffer_tokens < low_watermark_tokens`): non-validation
   descriptors are reordered so batches fitting a single logical generation and
@@ -221,15 +237,13 @@ stream:
   `catalog_ledger.jsonl` as `event: "prefetch_priority"` and batch plans carry a
   `token_buffer` context block; replay still replays `batch_plan` entries in
   their original admission order on a fresh cache.
-- Consumption rate comes from `cache_dir/consumer_status.json` (published by
-  `StreamConsumer` / `EEGTrainer._stream_log_metrics` on the main rank), falling
-  back to observed generation-advance token deltas, then
-  `reference_tokens_per_second`. Producer status/`metrics` expose
-  `ready_buffer_tokens`, `ready_buffer_generations`, `buffer_remaining_seconds`,
-  `consumed_valid_tokens_per_second`, `admitted_valid_tokens_per_second`,
-  `low_watermark_tokens`, `high_watermark_tokens` and
-  `buffer_paused_high_watermark`; consumer `status_snapshot()` exposes
-  `ready_buffer_tokens` / `ready_buffer_generations`.
+- `producer_admitted_valid_tokens_per_second` counts newly committed train
+  data since producer start. `trainer_consumed_valid_tokens_per_second`
+  counts all draws across ranks; `fresh_valid_tokens_per_second` counts only
+  first exposure of each window UID, including across resume. The remainder
+  is `repeat_valid_tokens_per_second`. `buffer_remaining_seconds` uses the
+  measured rate from `consumer_status.json`, or the reference rate for ETA
+  only. A generation transition is not evidence of token consumption.
 
 ## Trainer follow and supervisor
 
@@ -252,18 +266,19 @@ python scripts/rcist/growing_supervisor.py \
 
 The supervisor waits CPU-only for a new complete generation in the cache,
 validates the committed checkpoint, and relaunches the supplied trainer argv
-with `--set trainer.resume=true`.
+with `--set trainer.resume=true`. It reads `stream.watchdog` from the trainer's
+`--stream-config` or an explicit supervisor config. Missing/stale heartbeat
+(120 s) allows recovery. A live producer without progress (1800 s), or any
+wait reaching 7200 s, exits nonzero. Override with `--heartbeat-timeout`,
+`--no-progress-timeout`, `--supervisor-max-wait` in seconds.
 
 ## Resume and replay
 
 - **Resume:** keep the same `cache_dir`, `staging_dir` and trainer
   `output_dir`; the producer resumes ID counters/state and the trainer resumes
-  from its checkpoint (`--set trainer.resume=true`). When a checkpoint was
-  taken at `paused_for_data` and the cache pointer is still at the checkpoint
-  generation while a newer complete generation is already in cache, resume
-  advances once to that complete generation before opening the loader and
-  records `generation_jump` (instead of burning a cycle on stale data);
-  `strict_determinism` skips this proactive advance.
+  from its checkpoint (`--set trainer.resume=true`). A paused exact resume
+  polls the next cycle boundary before drawing again. Without pinning, a
+  relaxed resume may instead record a `generation_jump`.
 - **Durable checkpoint pin (`stream.recovery`):**
   ```yaml
   stream:
@@ -271,18 +286,19 @@ with `--set trainer.resume=true`.
       pin_checkpoint_generation: true   # exact_resume: true also enables this
       exact_resume: true                # fail (StreamStateError) instead of generation_jump if pin missing
   ```
-  After each checkpoint is atomically published via `latest_checkpoint`, the
-  cache hardlinks the consumer's exact view into `cache_dir/snapshots/checkpoint`
-  and upserts one `snapshot_pins` row (with `checkpoint_step` and shard
-  relpaths) in SQLite. Unlike kernel-flock `ViewLease`s these pins survive
-  process exit and producer eviction: `_evict_to_quota` never unlinks pinned
-  store files and raises `CachePressureError` if the irreducible working set
-  exceeds quota. On resume a matching `(generation, checkpoint_step)` pin opens
-  that immutable snapshot directly with exact `cycle`/`step_offset` (without
-  moving the live `view` pointer); the next real `advance` returns to the live
-  view. Replacing the single `checkpoint` pin on the next committed checkpoint
-  releases the previous generation's pin atomically, and
-  `ShardCache.release_snapshot_pin(pin_id)` frees a pin explicitly.
+  Each checkpoint has its own immutable `snapshots/<checkpoint-id>` and SQLite
+  pin. `stream_state` binds `snapshot_pin_id`, `snapshot_generation`,
+  `snapshot_sha256`, `checkpoint_step` and the validation hash. Only after
+  verifying the staged checkpoint and pin does `latest_checkpoint` switch.
+  Expiring a checkpoint releases its pin after directory removal. Interrupting
+  publication or cleanup may leave extra disk usage, not a dangling pointer.
+  Resume verifies the pinned corpus and visits intervening immutable views in
+  order without rewinding the live cache. Do not manually unpin retained saves.
+- SQLite batch plans are authoritative. Failed catalog JSONL writes set
+  `ledger_export_pending`; the next poll or restart rebuilds terminal plans.
+  Replay stops at the first deferred batch, honors prefetch capacity, and
+  fails on a changed admission. Authentication and unsafe redirects are fatal;
+  exhausted integrity retries quarantine the batch.
 - **Unified starvation policy (`stream.starvation`):** growing mode no longer
   bypasses an explicit `starvation.policy` (`replay`, `bounded_replay`, `wait`,
   `stop`; `bounded_replay.after_limit` also accepts `pause` -> non-fatal

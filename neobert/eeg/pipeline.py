@@ -364,6 +364,7 @@ def run_pretraining(
         stream_cfg = None
 
     stream_consumer = None
+    resume_root = None
     if stream_cfg is not None:
         # Streaming mode: the train loader is rebuilt per generation from the
         # rolling cache view; validation is generation-independent and built
@@ -382,9 +383,16 @@ def run_pretraining(
             physical_high_watermark=stream_cfg.get("physical_high_watermark"),
             physical_low_watermark=stream_cfg.get("physical_low_watermark"),
         )
-        from .stream_config import resolve_growing_config
+        from . import checkpoint
+        from .stream_config import resolve_growing_config, resolve_token_buffer_config
 
         growing = resolve_growing_config(stream_cfg)
+        buffer = resolve_token_buffer_config(stream_cfg)
+        raw_buffer = stream_cfg.get("buffer")
+        if buffer["enabled"] and isinstance(raw_buffer, Mapping):
+            for field in ("patch_samples", "patch_stride"):
+                if field in raw_buffer and int(raw_buffer[field]) != getattr(data_cfg, field):
+                    raise ValueError(f"stream.buffer.{field} differs from trainer patch geometry")
         stream_consumer = StreamConsumer(
             cache,
             data_cfg,
@@ -403,8 +411,16 @@ def run_pretraining(
             recover_terminal=bool(stream_cfg.get("recover_terminal", False)),
             growing=growing,
             recovery=stream_cfg.get("recovery"),
+            buffer=buffer,
+            watchdog=stream_cfg.get("watchdog"),
         )
-        stream_consumer.open()
+        view = None
+        if trainer_cfg.get("resume"):
+            resume_root = checkpoint.resolve(output_dir, accelerator)
+            if resume_root is not None:
+                saved = json.loads((resume_root / "trainer_state.json").read_text())
+                view = stream_consumer.resume_view(saved["stream_state"], saved["step"])
+        stream_consumer.open(view_override=view, resuming=resume_root is not None)
         val_loader = build_val_loader(
             data_cfg,
             stream_consumer.dataset.root_dir,
@@ -445,5 +461,6 @@ def run_pretraining(
     eeg_trainer.fit(
         stream_consumer.loader if stream_consumer is not None else train_loader,
         val_dataloader=val_loader,
+        resume_root=resume_root,
     )
     return eeg_trainer

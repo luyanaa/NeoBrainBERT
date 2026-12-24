@@ -35,6 +35,14 @@ stream:
     min_channels: 19
     min_sfreq: 200.0
     min_record_seconds: 15.0
+  validation:
+    require_all_datasets: true
+    freeze_before_training: true
+    immutable_after_start: true
+  watchdog:
+    heartbeat_timeout_seconds: 120
+    no_progress_timeout_seconds: 1800
+    supervisor_max_wait_seconds: 7200
   growing:
     campaign: eeg-pretrain-v1
     validation_datasets: [ds002778, nmt, lemon]
@@ -66,9 +74,13 @@ stream:
   # Token-watermark prefetch backpressure alongside max_prefetch_ahead/quota.
   # Low watermark prioritizes batches that quickly complete a full generation
   # (recorded in catalog_ledger.jsonl); high watermark stops new train downloads
-  # until ready buffer tokens fall below the low watermark (hysteresis).
+  # until ready buffer tokens reach the low watermark (hysteresis).
   buffer:
     unit: valid_tokens
+    # Match data.patch_samples / patch_stride in eeg_pretraining.yaml.
+    patch_samples: 128
+    patch_stride: 128
+    min_startup_generations: 2
     startup_seconds: 1800
     low_watermark_seconds: 600
     high_watermark_seconds: 5400
