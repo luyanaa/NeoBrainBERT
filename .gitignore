@@ -171,6 +171,7 @@ cython_debug/
 # Log folder
 log/
 logs/
+/logs
 
 # Tracker
 src/wandb

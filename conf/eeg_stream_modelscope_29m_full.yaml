@@ -1,0 +1,93 @@
+stream:
+  mode: growing
+  cache_dir: /root/autodl-tmp/NeoBERT_data/eeg_pretrain_29m/cache
+  staging_dir: /root/autodl-tmp/NeoBERT_data/eeg_pretrain_29m/staging
+  install_mode: auto
+  quota_bytes: 751619276800
+  physical_high_watermark: 0.85
+  physical_low_watermark: 0.8
+  eof_policy: stop
+  heartbeat_interval_seconds: 10
+  disk_reserve_bytes: 161061273600
+  generation_max_bytes: 4294967296
+  max_shard_bytes: 2147483648
+  generation_target_hours: 2
+  val_target_hours: 0.25
+  max_prefetch_ahead: 160
+  backpressure_poll_seconds: 10
+  startup_timeout_seconds: 3600
+  validation_first: true
+  val_fraction: 0.05
+  skip_heldout: true
+  continue_on_error: false
+  manifest_format: parquet
+  preprocess:
+    target_sfreq: 256.0
+    window_seconds: 15.0
+    window_stride_seconds: 15.0
+  constraints:
+    min_channels: 19
+    min_sfreq: 200.0
+    min_record_seconds: 15.0
+  validation:
+    require_all_datasets: true
+    freeze_before_training: true
+    immutable_after_start: true
+  watchdog:
+    heartbeat_timeout_seconds: 120
+    no_progress_timeout_seconds: 1800
+    supervisor_max_wait_seconds: 7200
+  growing:
+    campaign: eeg-pretrain-29m-v1
+    validation_datasets:
+    - ds002778
+    - nmt
+    - lemon
+    history_generations: 1
+    pause_after_idle_seconds: 1800
+    validation_max_bytes: 1073741824
+    approvals:
+    - protocol: legacy-layer2-v2-metadata-review
+      audit_ref: metadata-audit-4a721037-2026-12-24
+      datasets:
+      - '*'
+      allow_missing_preprocess_fingerprint: true
+      allow_missing_governance_fingerprint: true
+  starvation:
+    policy: bounded_replay
+    max_replay_cycles: 1
+    after_limit: wait
+    poll_seconds: 30
+  recovery:
+    pin_checkpoint_generation: true
+    exact_resume: true
+  buffer:
+    unit: valid_tokens
+    patch_samples: 128
+    patch_stride: 128
+    min_startup_generations: 2
+    startup_seconds: 120
+    low_watermark_seconds: 1800
+    high_watermark_seconds: 28800
+    reference_tokens_per_second: 68000
+  cycle_budget:
+    max_optimizer_steps: 200
+  sampling:
+    mix_unit: valid_tokens
+    new_data_fraction: 0.3
+    historical_fraction: 0.7
+    exposure_aware: true
+    max_window_exposure: 4
+sources:
+- kind: modelscope_shards
+  repo_id: luyanaa/Data
+  discovery:
+    mode: follow
+    branch: master
+    campaign: eeg-pretrain-29m-v1
+    poll_seconds: 180
+  download:
+    workers: 8
+    resume: true
+    retries: 5
+    max_redirects: 10

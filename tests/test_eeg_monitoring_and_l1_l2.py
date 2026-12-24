@@ -1,6 +1,9 @@
 """Unit tests for SDPA dtype fix, Panel A/B metrics, L1 milestones and L2 archive."""
 from __future__ import annotations
 
+import hashlib
+import os
+import shutil
 import json
 import sqlite3
 from pathlib import Path
@@ -13,12 +16,18 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from neobert.eeg.block import FullAttention, SpatialAttention, TemporalAttention
 from neobert.eeg.checkpoint import publish
+from neobert.eeg.cache import ShardCache
+from neobert.eeg.data import CHANNEL_3D_POSITIONS
+from neobert.eeg.pipeline import EEGDataConfig
+from neobert.eeg.preprocess import PreprocessConfig
+from neobert.eeg.shards import ShardWriter, _read_table
+from neobert.eeg.streaming import StreamConsumer
 from neobert.eeg.milestones import MilestoneExporter, format_milestone_label, verify_sha256sums
 from neobert.eeg.model import EEGModelConfig, EEGNeoBERT
 from neobert.eeg.objectives import EEGBatch, EEGPretrainObjective, representation_diagnostics
 from neobert.eeg.trainer import EEGTrainer
 from neobert.eeg.masking import EEGMasker, MaskSchedule
-from scripts.archive_l2_checkpoint import build_archive, verify_archive
+from scripts.archive_l2_checkpoint import build_archive, restore_archive, verify_archive
 
 
 def test_qk_norm_preserves_input_dtype_under_autocast():
@@ -197,79 +206,191 @@ def test_per_depth_jepa_and_milestone_export_and_resume(tmp_path: Path):
     assert format_milestone_label(1_000_000_000, prefix="T29", trigger_kind="fresh") == "T29F_001000M"
 
 
-def test_l2_archive_wal_safe_backup_and_tamper_detection(tmp_path: Path):
-    # Minimal committed checkpoint directory matching neobert.eeg.checkpoint format.
-    out_dir = tmp_path / "out"
-    ckpt_dir = out_dir / "checkpoints" / "checkpoint_00000010_abc12345"
-    ckpt_dir.mkdir(parents=True)
-    (ckpt_dir / "weights.bin").write_bytes(b"weights")
-    (ckpt_dir / "mask_rng_rank0.pt").write_bytes(b"rng")
-    state = {
-        "step": 10,
-        "contract": {"world_size": 1, "accumulation": 1, "generation": 0},
-        "config_fingerprint": "deadbeef",
-        "stream_state": {
-            "snapshot_pin_id": ckpt_dir.name,
-            "snapshot_generation": 0,
-            "snapshot_sha256": "abc",
-        },
-    }
-    (ckpt_dir / "trainer_state.json").write_text(json.dumps(state))
+@pytest.fixture
+def l2_source(tmp_path: Path):
+    source = tmp_path / "source"
+    out = source / "output"
+    out.mkdir(parents=True)
+    cache = ShardCache(source / "cache", quota_bytes=1 << 30)
+    infos = {}
+    for generation in (-1, 0, 1, 2):
+        root = source / f"input_{generation}"
+        val = generation == -1
+        dataset = "l2_val" if val else f"l2_train_{generation}"
+        base = 900000 if val else generation * 10000
+        rng = np.random.default_rng(base)
+        t = np.arange(512) / 256.0
+        eeg = (25 * np.sin(2 * np.pi * 10 * t)[None, :] + rng.normal(0, 4, (19, 512))).astype(np.float32)
+        with ShardWriter(root, config=PreprocessConfig(target_sfreq=256, window_seconds=1),
+                         generation=0 if val else generation, manifest_format="jsonl",
+                         recording_id_start=base, window_uid_start=base) as writer:
+            writer.add_record(eeg, list(CHANNEL_3D_POSITIONS)[:19], sfreq=256,
+                              dataset_id=dataset, subject_id="subject", split="val" if val else "train")
+        meta = json.loads((root / "build_meta.json").read_text())
+        rows = _read_table(root / meta["shard_index_file"], "jsonl")
+        for row in rows:
+            cache.admit(row, payload_src=root / row["shard_relpath"], manifest_src=root / row["manifest_relpath"])
+        cache.register_metadata(generation, recordings_rows=_read_table(root / meta["recordings_file"], "jsonl"),
+                                subjects=[f"{dataset}:subject"],
+                                config={k: meta[k] for k in ("target_sfreq", "window_seconds", "window_samples", "max_abs_uv")},
+                                shard_relpaths=[r["shard_relpath"] for r in rows])
+        infos[generation] = rows
+    panel = {"version": 2, "campaign": "l2-test", "dataset_ids": ["l2_val"],
+             "subjects": ["l2_val:subject"], "window_ids": [], "shard_hashes": {}}
+    for row in infos[-1]:
+        panel["shard_hashes"][row["shard_relpath"]] = [row["payload_sha256"], row["manifest_sha256"]]
+        panel["window_ids"].extend(int(r["window_uid"]) for r in _read_table(cache.store_dir / row["manifest_relpath"], "jsonl"))
+    panel["window_ids"].sort()
+    panel["validation_panel_sha256"] = cache.panel_digest(panel)
+    cache.db.execute("INSERT OR REPLACE INTO cache_meta VALUES ('validation_panel', ?)", (json.dumps(panel),))
+    cache.db.execute("INSERT OR REPLACE INTO cache_meta VALUES ('validation_required', ?)",
+                     (json.dumps(["l2-test", ["l2_val"]]),))
+    cache.db.commit()
+    cfg = EEGDataConfig(corpus_dir=str(cache.root_dir / "view"), bucket_batch_sizes=1,
+                        num_workers=0, pin_memory=False, verify_manifest=False)
+    consumer = StreamConsumer(cache, cfg, out / "stream_ledger.jsonl", seed=42,
+                              growing={"campaign": "l2-test", "validation_datasets": ["l2_val"]},
+                              recovery={"pin_checkpoint_generation": True, "exact_resume": True})
+    consumer.open()
+    consumer.cycle, consumer.step_offset = 3, 1
+    checkpoint = out / "checkpoints/checkpoint_00000010_l2test"
+    checkpoint.mkdir(parents=True)
+    cache.pin_snapshot(0, pin_id=checkpoint.name, source_view=consumer.dataset.root_dir,
+                       reason=f"checkpoint:{checkpoint.parent}", checkpoint_step=10)
+    stream = consumer.state_dict()
+    stream.update(snapshot_pin_id=checkpoint.name, snapshot_generation=0, checkpoint_step=10,
+                  snapshot_sha256=hashlib.sha256(json.dumps(consumer.dataset.meta, sort_keys=True).encode()).hexdigest())
+    state = {"step": 10, "contract": {"world_size": 4, "accumulation": 2, "generation": 0},
+             "config_fingerprint": "l2-test", "stream_state": stream}
+    (checkpoint / "trainer_state.json").write_text(json.dumps(state))
+    torch.save(torch.tensor([1.0]), checkpoint / "model.pt")
     from neobert.eeg.checkpoint import _manifest
-    from neobert.eeg.shards import _sha256_file
-    (ckpt_dir / "manifest.json").write_text(json.dumps(_manifest(ckpt_dir), sort_keys=True))
-    (ckpt_dir / "COMMITTED").write_text(_sha256_file(ckpt_dir / "manifest.json"))
-    (out_dir / "latest_checkpoint").symlink_to(Path("checkpoints") / ckpt_dir.name)
-    (out_dir / "stream_ledger.jsonl").write_text('{"event":"checkpoint"}\n')
-
-    # Cache with active WAL mode and pinned snapshot + referenced shard + val shard.
-    cache_dir = tmp_path / "cache"
-    store_dir = cache_dir / "store"
-    (store_dir / "shards").mkdir(parents=True)
-    (store_dir / "shards" / "t0.bin").write_bytes(b"train-shard")
-    (store_dir / "shards" / "t0.man").write_bytes(b"train-man")
-    (store_dir / "shards" / "v0.bin").write_bytes(b"val-shard")
-    (store_dir / "shards" / "v0.man").write_bytes(b"val-man")
-
-    snap_dir = cache_dir / "snapshots" / ckpt_dir.name
-    snap_dir.mkdir(parents=True)
-    (snap_dir / "build_meta.json").write_text(json.dumps({"shard_index_file": "shard_index.jsonl"}))
-    (snap_dir / "shard_index.jsonl").write_text(
-        json.dumps({"shard_relpath": "shards/t0.bin", "manifest_relpath": "shards/t0.man"}) + "\n"
-    )
-    (cache_dir / "producer_status.json").write_text('{"state":"idle"}')
-    (cache_dir / "catalog_ledger.jsonl").write_text('{"event":"batch_plan"}\n')
-
-    db_path = cache_dir / "cache_state.db"
-    conn = sqlite3.connect(str(db_path))
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("CREATE TABLE snapshot_pins (pin_id TEXT, generation INT, checkpoint_step INT)")
-    conn.execute("CREATE TABLE shards (shard_relpath TEXT, manifest_relpath TEXT, split TEXT)")
-    conn.execute("INSERT INTO snapshot_pins VALUES (?, 0, 10)", (ckpt_dir.name,))
-    conn.execute("INSERT INTO shards VALUES ('shards/v0.bin', 'shards/v0.man', 'val')")
-    conn.commit()
-    # Keep writer connection open to prove online WAL-safe backup works.
+    (checkpoint / "manifest.json").write_text(json.dumps(_manifest(checkpoint), sort_keys=True))
+    (checkpoint / "COMMITTED").write_text(hashlib.sha256((checkpoint / "manifest.json").read_bytes()).hexdigest())
+    (out / "latest_checkpoint").symlink_to(Path("checkpoints") / checkpoint.name)
+    cache.advance_generation(1)
+    cache.pin_snapshot(1, pin_id="unrelated_pin", checkpoint_step=11)
+    cache.advance_generation(2)
+    cfg_path = source / "training.yaml"
+    cfg_path.write_text("data:\n  corpus_dir: ignored\n  patch_samples: 32\n  bucket_batch_sizes: 1\n")
+    (cache.root_dir / "producer_status.json").write_text('{"state":"idle"}')
+    (cache.root_dir / "catalog_ledger.jsonl").write_text('{"event":"batch_plan"}\n')
     try:
-        cfg_file = tmp_path / "cfg.yaml"
-        cfg_file.write_text("model: {}\n")
-        bundle = build_archive(
-            output_dir=out_dir,
-            cache_dir=cache_dir,
-            archive_parent=tmp_path / "archive",
-            label="L2_test",
-            configs=[cfg_file],
-            launch_cmd="accelerate launch ...",
-        )
-        res = verify_archive(bundle)
-        assert res["ok"] is True and res["step"] == 10
-        assert (bundle / "cache" / "store" / "shards" / "t0.bin").is_file()
-        assert (bundle / "cache" / "store" / "shards" / "v0.bin").is_file()
-        assert (bundle / "RELOCATE_README.md").is_file()
-        assert (bundle / "configs" / "cfg.yaml").is_file()
-
-        # Tamper detection must fail cleanly.
-        (bundle / "cache" / "store" / "shards" / "t0.bin").write_bytes(b"corrupted")
-        with pytest.raises(ValueError, match="SHA-256 mismatch"):
-            verify_archive(bundle)
+        yield {"source": source, "output": out, "cache": cache, "checkpoint": checkpoint,
+               "config": cfg_path, "infos": infos, "panel": panel}
     finally:
-        conn.close()
+        consumer = None
+        cache.close()
+
+
+def _build_l2(src, tmp_path, **kwargs):
+    return build_archive(output_dir=src["output"], cache_dir=src["cache"].root_dir,
+                         archive_parent=tmp_path / "archives", label="L2_test",
+                         configs=[src["config"]], **kwargs)
+
+
+def test_l2_wal_single_copy_source_removal_and_relocated_advance(l2_source, tmp_path):
+    src = l2_source
+    cache = src["cache"]
+    assert cache.db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert cache.db.execute("SELECT DISTINCT split FROM shards ORDER BY split").fetchall() == [(0,), (1,)]
+    # Evicted store members remain protected by the real checkpoint pin.
+    rel = src["infos"][0][0]["shard_relpath"]
+    (cache.store_dir / rel).unlink(missing_ok=True)
+    cache.db.execute("UPDATE shards SET state='evicted' WHERE shard_relpath=?", (rel,))
+    cache.db.commit()
+    bundle = _build_l2(src, tmp_path)
+    manifest = json.loads((bundle / "archive_manifest.json").read_text())
+    assert manifest["source_current_generation"] == 2
+    assert manifest["archived_future_generations"] == [1]
+    snap = bundle / "cache/snapshots" / src["checkpoint"].name
+    assert {p.relative_to(snap).as_posix() for p in snap.rglob("*") if p.is_file()} == set(manifest["snapshot_metadata_files"])
+    for row in src["infos"][-1]:
+        assert (bundle / "cache/store" / row["shard_relpath"]).is_file()
+        assert (bundle / "cache/store" / row["manifest_relpath"]).is_file()
+    assert not (bundle / "cache/cache_state.db-wal").exists()
+    assert (bundle / "configs/training.yaml").read_text() == src["config"].read_text()
+    assert (bundle / "RELOCATE_README.md").is_file()
+    assert os.stat(bundle / "cache/store" / rel).st_ino != os.stat(cache.root_dir / "snapshots" / src["checkpoint"].name / rel).st_ino
+    with sqlite3.connect(bundle / "cache/cache_state.db") as db:
+        assert db.execute("SELECT pin_id FROM snapshot_pins").fetchall() == [(src["checkpoint"].name,)]
+        assert db.execute("SELECT value FROM cache_meta WHERE key='current_generation'").fetchone() == ("0",)
+        assert db.execute("SELECT generation FROM metadata WHERE generation>0").fetchall() == [(1,)]
+        for r, m in db.execute("SELECT shard_relpath,manifest_relpath FROM shards WHERE state='resident'"):
+            assert (bundle / "cache/store" / r).is_file() and (bundle / "cache/store" / m).is_file()
+    cache.close()
+    shutil.rmtree(src["source"])
+    report = verify_archive(bundle, verify_restore=True)
+    assert report["checkpoint_resolved"] and report["resume_view_relocated"]
+    assert report["stream_coordinates_restored"] and report["advanced_to_generation"] == 1
+    assert report["train_windows"] == report["validation_windows"] == 2
+    restored = restore_archive(bundle, tmp_path / "different_root")
+    for member in manifest["snapshot_members"]:
+        assert os.stat(restored["cache_dir"] / "store" / member).st_ino == os.stat(restored["snapshot_dir"] / member).st_ino
+        assert os.stat(restored["cache_dir"] / "store" / member).st_ino != os.stat(bundle / "cache/store" / member).st_ino
+    for original, copied in ((bundle / "cache/cache_state.db", restored["cache_dir"] / "cache_state.db"),
+                             (bundle / "checkpoint/trainer_state.json", restored["checkpoint_dir"] / "trainer_state.json")):
+        assert original.stat().st_ino != copied.stat().st_ino
+    with sqlite3.connect(restored["cache_dir"] / "cache_state.db") as db:
+        assert db.execute("SELECT snapshot_dir,reason FROM snapshot_pins").fetchone() == (
+            str(restored["snapshot_dir"]), f"checkpoint:{restored['checkpoint_dir'].parent}")
+    (bundle / "cache/store" / rel).write_bytes(b"corrupted")
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        verify_archive(bundle)
+
+
+@pytest.mark.parametrize("fault", ["missing", "malformed", "digest", "membership"])
+def test_l2_rejects_invalid_frozen_panel(l2_source, tmp_path, fault):
+    cache = l2_source["cache"]
+    if fault == "missing":
+        cache.db.execute("DELETE FROM cache_meta WHERE key='validation_panel'")
+    else:
+        panel = dict(l2_source["panel"])
+        if fault == "malformed":
+            panel = []
+        elif fault == "digest":
+            panel["validation_panel_sha256"] = "0" * 64
+        else:
+            panel["shard_hashes"] = {}
+            panel["validation_panel_sha256"] = cache.panel_digest(panel)
+        cache.db.execute("UPDATE cache_meta SET value=? WHERE key='validation_panel'", (json.dumps(panel),))
+    cache.db.commit()
+    with pytest.raises(ValueError, match="validation panel|frozen validation"):
+        _build_l2(l2_source, tmp_path)
+    assert not (tmp_path / "archives/L2_test").exists()
+
+
+def test_l2_rejects_missing_payload_and_untracked_files(l2_source, tmp_path):
+    bundle = _build_l2(l2_source, tmp_path)
+    rel = l2_source["infos"][-1][0]["shard_relpath"]
+    missing = bundle / "cache/store" / rel
+    saved = missing.read_bytes()
+    missing.unlink()
+    with pytest.raises(ValueError, match="file set"):
+        verify_archive(bundle)
+    missing.write_bytes(saved)
+    (bundle / "unexpected").write_text("untracked")
+    with pytest.raises(ValueError, match="file set"):
+        verify_archive(bundle)
+
+
+def test_l2_missing_required_source_file_fails_closed(l2_source, tmp_path):
+    rel = l2_source["infos"][1][0]["shard_relpath"]
+    (l2_source["cache"].store_dir / rel).unlink()
+    for view in l2_source["cache"].root_dir.glob("view_gen*"):
+        (view / rel).unlink(missing_ok=True)
+    (l2_source["cache"].root_dir / "snapshots/unrelated_pin" / rel).unlink(missing_ok=True)
+    with pytest.raises(FileNotFoundError, match="referenced store file"):
+        _build_l2(l2_source, tmp_path)
+
+
+def test_l2_zero_future_generations_and_existing_destination(l2_source, tmp_path):
+    bundle = _build_l2(l2_source, tmp_path, max_future_generations=0)
+    report = verify_archive(bundle, verify_restore=True)
+    assert report["archived_future_generations"] == [] and report["advanced_to_generation"] is None
+    with pytest.raises(FileExistsError):
+        restore_archive(bundle, tmp_path)
+    with pytest.raises(ValueError, match="outside the archive"):
+        restore_archive(bundle, bundle / "bad")
+    with pytest.raises(ValueError, match="max_future_generations"):
+        _build_l2(l2_source, tmp_path, max_future_generations=-1)
