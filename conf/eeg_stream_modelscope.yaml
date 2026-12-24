@@ -73,6 +73,7 @@ sources:
   - kind: modelscope_shards
     repo_id: luyanaa/Data
     # mirror_dir: data/eeg_modelscope/mirror   # uncomment to use a local mirror instead of HTTP
+    # include_datasets: [ds002778]            # optional bounded remote smoke/scope
     discovery:
       mode: follow
       branch: master

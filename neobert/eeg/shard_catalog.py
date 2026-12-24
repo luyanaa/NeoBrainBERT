@@ -232,6 +232,16 @@ class ShardCatalog:
         self._remote_meta_cache: Dict[str, Dict[str, Any]] = {}
         self._remote_revision: Optional[str] = None
         self._dataset_id: Optional[str] = None
+        raw_include = self.source.get("include_datasets")
+        if raw_include is None:
+            raw_include = self.discovery.get("include_datasets")
+        if isinstance(raw_include, str):
+            raw_include = [raw_include]
+        self.include_datasets = {
+            str(ds).strip().lower()
+            for ds in (raw_include or [])
+            if str(ds).strip() and str(ds).strip() != "*"
+        }
         self._timeout = float(self.download.get("timeout", 60.0))
         self._retries = max(0, int(self.download.get("retries", 3)))
         self._resume = bool(self.download.get("resume", True))
@@ -262,6 +272,8 @@ class ShardCatalog:
             return []
         roots: List[Tuple[str, Path, Path]] = []
         for ds_dir in sorted((p for p in corpus.iterdir() if p.is_dir()), key=lambda p: p.name):
+            if self.include_datasets and ds_dir.name.lower() not in self.include_datasets:
+                continue
             if (ds_dir / "build_meta.json").is_file():
                 roots.append((ds_dir.name, ds_dir.relative_to(mirror), ds_dir))
             else:
@@ -647,8 +659,12 @@ class ShardCatalog:
 
     @staticmethod
     def _looks_immutable_revision(value: Any) -> bool:
+        # ModelScope returns a short commit SHA (7-12 hex chars) in
+        # Data.LatestCommitter.ShortId; full 40/64-hex SHAs also work.  A
+        # short commit id is immutable and safer than pinning the mutable
+        # branch name.
         text = str(value or "").strip()
-        return len(text) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in text)
+        return len(text) >= 7 and len(text) <= 64 and all(c in "0123456789abcdefABCDEF" for c in text)
 
     def _tree_page_revision(self, revision: Optional[str], page: int) -> str:
         if page == 1:
@@ -690,99 +706,105 @@ class ShardCatalog:
             {"Data": info}
         )
         page_size = 100
-        page = 1
+        roots = (
+            [f"corpus/{ds}" for ds in sorted(self.include_datasets)]
+            if self.include_datasets
+            else ["corpus"]
+        )
         entries: List[Dict[str, Any]] = []
-        seen_paths = set()
-        while page <= 1000:
-            params = urllib.parse.urlencode({
-                "Revision": self._tree_page_revision(revision, page),
-                "Root": "corpus",
-                "Recursive": "true",
-                "PageNumber": str(page),
-                "PageSize": str(page_size),
-            })
-            url = (
-                f"{self.api_base}/api/v1/datasets/"
-                f"{urllib.parse.quote(str(self._dataset_id), safe='')}/repo/tree?{params}"
-            )
-            payload = self._http_get_json(url)
-            response_rev = self._extract_revision(payload) or self._extract_revision(
-                {"Data": self._data_payload(payload)}
-            )
-            data = self._data_payload(payload)
-            files: List[Any] = []
-            total: Optional[int] = None
-            if isinstance(data, list):
-                files = data
-            elif isinstance(data, Mapping):
-                for key in ("Files", "files", "Items", "items", "FileList", "file_list"):
-                    value = data.get(key)
-                    if isinstance(value, list):
-                        files = value
-                        break
-                for key in ("Total", "total", "TotalCount", "total_count"):
-                    if data.get(key) is not None:
-                        try:
-                            total = int(data[key])
-                        except (TypeError, ValueError):
-                            total = None
-                        break
-                if total is None:
+        seen_entries = set()
+        for root in roots:
+            page = 1
+            seen_paths = set()
+            while page <= 1000:
+                params = urllib.parse.urlencode({
+                    "Revision": self._tree_page_revision(revision, page),
+                    "Root": root,
+                    "Recursive": "true",
+                    "PageNumber": str(page),
+                    "PageSize": str(page_size),
+                })
+                url = (
+                    f"{self.api_base}/api/v1/datasets/"
+                    f"{urllib.parse.quote(str(self._dataset_id), safe='')}/repo/tree?{params}"
+                )
+                payload = self._http_get_json(url)
+                response_rev = self._extract_revision(payload) or self._extract_revision(
+                    {"Data": self._data_payload(payload)}
+                )
+                data = self._data_payload(payload)
+                files: List[Any] = []
+                total: Optional[int] = None
+                if isinstance(data, list):
+                    files = data
+                elif isinstance(data, Mapping):
+                    for key in ("Files", "files", "Items", "items", "FileList", "file_list"):
+                        value = data.get(key)
+                        if isinstance(value, list):
+                            files = value
+                            break
                     for key in ("Total", "total", "TotalCount", "total_count"):
-                        if isinstance(payload, Mapping) and payload.get(key) is not None:
+                        if data.get(key) is not None:
                             try:
-                                total = int(payload[key])
+                                total = int(data[key])
                             except (TypeError, ValueError):
                                 total = None
                             break
-            # File entries carry the immutable full Revision.  Prefer it over
-            # short branch/committer hints, which may be mutable or ambiguous.
-            file_revision = None
-            for entry in files:
-                if isinstance(entry, Mapping):
-                    candidate = self._entry_revision(entry)
-                    if candidate:
-                        file_revision = candidate
-                        break
-            if explicit:
-                candidate = str(explicit)
-                if response_rev and response_rev != candidate and revision is None:
+                    if total is None:
+                        for key in ("Total", "total", "TotalCount", "total_count"):
+                            if isinstance(payload, Mapping) and payload.get(key) is not None:
+                                try:
+                                    total = int(payload[key])
+                                except (TypeError, ValueError):
+                                    total = None
+                                break
+                # Pin the repository-level commit (LatestCommitter.ShortId),
+                # not a file's Revision which is the commit when that file last changed.
+                if explicit:
+                    candidate = str(explicit)
+                    if response_rev and response_rev != candidate and revision is None:
+                        revision = response_rev
+                elif revision is None:
+                    pinned = response_rev
+                    if pinned:
+                        revision = pinned
+                elif response_rev and response_rev != revision and page == 1 and not entries:
                     revision = response_rev
-            elif page == 1:
-                pinned = file_revision or response_rev or revision
-                if pinned:
-                    revision = pinned
-            else:
-                observed = file_revision or response_rev
-                if observed and revision and observed != revision:
+                elif response_rev and revision and response_rev != revision:
                     raise CatalogError(
                         "repository HEAD moved during tree listing: "
-                        f"pinned revision {revision} vs observed {observed}"
+                        f"pinned revision {revision} vs observed {response_rev}"
                     )
-            if not files:
-                break
-            new_on_page = 0
-            for entry in files:
-                if not isinstance(entry, Mapping) or _is_dir_entry(entry):
-                    continue
-                path = _entry_path(entry)
-                if not path:
-                    continue
-                if path in seen_paths:
-                    continue
-                seen_paths.add(path)
-                new_on_page += 1
-                entries.append(entry)
-            if len(files) < page_size and (total is None or len(seen_paths) >= total):
-                break
-            if total is not None and len(seen_paths) >= total:
-                break
-            if new_on_page == 0:
-                break
-            page += 1
+                if not files:
+                    break
+                new_page_paths = 0
+                for entry in files:
+                    if not isinstance(entry, Mapping):
+                        continue
+                    path = _entry_path(entry)
+                    if not path:
+                        continue
+                    if path in seen_paths:
+                        continue
+                    seen_paths.add(path)
+                    new_page_paths += 1
+                    if _is_dir_entry(entry):
+                        continue
+                    if path in seen_entries:
+                        continue
+                    seen_entries.add(path)
+                    entries.append(entry)
+                if len(files) < page_size and (
+                    total is None or len(seen_paths) >= total
+                ):
+                    break
+                if total is not None and len(seen_paths) >= total:
+                    break
+                if new_page_paths == 0:
+                    break
+                page += 1
         revision = self._pinned_revision_candidate(revision)
         if not explicit and (revision == self.branch or not revision):
-            # Never silently fall back to a mutable branch name.
             raise CatalogError(
                 f"could not pin an immutable revision for {self.repo_id} "
                 f"from ModelScope tree metadata (branch {self.branch!r})"
@@ -879,6 +901,15 @@ class ShardCatalog:
             if path:
                 path_entries[path] = entry
         groups = self._remote_groups(entries)
+        if self.include_datasets:
+            # Bounded smoke/operational scope: only materialize metadata for
+            # the explicitly requested datasets.
+            groups = {
+                root: files
+                for root, files in groups.items()
+                if len(root.split("/")) >= 2
+                and root.split("/")[1].lower() in self.include_datasets
+            }
         pending: List[Dict[str, Any]] = []
         descriptors: List[Dict[str, Any]] = []
         meta_hashes: List[str] = []

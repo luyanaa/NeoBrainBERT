@@ -48,7 +48,11 @@ python -m neobert.eeg.shard_catalog seal \
 ## Producer
 
 Use `conf/eeg_stream_modelscope.yaml` (uncomment `mirror_dir` for a local
-mirror; otherwise the public ModelScope HTTP API is used without credentials):
+mirror; otherwise the public ModelScope HTTP API is used without credentials).
+For a bounded single-dataset smoke or targeted campaign, restrict discovery
+with `sources[].include_datasets: [ds002778]`; remote listing then scopes the
+tree request to `corpus/<dataset>` and downloads metadata only for selected
+datasets:
 
 ```bash
 python -m neobert.eeg.producer --config conf/eeg_stream_modelscope.yaml

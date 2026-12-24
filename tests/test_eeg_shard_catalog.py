@@ -292,13 +292,15 @@ def test_remote_modelscope_pagination_pin_resolve_and_range_fetch(tmp_path, monk
             }).encode())
         if parsed.path == "/api/v1/datasets/42/repo/tree":
             q = urllib.parse.parse_qs(parsed.query)
-            assert q["Root"] == ["corpus"] and q["Recursive"] == ["true"]
+            assert q["Root"] == ["corpus/nmt"] and q["Recursive"] == ["true"]
             page = int(q["PageNumber"][0])
             if page == 1:
                 assert q["Revision"] == ["master"]  # first page resolves branch HEAD
             else:
-                assert q["Revision"] == ["rev-full-sha"]  # pinned after page 1 file revision
-            page_files = [dict(f, Revision="rev-full-sha") for f in pages.get(page, [])]
+                assert q["Revision"] == ["rev-full-sha"]  # pinned from repo committer commit
+            # File Revision is the commit where each file last changed and must
+            # not be mistaken for the repository HEAD.
+            page_files = [dict(f, Revision="stale-file-rev") for f in pages.get(page, [])]
             return _FakeResponse(json.dumps({
                 "Code": 200,
                 "Data": {
@@ -324,6 +326,7 @@ def test_remote_modelscope_pagination_pin_resolve_and_range_fetch(tmp_path, monk
     catalog = ShardCatalog({
         "kind": "modelscope_shards",
         "repo_id": "luyanaa/Data",
+        "include_datasets": ["nmt"],
         "discovery": {"mode": "follow", "branch": "master"},
         "download": {"resume": True, "retries": 0},
     }, tmp_path / "cache")
@@ -579,10 +582,19 @@ def test_remote_sealed_marker_and_revision_drift(tmp_path, monkeypatch):
                 q = urllib.parse.parse_qs(parsed.query)
                 page = int(q["PageNumber"][0])
                 if page == 1:
-                    data = {"Files": [dict(f, Revision=revision) for f in files[:2]], "Total": len(files)}
+                    rev = revision
+                    data = {
+                        "Files": [dict(f, Revision=rev) for f in files[:2]],
+                        "Total": len(files),
+                        "LatestCommitter": {"Id": rev, "ShortId": rev[:8]},
+                    }
                 else:
                     rev = ("b" * 40) if drift else revision
-                    data = {"Files": [dict(f, Revision=rev) for f in files[2:]], "Total": len(files)}
+                    data = {
+                        "Files": [dict(f, Revision=rev) for f in files[2:]],
+                        "Total": len(files),
+                        "LatestCommitter": {"Id": rev, "ShortId": rev[:8]},
+                    }
                 return _FakeResponse(json.dumps({"Data": data}).encode())
             prefix = f"/datasets/luyanaa/Data/resolve/{revision}/"
             if parsed.path == f"/datasets/luyanaa/Data/resolve/{revision}/catalog/SEALED.json":
