@@ -8,7 +8,60 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-__all__ = ["SPDWhitening", "PatchStem"]
+__all__ = ["ruiz_pow2_scales", "SPDWhitening", "PatchStem"]
+
+
+def ruiz_pow2_scales(
+    covariance: torch.Tensor,
+    active_mask: Optional[torch.Tensor] = None,
+    iters: int = 4,
+    max_shift: int = 20,
+) -> torch.Tensor:
+    """Compute exact power-of-two symmetric Ruiz diagonal scaling ``2^k``.
+
+    Equilibrates ``D C D`` using exact IEEE-754 power-of-two factors (zero
+    mantissa rounding error) over active channels.  Inactive/masked channels
+    keep scale ``1.0``.
+    """
+    if iters < 0:
+        raise ValueError("iters must be >= 0")
+    channels = covariance.shape[-1]
+    if iters == 0 or channels <= 1:
+        return torch.ones(
+            covariance.shape[:-1], device=covariance.device, dtype=covariance.dtype
+        )
+
+    with torch.no_grad():
+        work = covariance.detach().float().clone()
+        if active_mask is None:
+            active = torch.ones(
+                covariance.shape[:-1], device=covariance.device, dtype=torch.bool
+            )
+        else:
+            active = active_mask.to(device=covariance.device, dtype=torch.bool)
+        pair_active = active.unsqueeze(-1) & active.unsqueeze(-2)
+        work = work.masked_fill(~pair_active, 0.0)
+
+        exponents = torch.zeros(
+            covariance.shape[:-1], device=covariance.device, dtype=torch.float32
+        )
+        for _ in range(iters):
+            row_inf = work.abs().amax(dim=-1)
+            valid_row = active & (row_inf > 1e-30) & torch.isfinite(row_inf)
+            safe_inf = torch.where(valid_row, row_inf, torch.ones_like(row_inf))
+            delta = torch.round(-0.5 * torch.log2(safe_inf))
+            delta = torch.where(valid_row, delta, torch.zeros_like(delta))
+            new_exp = (exponents + delta).clamp(-float(max_shift), float(max_shift))
+            applied = new_exp - exponents
+            if not bool((applied != 0).any()):
+                break
+            step_scale = torch.pow(2.0, applied)
+            work = work * step_scale.unsqueeze(-1) * step_scale.unsqueeze(-2)
+            exponents = new_exp
+
+        scales = torch.pow(2.0, exponents)
+        scales = torch.where(active, scales, torch.ones_like(scales))
+    return scales.to(dtype=covariance.dtype)
 
 
 class SPDWhitening(nn.Module):
@@ -20,12 +73,28 @@ class SPDWhitening(nn.Module):
     ``residual=False`` for immediate whitening (the A4 ablation).
     """
 
-    def __init__(self, eps: float = 1e-5, residual: bool = True):
+    def __init__(
+        self,
+        eps: float = 1e-5,
+        residual: bool = True,
+        ruiz_iters: int = 0,
+        method: str = "eigh",
+        ns_iters: int = 16,
+    ):
         super().__init__()
         if eps <= 0:
             raise ValueError("eps must be positive")
+        if ruiz_iters < 0:
+            raise ValueError("ruiz_iters must be >= 0")
+        if method not in ("eigh", "newton_schulz"):
+            raise ValueError("method must be 'eigh' or 'newton_schulz'")
+        if ns_iters < 1:
+            raise ValueError("ns_iters must be >= 1")
         self.eps = float(eps)
         self.residual = bool(residual)
+        self.ruiz_iters = int(ruiz_iters)
+        self.method = str(method)
+        self.ns_iters = int(ns_iters)
         self.mix = nn.Parameter(torch.zeros(1)) if residual else None
 
     def forward(
@@ -40,7 +109,16 @@ class SPDWhitening(nn.Module):
             return x
 
         z = x.float()
+        zero_ch = z.detach().abs().sum(dim=-1) == 0
         covariance = z @ z.transpose(-1, -2) / patch
+        if self.ruiz_iters > 0:
+            scales = ruiz_pow2_scales(
+                covariance, active_mask=~zero_ch, iters=self.ruiz_iters
+            )
+            z_work = z * scales.unsqueeze(-1)
+            covariance = covariance * scales.unsqueeze(-1) * scales.unsqueeze(-2)
+        else:
+            z_work = z
         eye = torch.eye(channels, device=z.device, dtype=z.dtype)
         covariance = covariance + self.eps * eye
         # Zeroed (masked/padded) channels decouple from active channels but
@@ -48,7 +126,6 @@ class SPDWhitening(nn.Module):
         # gradients in eigh backward when >=2 channels are zeroed.  Give each
         # zero channel a distinct, well-separated diagonal entry so its
         # eigenvector stays canonical and its whitened output remains zero.
-        zero_ch = z.detach().abs().sum(dim=-1) == 0
         if bool(zero_ch.any()):
             diag_boost = (
                 1.0
@@ -61,20 +138,37 @@ class SPDWhitening(nn.Module):
                 torch.zeros_like(zero_ch, dtype=z.dtype),
             )
             covariance = covariance + torch.diag_embed(diag_shift)
-        if covariance.device.type == "mps":
+        if self.method == "newton_schulz":
+            # Coupled Newton-Schulz inverse square root (Higham 2008, Ch. 6):
+            # pure batched matmuls (native on CUDA/MUSA/MPS/CPU, zero 1/(l_i-l_j)
+            # degenerate-eigenvalue backward singularities).  Frobenius norm bounds
+            # lambda_max from above so spectral radius <= 1 is guaranteed.
+            norm_a = covariance.norm(dim=(-2, -1), keepdim=True).clamp_min(1e-12)
+            y_mat = covariance / norm_a
+            z_mat = eye.expand_as(y_mat).clone()
+            three_eye = 3.0 * eye
+            for _ in range(self.ns_iters):
+                t_mat = 0.5 * (three_eye - z_mat @ y_mat)
+                y_mat = y_mat @ t_mat
+                z_mat = t_mat @ z_mat
+            inverse_sqrt = z_mat * norm_a.rsqrt()
+        elif covariance.device.type == "mps":
             # MPS has no eigh kernel (torch 2.5).  Fall back to CPU for the
             # eigendecomposition; the small C x C matrices keep this bounded,
             # and the graph crosses back to MPS for the whitening matmul.
             eigenvalues, eigenvectors = torch.linalg.eigh(covariance.cpu())
             eigenvalues = eigenvalues.clamp_min(self.eps).to(z.device)
             eigenvectors = eigenvectors.to(z.device)
+            inverse_sqrt = (eigenvectors * eigenvalues.rsqrt().unsqueeze(-2)) @ (
+                eigenvectors.transpose(-1, -2)
+            )
         else:
             eigenvalues, eigenvectors = torch.linalg.eigh(covariance)
             eigenvalues = eigenvalues.clamp_min(self.eps)
-        inverse_sqrt = (eigenvectors * eigenvalues.rsqrt().unsqueeze(-2)) @ (
-            eigenvectors.transpose(-1, -2)
-        )
-        white = inverse_sqrt @ z
+            inverse_sqrt = (eigenvectors * eigenvalues.rsqrt().unsqueeze(-2)) @ (
+                eigenvectors.transpose(-1, -2)
+            )
+        white = inverse_sqrt @ z_work
         if self.mix is not None:
             white = z + self.mix * (white - z)
         return white.to(x.dtype)
@@ -101,6 +195,9 @@ class PatchStem(nn.Module):
         use_spd: bool = False,
         spd_eps: float = 1e-5,
         spd_residual: bool = True,
+        spd_ruiz_iters: int = 0,
+        spd_method: str = "eigh",
+        spd_ns_iters: int = 16,
         dropout: float = 0.0,
         # EEGPT PatchNormEmbed (pretrain/modeling_pretraining.py:323-362):
         # layer-normalise each patch before the linear projection.
@@ -120,7 +217,15 @@ class PatchStem(nn.Module):
         self.patch_len = int(patch_len)
         self.stem_type = str(stem_type)
         self.spd = (
-            SPDWhitening(eps=spd_eps, residual=spd_residual) if use_spd else None
+            SPDWhitening(
+                eps=spd_eps,
+                residual=spd_residual,
+                ruiz_iters=spd_ruiz_iters,
+                method=spd_method,
+                ns_iters=spd_ns_iters,
+            )
+            if use_spd
+            else None
         )
         self.patch_norm = bool(patch_norm)
         self.proj = nn.Linear(patch_len, hidden_size)
