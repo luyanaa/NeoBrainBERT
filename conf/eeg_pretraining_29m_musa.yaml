@@ -108,6 +108,9 @@ trainer:
   verbose: true
   log_with: tensorboard
   output_dir: /root/autodl-tmp/NeoBERT_logs/pretrain_29m/run
+  stream_watchdog:
+    heartbeat_timeout_seconds: 120
+    no_progress_timeout_seconds: 604800
   optimization:
     batched_ema_gather: true
     allow_bf16_ema_fallback: false

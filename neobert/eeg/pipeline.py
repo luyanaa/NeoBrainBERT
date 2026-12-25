@@ -412,7 +412,7 @@ def run_pretraining(
             growing=growing,
             recovery=stream_cfg.get("recovery"),
             buffer=buffer,
-            watchdog=stream_cfg.get("watchdog"),
+            watchdog=trainer_cfg.get("stream_watchdog", stream_cfg.get("watchdog")),
         )
         view = None
         if trainer_cfg.get("resume"):

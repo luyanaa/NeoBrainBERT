@@ -138,6 +138,7 @@ python3 scripts/verify_l2_remote.py \
 
 ### 2.4 崩溃重启与安全强杀
 - `growing_supervisor.py` **仅在 `rc==0` 且重写 `paused_for_data.json` 时自动拉起 `--set trainer.resume=true`**；若训练崩溃（`rc!=0`）会直接退出，需手动检查显存清零后带 `--set trainer.resume=true` 重启（`supervisor` 也不重启 `producer`）。
+- **七天等待与旧检查点兼容**：`stream.watchdog` 保留原值 `1800/7200`（参与恢复指纹）；Consumer 使用训练配置 `trainer.stream_watchdog`（心跳 `120`、无进展 `604800` 秒）。Supervisor 命令必须带 `--no-progress-timeout 604800 --supervisor-max-wait 604800`。30 分钟 idle 仍可触发干净 checkpoint，由 Supervisor 接续七天等待；不启用 `resume_ignore_fingerprint`。
 - 若需强杀训练：**务必同时杀掉 4 个 `scripts/train_musa.py` rank 子进程**（只杀 `accelerate launch` 父 PID 会遗留孤儿 worker 占用显存！），杀完用 `mthreads-gmi` 确认 4 卡全部 `0 MiB` 后再恢复：
   ```bash
   ps -eo pid,cmd | awk '/[u] scripts\/train_musa.py/ || /[a]ccelerate launch/ {print $1}'

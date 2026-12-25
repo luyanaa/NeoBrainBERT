@@ -272,6 +272,14 @@ with `--set trainer.resume=true`. It reads `stream.watchdog` from the trainer's
 wait reaching 7200 s, exits nonzero. Override with `--heartbeat-timeout`,
 `--no-progress-timeout`, `--supervisor-max-wait` in seconds.
 
+For an existing checkpoint, leave `stream.watchdog` unchanged: it is part of
+the training fingerprint. Set `trainer.stream_watchdog` with the same timeout
+keys to change the consumer's runtime limits without changing corpus identity.
+For seven-day waiting, use `no_progress_timeout_seconds: 604800` there and
+pass `--no-progress-timeout 604800 --supervisor-max-wait 604800` to the supervisor.
+Keep `heartbeat_timeout_seconds: 120`; idle pauses still checkpoint and hand
+control to the supervisor rather than ending the campaign.
+
 ## Resume and replay
 
 - **Resume:** keep the same `cache_dir`, `staging_dir` and trainer

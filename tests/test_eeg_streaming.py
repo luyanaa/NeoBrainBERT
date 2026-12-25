@@ -706,6 +706,10 @@ def test_checkpoint_fingerprint_roundtrip_and_mismatch(tmp_path):
     assert state["config_fingerprint"] == config_fingerprint(cfg)
 
     # Same config: resume loads fine.
+    cfg["trainer"]["stream_watchdog"] = {
+        "heartbeat_timeout_seconds": 120,
+        "no_progress_timeout_seconds": 604800,
+    }
     ok = build_trainer(cfg)
     ok._load_state()
 
@@ -733,6 +737,9 @@ def test_config_fingerprint_stability_and_sensitivity(tmp_path):
     }
     fp1 = config_fingerprint(base)
     # Irrelevant trainer fields must NOT change the fingerprint (resume-legit knobs).
+    tweaked_runtime = json.loads(json.dumps(base))
+    tweaked_runtime["trainer"]["stream_watchdog"] = {"no_progress_timeout_seconds": 604800}
+    assert config_fingerprint(tweaked_runtime) == fp1
     tweaked = json.loads(json.dumps(base))
     tweaked["trainer"]["output_dir"] = "/other"
     assert config_fingerprint(tweaked) == fp1

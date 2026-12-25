@@ -349,6 +349,11 @@ def test_growing_trainer_pauses_checkpoints_and_resumes_clean(tmp_path, exact):
     out_dir = tmp_path / "out"
     cfg = _stream_cfg(cache_dir, out_dir, pause_after=0.03, max_steps=100)
     cfg["stream"]["recovery"] = {"exact_resume": exact}
+    cfg["stream"]["watchdog"] = {
+        "heartbeat_timeout_seconds": 120,
+        "no_progress_timeout_seconds": 1800,
+        "supervisor_max_wait_seconds": 7200,
+    }
     trainer = run_pretraining(cfg, accelerator=_accelerator(out_dir))
     assert trainer.exited_paused is True
     assert trainer.global_step > 0
@@ -381,7 +386,15 @@ def test_growing_trainer_pauses_checkpoints_and_resumes_clean(tmp_path, exact):
 
     cfg_resume = _stream_cfg(cache_dir, out_dir, pause_after=0.03, resume=True, max_steps=100)
     cfg_resume["stream"]["recovery"] = {"exact_resume": exact}
+    cfg_resume["stream"]["watchdog"] = dict(cfg["stream"]["watchdog"])
+    cfg_resume["trainer"]["stream_watchdog"] = {
+        "heartbeat_timeout_seconds": 120,
+        "no_progress_timeout_seconds": 604800,
+    }
     resumed = run_pretraining(cfg_resume, accelerator=_accelerator(out_dir))
+    assert resumed.config_fingerprint == trainer_state["config_fingerprint"]
+    assert resumed.stream_consumer.progress_timeout == 604800
+    assert resumed.stream_consumer.producer_heartbeat_timeout == 120
     assert resumed.global_step >= trainer.global_step
     assert not marker_path.exists(), "resume marker was not cleared"
     state2 = json.loads((out_dir / "trainer_state.json").read_text())
@@ -1046,11 +1059,37 @@ def test_startup_reservoir_gate_and_eof(tmp_path):
         assert degraded.generation == 0
 
 
+@pytest.mark.parametrize("progress_age,heartbeat_age,reason", [
+    (604799, 0, None),
+    (604800, 0, "progress timeout"),
+    (604801, 0, "progress timeout"),
+    (0, 120, "heartbeat stale"),
+])
+def test_consumer_seven_day_watchdog_boundaries(tmp_path, monkeypatch, progress_age, heartbeat_age, reason):
+    import neobert.eeg.streaming as streaming
+    now = 2 * 604800
+    monkeypatch.setattr(streaming.time, "time", lambda: now)
+    with ShardCache(tmp_path / "cache", quota_bytes=512 * 1024**2) as cache:
+        _write_status(cache.root_dir, heartbeat_at=now - heartbeat_age,
+                      last_progress_at=now - progress_age)
+        consumer = StreamConsumer(
+            cache, _data_cfg(cache.root_dir), tmp_path / "ledger", growing=True,
+            watchdog={"heartbeat_timeout_seconds": 120, "no_progress_timeout_seconds": 604800},
+        )
+        decision = consumer._producer_status()
+        if reason is None:
+            assert decision == {}
+        else:
+            assert decision["action"] == "paused_for_data"
+            assert reason in decision["reason"]
+
+
 @pytest.mark.parametrize("mode,reason", [
     ("missing", "maximum wait"), ("stale", "maximum wait"),
     ("stalled", "no progress"), ("downloading", "maximum wait"),
 ])
-def test_supervisor_deadlines_without_sleep(tmp_path, monkeypatch, mode, reason):
+@pytest.mark.parametrize("no_progress,max_wait", [(4, 9), (604800, 604800), (604800, 1209600)])
+def test_supervisor_deadlines_without_sleep(tmp_path, monkeypatch, mode, reason, no_progress, max_wait):
     from types import SimpleNamespace
     supervisor = _load_supervisor()
     now = [0.0]
@@ -1064,9 +1103,11 @@ def test_supervisor_deadlines_without_sleep(tmp_path, monkeypatch, mode, reason)
                 "last_progress_at": clock() if mode == "downloading" else 0}
     monkeypatch.setattr(supervisor, "time", SimpleNamespace(time=clock, monotonic=clock, sleep=advance))
     monkeypatch.setattr(supervisor, "_producer_status", status)
-    with pytest.raises(RuntimeError, match=reason):
-        supervisor._wait_for_next_generation(tmp_path, 0, 1, 2, 4, 9)
-    assert now[0] == (4 if mode == "stalled" else 9)
+    expected = "maximum wait" if mode == "stalled" and max_wait <= no_progress else reason
+    with pytest.raises(RuntimeError, match=expected):
+        supervisor._wait_for_next_generation(tmp_path, 0, min(no_progress, max_wait) / 4,
+                                             2, no_progress, max_wait)
+    assert now[0] == (no_progress if mode == "stalled" else max_wait)
 
 
 def test_regular_session_surfaces_heartbeat_exception(tmp_path, monkeypatch):
