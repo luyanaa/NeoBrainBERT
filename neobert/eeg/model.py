@@ -52,6 +52,9 @@ class EEGModelConfig:
     use_spd: bool = False
     spd_eps: float = 1e-5
     spd_residual: bool = True
+    spd_ruiz_iters: int = 0
+    spd_method: str = "eigh"
+    spd_ns_iters: int = 16
     # EEGPT PatchNormEmbed: per-patch LayerNorm before token projection.
     patch_norm: bool = False
     # Front-end stem variant: 'linear', 'multiscale', 'spectral' or 'hybrid'.
@@ -129,6 +132,12 @@ class EEGModelConfig:
             raise ValueError("legendre_degree must be >= 0")
         if self.num_queries < 1:
             raise ValueError("num_queries must be >= 1")
+        if self.spd_ruiz_iters < 0:
+            raise ValueError("spd_ruiz_iters must be >= 0")
+        if self.spd_method not in ("eigh", "newton_schulz"):
+            raise ValueError("spd_method must be 'eigh' or 'newton_schulz'")
+        if self.spd_ns_iters < 1:
+            raise ValueError("spd_ns_iters must be >= 1")
         if self.use_query_unification and self.use_legendre:
             raise ValueError(
                 "use_query_unification and use_legendre are mutually exclusive"
@@ -197,6 +206,9 @@ class EEGNeoBERT(nn.Module):
             use_spd=config.use_spd,
             spd_eps=config.spd_eps,
             spd_residual=config.spd_residual,
+            spd_ruiz_iters=config.spd_ruiz_iters,
+            spd_method=config.spd_method,
+            spd_ns_iters=config.spd_ns_iters,
             dropout=config.dropout,
             patch_norm=config.patch_norm,
             stem_type=config.stem_type,
@@ -546,6 +558,9 @@ class LUNAEGNeoBERT(nn.Module):
             use_spd=config.use_spd,
             spd_eps=config.spd_eps,
             spd_residual=config.spd_residual,
+            spd_ruiz_iters=config.spd_ruiz_iters,
+            spd_method=config.spd_method,
+            spd_ns_iters=config.spd_ns_iters,
             dropout=config.dropout,
             patch_norm=config.patch_norm,
             stem_type=config.stem_type,

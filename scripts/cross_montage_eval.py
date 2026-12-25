@@ -49,6 +49,25 @@ def _seed_everything(seed: int) -> None:
     random.seed(seed)
 
 
+def resolve_arm_model_cfg(
+    abl,
+    base_model_cfg: Dict[str, Any],
+    name: str,
+) -> Dict[str, Any]:
+    """Apply per-arm overrides from ``ABLATION_ARMS`` when ``name`` (or ``ARM@label``) matches."""
+    arm_model_cfg = dict(base_model_cfg)
+    arm_key = name.split("@", 1)[0]
+    if arm_key in abl.ABLATION_ARMS:
+        spec = abl.ABLATION_ARMS[arm_key]
+        arm_model_cfg.update(spec.get("model", {}))
+        arm_model_cfg.pop("model_type", None)
+        if "layer_pattern" in spec:
+            arm_model_cfg["layer_types"] = abl.layer_pattern(
+                spec["layer_pattern"], int(arm_model_cfg["num_hidden_layers"])
+            )
+    return arm_model_cfg
+
+
 def build_trunk(
     model_cfg: Dict[str, Any],
     checkpoint: Optional[Path],
@@ -187,7 +206,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[montage] {label}: MI {tuple(n_mi)}, EC/EO {tuple(n_rest)}")
         results["montages"][label] = {}
         for name, path in checkpoints.items():
-            trunk = build_trunk(model_cfg, path, args.seed, device)
+            arm_model_cfg = resolve_arm_model_cfg(abl, model_cfg, name)
+            trunk = build_trunk(arm_model_cfg, path, args.seed, device)
             probes = evaluate_trunk(abl, trunk, data, device, args.probe_seed)
             results["montages"][label][name] = probes
             mi_mid = probes["mi"]["mid"]["spatial"]["balanced_accuracy_mean"] * 100

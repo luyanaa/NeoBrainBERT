@@ -103,7 +103,7 @@ from .sources import (
     iter_torcheeg_records,
     load_factory,
 )
-from .stem import PatchStem, SPDWhitening
+from .stem import PatchStem, SPDWhitening, ruiz_pow2_scales
 from .trainer import EEGTrainer, build_trainer, trainer
 
 __all__ = [
@@ -159,6 +159,7 @@ __all__ = [
     "apply_rotary",
     "PatchStem",
     "SPDWhitening",
+    "ruiz_pow2_scales",
     "RMSNorm",
     "SwiGLU",
     "SpatialAttention",
