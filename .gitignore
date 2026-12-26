@@ -180,3 +180,14 @@ jobs/wandb
 # Local checkpoint downloads for offline evals
 checkpoints/
 .slim/deepwork/
+
+# Evaluation artifacts: raw data, feature arrays, and fitted model binaries
+# (manifests, fold definitions, and branch_result.json stay tracked)
+evaluation/protocol_v1/data/
+evaluation/protocol_v1/features/*.npy
+evaluation/protocol_v1/probes/**/*.pkl
+evaluation/protocol_v1/probes/**/*.joblib
+evaluation/protocol_v1/probes/**/*.npy
+
+# Large OOF prediction exports (reproducible from tracked manifests + probe scripts)
+evaluation/protocol_v1/predictions/*.csv
