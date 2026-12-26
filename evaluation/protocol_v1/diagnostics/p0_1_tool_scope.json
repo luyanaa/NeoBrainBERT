@@ -1,0 +1,346 @@
+{
+  "since": "2026-12-25T12:34:35+00:00",
+  "records": [
+    {
+      "at": "2026-12-25T12:54:54.510Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Summarizing observed trial coverage",
+      "command": "evaluation/protocol_v1/.venv/bin/python - <<'PY'\nimport json\nfrom pathlib import Path\nroot=Path('evaluation/protocol_v1'); c=json.loads((root/'splits/p0_1_coverage.json').read_text()); rows=json.loads((root/'splits/p0_1_rows.json').read_text())\nprint('ANNOTATION_EVENTS',sum(f['annotation_events'] for f in c['files']))\nprint('VALID_TRIALS',len(rows),'PER_CLASS',[sum(r['label']==i for r in rows) for i in range(2)])\nprint('DROPPED_EPOCHS',sum(len(f['drop_log']) for f in c['files']))\nprint('FROZEN_FEATURE_ARRAYS',len(json.loads((root/'features/p0_1_manifest.json').read_text())))\nPY"
+    },
+    {
+      "at": "2026-12-25T12:47:31.992Z",
+      "agent": "PairedMIReadout",
+      "tool": "bash",
+      "intent": "Validating synthetic train-only scaler and OOF invariants",
+      "command": "evaluation/protocol_v1/.venv/bin/python - <<'PY'\nimport sys, json, tempfile, joblib, csv\nfrom pathlib import Path\nimport numpy as np\nsys.path.insert(0, 'evaluation/protocol_v1')\nfrom p0_1_probe import evaluate\n\nrng=np.random.default_rng(11)\nsubjects=np.array([s for s in [1,2,3,4,5] for _ in range(4)],dtype=np.int64)\nlabels=np.array([0,0,1,1]*5,dtype=np.int64); n=len(labels)\nrows=[]\nfor i in range(n):\n    uid=f'synth/run:{i}'\n    rows.append({'row_uid':uid,'window_uid':uid,'subject':int(subjects[i]),'run':i%2,\n      'dataset_id':'eegmmidb/1.0.0','canonical_subject_id':f'eegmmidb:S{subjects[i]:03d}',\n      'recording_uid':f'eegmmidb/1.0.0/S{subjects[i]:03d}R0{i%2}','start_sample':i*4,'stop_sample':i*4+4,\n      'split':'dev','label':int(labels[i])})\nfeatures={}; hashes={}\nfor arm in ['C5','R0_seed42','R0_seed43','R0_seed44']:\n    features[arm]={}\n    for pool,dim in [('valid_mean',8),('lateralized',12)]:\n        features[arm][pool]={}\n        for tap in ['mid','last']:\n            vals=rng.normal(size=(n,dim)).astype(np.float32); vals[:,0]+=2.0*labels\n            features[arm][pool][tap]=vals; hashes[f'{arm}/{pool}/{tap}']='a'*64\nwith tempfile.TemporaryDirectory() as td:\n    td=Path(td); res=evaluate(features,labels,subjects,rows,td,hashes)\n    splits=json.loads((td/'splits/p0_1_folds.json').read_text())\n    rec=res['fitted_models'][0]\n    mod=joblib.load(td/rec['model_path'])\n    fold=splits['folds_by_readout_seed'][str(rec['readout_seed'])]['folds'][rec['fold']]\n    train=np.asarray(fold['train_row_indices'])\n    X=features[rec['arm']][rec['pooling']][rec['tap']][train].astype(np.float64)\n    assert np.allclose(mod['scaler'].mean_, X.mean(axis=0), atol=1e-6)\n    assert np.allclose(mod['scaler'].scale_, X.std(axis=0), atol=1e-6)\n    # check predictions rows complete and contract probabilities valid\n    with (td/'predictions/p0_1_mi_oof.csv').open() as f:\n        rr=list(csv.DictReader(f))\n    assert len(rr)==4*2*2*3*n\n    for row in rr[:100]:\n        probs=json.loads(row['probabilities']); assert len(probs)==2 and abs(sum(probs)-1)<1e-9\n        assert row['prediction'] in ('0','1')\n    # check splits before fit record exists and fold test subjects disjoint\n    for seed,doc in splits['folds_by_readout_seed'].items():\n        sets=[set(f['test_subjects']) for f in doc['folds']]\n        assert sum(len(s) for s in sets)==len(doc['subjects']) and len(set().union(*sets))==len(doc['subjects'])\n        assert all(not (sets[i]&sets[j]) for i in range(len(sets)) for j in range(i))\n    print('synthetic invariants ok; scaler mean/scale match train-only; oof rows', len(rr), 'splits rows', len(splits['folds_by_readout_seed']['42']['folds']))\nPY"
+    },
+    {
+      "at": "2026-12-25T12:47:20.895Z",
+      "agent": "PairedMIReadout",
+      "tool": "bash",
+      "intent": "Running tiny synthetic probe smoke check",
+      "command": "evaluation/protocol_v1/.venv/bin/python - <<'PY'\nimport sys, json, tempfile, time\nfrom pathlib import Path\nimport numpy as np\nsys.path.insert(0, 'evaluation/protocol_v1')\nfrom p0_1_probe import evaluate, verify_metric_parity\n\nrng = np.random.default_rng(7)\nsubjects = np.array([s for s in [1,2,3,4,5] for _ in range(4)], dtype=np.int64)\nlabels = np.array([0,0,1,1]*5, dtype=np.int64)\nn = len(labels)\nrows = []\nfor i in range(n):\n    uid=f'synth/run:{i}'\n    rows.append({'row_uid':uid,'window_uid':uid,'run_index':i,'row_index':i,'subject':int(subjects[i]),'run':i%2,\n                 'dataset_id':'eegmmidb/1.0.0','canonical_subject_id':f'eegmmidb:S{subjects[i]:03d}',\n                 'recording_uid':f'eegmmidb/1.0.0/S{subjects[i]:03d}R0{i%2}','window_uid':uid,\n                 'start_sample':i*4,'stop_sample':i*4+4,'split':'dev','label':int(labels[i]),\n                 'source_sha256':'0'*64,'preprocess_sha256':'1'*64,'split_name':'legacy_s1_dev'})\nfeatures = {}; hashes={}\nfor arm in ['C5','R0_seed42','R0_seed43','R0_seed44']:\n    features[arm]={}\n    for pool,dim in [('valid_mean',8),('lateralized',12)]:\n        features[arm][pool]={}\n        for tap in ['mid','last']:\n            vals = rng.normal(size=(n,dim)).astype(np.float32)\n            vals[:,0] += 2.0*labels\n            features[arm][pool][tap]=vals\n            hashes[f'{arm}/{pool}/{tap}']='a'*64\nwith tempfile.TemporaryDirectory() as td:\n    t0=time.time()\n    res=evaluate(features, labels, subjects, rows, Path(td), hashes)\n    print('elapsed', round(time.time()-t0,2))\n    root=Path(td)\n    for rel in ['reports/p0_1_mi_random.csv','predictions/p0_1_mi_oof.csv','probes/p0_1_per_subject.csv','reports/p0_1_results.json','splits/p0_1_folds.json']:\n        p=root/rel; print(rel, p.exists(), p.stat().st_size if p.exists() else None)\n    print('n_models', len(list((root/'probes/p0_1_models').rglob('*.joblib'))))\n    print('res keys', sorted(res.keys())[:12], 'metric_records', len(res['metric_records']), 'comp_records', len(res['comparison_records']), 'fits', len(res['fitted_models']))\n    print('summary status', res['summary']['status'], res['summary']['split_name'])\n    import csv\n    with (root/'predictions/p0_1_mi_oof.csv').open() as f:\n        r=csv.DictReader(f); first=next(r)\n        print('oof cols ok', all(k in first for k in ['run_id','checkpoint_id','dataset_id','canonical_subject_id','recording_uid','window_uid','split','label','class_order','probabilities','prediction','readout_seed','intervention','split_sha256']))\n        print('class_order', first['class_order'], 'probs', first['probabilities'], 'split_sha_len', len(first['split_sha256']))\n    with (root/'reports/p0_1_mi_random.csv').open() as f:\n        rr=list(csv.DictReader(f)); print('report rows', len(rr), rr[0]['status'], rr[0]['metric_record_status'], rr[0]['endpoint_family'], 'holm', rr[0]['holm_p'])\n    with (root/'probes/p0_1_per_subject.csv').open() as f:\n        pr=list(csv.DictReader(f)); print('per_subject rows', len(pr))\n    parsed=json.loads((root/'reports/p0_1_results.json').read_text())\n    assert 'NaN' not in (root/'reports/p0_1_results.json').read_text()\n    print('json verified; model fit sample', res['fitted_models'][0]['n_iter'], res['fitted_models'][0]['model_path'])\n    # scaler check: load one model and compare mean to train features\n    import joblib\n    mod=joblib.load(root/res['fitted_models'][0]['model_path'])\n    print('model keys', 'scaler' in mod and 'classifier' in mod, 'n_iter', mod['n_iter'])\nprint('verify', verify_metric_parity()['ok'])\nPY"
+    },
+    {
+      "at": "2026-12-25T12:47:09.838Z",
+      "agent": "PairedMIReadout",
+      "tool": "bash",
+      "intent": "Checking module syntax and metric parity",
+      "command": "ls -l evaluation/protocol_v1/p0_1_probe.py && evaluation/protocol_v1/.venv/bin/python -m py_compile evaluation/protocol_v1/p0_1_probe.py && evaluation/protocol_v1/.venv/bin/python evaluation/protocol_v1/p0_1_probe.py --verify-metrics"
+    },
+    {
+      "at": "2026-12-25T12:47:03.820Z",
+      "agent": "PairedMIReadout",
+      "tool": "edit",
+      "file_headers": []
+    },
+    {
+      "at": "2026-12-25T12:47:03.820Z",
+      "agent": "PairedMIReadout",
+      "tool": "edit",
+      "file_headers": []
+    },
+    {
+      "at": "2026-12-25T12:46:37.138Z",
+      "agent": "PairedMIReadout",
+      "tool": "write",
+      "path": "/Users/yanlu/Documents/NeoBERT/evaluation/protocol_v1/p0_1_probe.py"
+    },
+    {
+      "at": "2026-12-25T12:45:47.017Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Checking bounded execution audit outputs",
+      "command": "test -f evaluation/protocol_v1/p0_1_probe.py && printf 'READOUT_MODULE_PRESENT\\n' || true\nprintf 'ISOLATED_CODE_FILES\\n'\nprintf '%s\\n' evaluation/protocol_v1/p0_1*.py"
+    },
+    {
+      "at": "2026-12-25T12:45:24.212Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Resolving pooling implementation definition",
+      "command": "lsp definition --file evaluation/protocol_v1/p0_1.py --line 315 --symbol _pool_representation"
+    },
+    {
+      "at": "2026-12-25T12:45:01.779Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Reading language intelligence tool options",
+      "command": "lsp --help"
+    },
+    {
+      "at": "2026-12-25T12:45:01.779Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Rechecking final C5 provenance recovery",
+      "command": "export PYTHONDONTWRITEBYTECODE=1 MNE_DONTWRITE_HOME=true\nevaluation/protocol_v1/.venv/bin/python -u evaluation/protocol_v1/p0_1.py prepare"
+    },
+    {
+      "at": "2026-12-25T12:44:49.889Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Recording bounded filesystem mutation evidence",
+      "command": "shasum -a 256 conf/eeg_pretraining_5m_musa.yaml conf/eeg_stream_5m_frozen.yaml GROWING_EEG.md HANDOFF_29M_4GPU.md neobert/eeg/trainer.py scripts/rcist/freeze_training_cache.py scripts/rcist/priority_supervisor.py tests/test_eeg_frozen_training_cache.py tests/test_eeg_preemption.py tests/test_eeg_priority_supervisor.py > evaluation/protocol_v1/diagnostics/protected_final.sha256"
+    },
+    {
+      "at": "2026-12-25T12:44:49.889Z",
+      "agent": null,
+      "tool": "edit",
+      "file_headers": [
+        "[evaluation/protocol_v1/p0_1_validate.py#7798]"
+      ]
+    },
+    {
+      "at": "2026-12-25T12:44:03.112Z",
+      "agent": null,
+      "tool": "write",
+      "path": "evaluation/protocol_v1/p0_1_validate.py"
+    },
+    {
+      "at": "2026-12-25T12:43:21.848Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Locating retained protection baseline file",
+      "command": "if [ -f /tmp/neobert-protocol-v1-protected.sha256 ]; then cp /tmp/neobert-protocol-v1-protected.sha256 evaluation/protocol_v1/diagnostics/protected_before.sha256; else printf 'ORIGINAL_BASELINE_UNAVAILABLE\\n'; fi"
+    },
+    {
+      "at": "2026-12-25T12:43:21.848Z",
+      "agent": null,
+      "tool": "edit",
+      "file_headers": [
+        "[evaluation/protocol_v1/p0_1.py#F025]"
+      ]
+    },
+    {
+      "at": "2026-12-25T12:43:11.713Z",
+      "agent": "PairedMIReadout",
+      "tool": "bash",
+      "intent": "Checking rows file hash reconstruction",
+      "command": "evaluation/protocol_v1/.venv/bin/python - <<'PY'\nimport json, hashlib\nfrom pathlib import Path\nroot=Path('evaluation/protocol_v1')\nrows=json.loads((root/'splits/p0_1_rows.json').read_text())\nraw=(root/'splits/p0_1_rows.json').read_bytes()\nh_file=hashlib.sha256(raw).hexdigest()\nh_re=hashlib.sha256((json.dumps(rows, indent=2, allow_nan=False)+'\\n').encode()).hexdigest()\nprint(h_file, h_re, h_file==h_re)\ncov=json.loads((root/'splits/p0_1_coverage.json').read_text())\nprint('coverage split_sha', cov.get('split_sha256'))\nPY"
+    },
+    {
+      "at": "2026-12-25T12:43:03.426Z",
+      "agent": "PairedMIReadout",
+      "tool": "bash",
+      "intent": "Inspecting rows structure and dataset counts",
+      "command": "evaluation/protocol_v1/.venv/bin/python - <<'PY'\nimport json\nrows=json.load(open('evaluation/protocol_v1/splits/p0_1_rows.json'))\nprint(len(rows), rows[0])\nfrom collections import Counter\nprint('subjects', len(Counter(r['subject'] for r in rows)), 'runs', len(Counter((r['subject'],r['run']) for r in rows)))\nprint('n0/n1', Counter(r['label'] for r in rows))\nPY"
+    },
+    {
+      "at": "2026-12-25T12:42:56.948Z",
+      "agent": "PairedMIReadout",
+      "tool": "bash",
+      "intent": "Checking validators for expected fields",
+      "command": "grep -rn \"split_sha256\\|p0_1_mi_oof\\|metric_record\\|legacy_s1_dev\\|measurement\" evaluation/protocol_v1 --exclude-dir=.venv --exclude='PROTOCOL_v1.0.md' | head -80; find evaluation/protocol_v1 -maxdepth 2 -type f -not -path '*/.venv/*' | sort"
+    },
+    {
+      "at": "2026-12-25T12:42:48.160Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Extracting pinned identity audit summary",
+      "command": "evaluation/protocol_v1/.venv/bin/python - <<'PY'\nimport json, hashlib\nfrom pathlib import Path\nr=Path('evaluation/protocol_v1/checkpoints/provenance/C5_pin')\nm=json.loads((r/'build_meta.json').read_text()); s=json.loads((r/'splits.json').read_text())\nprint('GENERATION',m['generation'],'DATASETS',len(m['identity_registry']['dataset']))\nprint('EXPLICIT_MATCHES',{k:v for k,v in m['identity_registry']['dataset'].items() if any(t in k.lower() for t in ('eegmmidb','physionetmi','eegbci'))})\nprint('SPLITS_HASH_MATCH',hashlib.file_digest((r/'splits.json').open('rb'),'sha256').hexdigest()==m['splits_sha256'])\nprint('SPLIT_KEYS',list(s))\nPY"
+    },
+    {
+      "at": "2026-12-25T12:42:30.926Z",
+      "agent": "PairedMIReadout",
+      "tool": "bash",
+      "intent": "Reading main p0_1 orchestrator interface",
+      "command": "ls -la evaluation/protocol_v1 && find evaluation/protocol_v1 -maxdepth 2 -name '*.py' -print"
+    },
+    {
+      "at": "2026-12-25T12:42:23.678Z",
+      "agent": "PairedMIReadout",
+      "tool": "bash",
+      "intent": "Checking for orchestrator interface expectations",
+      "command": "ls -la evaluation/protocol_v1; find evaluation/protocol_v1 -maxdepth 2 -name '*.py' -print"
+    },
+    {
+      "at": "2026-12-25T12:42:17.741Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Importing pinned C5 identity metadata",
+      "command": "set -e\nmkdir -p evaluation/protocol_v1/checkpoints/provenance/C5_pin\nssh seeta-neobert 'cd /root/autodl-tmp/NeoBERT_data/eeg_pretrain_29m/cache/snapshots/checkpoint_00019872_p9rmo_l1 && tar -cf - build_meta.json splits.json' | tar -xf - -C evaluation/protocol_v1/checkpoints/provenance/C5_pin"
+    },
+    {
+      "at": "2026-12-25T12:41:10.720Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Installing artifact contract validator dependency",
+      "command": "uv pip install --python evaluation/protocol_v1/.venv/bin/python jsonschema && uv pip freeze --python evaluation/protocol_v1/.venv/bin/python > evaluation/protocol_v1/checkpoints/evaluation_requirements.txt"
+    },
+    {
+      "at": "2026-12-25T12:40:46.376Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Inspecting MI epoch coverage limits",
+      "command": "evaluation/protocol_v1/.venv/bin/python - <<'PY'\nimport json\nfrom pathlib import Path\np=Path('evaluation/protocol_v1/splits/p0_1_coverage.json'); d=json.loads(p.read_text())\nprint('COVERAGE',d['n_subjects'],d['n_recordings'],d['n_trials'])\nfor r in d['files']:\n if r['trials']!=15: print('NON_15_TRIAL_RUN',r)\np=Path('evaluation/protocol_v1/checkpoints/provenance/dataset_manifest.json'); d=json.loads(p.read_text())\nprint('REGISTRY_DATASETS',sorted(d['identity_registry']['dataset']))\nprint('REGISTRY_KEYS',list(d['identity_registry']))\nprint('REGISTRY_CANDIDATES',{k:v for k,v in d['identity_registry']['dataset'].items() if any(x in k.lower() for x in ['phys','eeg','mi'])})\nPY"
+    },
+    {
+      "at": "2026-12-25T12:40:46.376Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Extracting paired frozen mid last features",
+      "command": "export PYTHONDONTWRITEBYTECODE=1 MNE_DONTWRITE_HOME=true OMP_NUM_THREADS=4 VECLIB_MAXIMUM_THREADS=4\nevaluation/protocol_v1/.venv/bin/python -u evaluation/protocol_v1/p0_1.py features --device mps --batch-size 8 > evaluation/protocol_v1/diagnostics/p0_1_feature_run.log 2>&1\ncat evaluation/protocol_v1/diagnostics/p0_1_feature_run.log"
+    },
+    {
+      "at": "2026-12-25T12:40:32.378Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Recording pinned evaluation environment",
+      "command": "uv pip freeze --python evaluation/protocol_v1/.venv/bin/python > evaluation/protocol_v1/checkpoints/evaluation_requirements.txt"
+    },
+    {
+      "at": "2026-12-25T12:40:21.972Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Executing C5 recovery and MI preprocessing",
+      "command": "export PYTHONDONTWRITEBYTECODE=1 MNE_DONTWRITE_HOME=true\nevaluation/protocol_v1/.venv/bin/python -u evaluation/protocol_v1/p0_1.py prepare && evaluation/protocol_v1/.venv/bin/python -u evaluation/protocol_v1/p0_1.py dataset"
+    },
+    {
+      "at": "2026-12-25T12:40:02.067Z",
+      "agent": null,
+      "tool": "write",
+      "path": "evaluation/protocol_v1/p0_1.py"
+    },
+    {
+      "at": "2026-12-25T12:38:38.174Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Importing checkpoint audit and dataset manifests",
+      "command": "set -e\nssh seeta-neobert 'cd /root/autodl-tmp/NeoBERT_logs/pretrain_29m/run/checkpoints/checkpoint_00019872_p9rmo_l1 && tar -cf - scheduler.bin zero_to_torch.py' | tar -xf - -C evaluation/protocol_v1/checkpoints/C5_l0\nmkdir -p evaluation/protocol_v1/checkpoints/provenance\nssh seeta-neobert 'cd /root/autodl-tmp/NeoBERT_archive/l1_29m/T29F_001000M && tar -cf - dataset_manifest.json SHA256SUMS' | tar -xf - -C evaluation/protocol_v1/checkpoints/provenance\nexport PYTHONDONTWRITEBYTECODE=1\nevaluation/protocol_v1/.venv/bin/python - <<'PY'\nimport json\nfrom pathlib import Path\np=Path('evaluation/protocol_v1/checkpoints/provenance/dataset_manifest.json'); o=json.loads(p.read_text());print('DATASET_MANIFEST',str(o)[:20000])\nPY"
+    },
+    {
+      "at": "2026-12-25T12:38:38.174Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Reading upstream pickle metadata classes",
+      "command": "ssh seeta-neobert 'python - <<\"PY\"\nimport inspect\nfrom deepspeed.runtime.zero.config import ZeroStageEnum\nfrom deepspeed.utils.tensor_fragment import fragment_address\nfrom deepspeed.runtime.fp16.loss_scaler import LossScaler\nprint(inspect.getsource(ZeroStageEnum)); print(inspect.getsource(fragment_address)); print(inspect.getsource(LossScaler)[:700])\nPY' 2>/dev/null"
+    },
+    {
+      "at": "2026-12-25T12:38:17.551Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Inspecting ZeRO pickle class dependencies",
+      "command": "evaluation/protocol_v1/.venv/bin/python - <<'PY'\nimport zipfile,pickletools\np='evaluation/protocol_v1/checkpoints/C5_l0/pytorch_model/bf16_zero_pp_rank_0_mp_rank_00_optim_states.pt'\nwith zipfile.ZipFile(p) as z:\n    b=z.read(next(n for n in z.namelist() if n.endswith('/data.pkl')))\nfor op,arg,pos in pickletools.genops(b):\n    if op.name=='GLOBAL': print(arg)\nPY\nlsp status"
+    },
+    {
+      "at": "2026-12-25T12:38:11.100Z",
+      "agent": "PairedMIReadout",
+      "tool": "bash",
+      "intent": "Checking file state and protected baseline",
+      "command": "ls -la evaluation/protocol_v1; git status --short -- evaluation/protocol_v1 | head -30"
+    },
+    {
+      "at": "2026-12-25T12:38:11.100Z",
+      "agent": "PairedMIReadout",
+      "tool": "bash",
+      "intent": "Checking python environment packages",
+      "command": "evaluation/protocol_v1/.venv/bin/python - <<'PY'\nimport sklearn, numpy, scipy, joblib\nprint(sklearn.__version__, numpy.__version__, scipy.__version__, joblib.__version__)\nPY"
+    },
+    {
+      "at": "2026-12-25T12:38:02.828Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Reading language-server command interface",
+      "command": "lsp --help"
+    },
+    {
+      "at": "2026-12-25T12:38:02.828Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Importing remaining manifest-pinned sidecars",
+      "command": "set -e\nssh seeta-neobert 'cd /root/autodl-tmp/NeoBERT_logs/pretrain_29m/run/checkpoints/checkpoint_00019872_p9rmo_l1 && tar -cf - mask_rng_rank0.pt mask_rng_rank1.pt mask_rng_rank2.pt mask_rng_rank3.pt random_states_0.pkl random_states_1.pkl random_states_2.pkl random_states_3.pkl' | tar -xf - -C evaluation/protocol_v1/checkpoints/C5_l0"
+    },
+    {
+      "at": "2026-12-25T12:38:02.828Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Inspecting imported checkpoint tensor metadata",
+      "command": "export PYTHONDONTWRITEBYTECODE=1\nevaluation/protocol_v1/.venv/bin/python - <<'PY'\nfrom pathlib import Path\nimport json,torch,numpy as np,hashlib\np=Path('evaluation/protocol_v1/checkpoints/C5_l0'); print('MANIFEST',json.loads((p/'manifest.json').read_text())); print('TRAINER',json.loads((p/'trainer_state.json').read_text()))\nfor name in ['pytorch_model/mp_rank_00_model_states.pt','pytorch_model/bf16_zero_pp_rank_0_mp_rank_00_optim_states.pt']:\n    try:\n        o=torch.load(p/name,map_location='cpu',weights_only=False,mmap=True)\n        print(name,'keys',list(o))\n        if 'optimizer_state_dict' in o:\n            z=o['optimizer_state_dict']; print('OPT keys',list(z)); print('GROUP SHAPES',[(x.shape,x.dtype) for x in z['single_partition_of_fp32_groups']]);print('STAGE/PARTITIONS',z['zero_stage'],z['partition_count']);print('PADDING',z.get('param_alignment_paddings'))\n        if 'module' in o:\n            print('MODULE first',[(k,v.shape,v.dtype) for k,v in list(o['module'].items())[:12]]); print('PARAM groups',[(len(x),sum(v.numel() for v in x.values()),list(x)[:3]) for x in o['param_shapes']]);print('FROZEN',list(o.get('frozen_param_shapes',{}))[:5]); print('SHARED',o.get('shared_params'))\n    except Exception as e:\n        print(type(e).__name__,str(e))\nz=np.load(p/'exposure_state.npz',allow_pickle=False); print('EXPOSURE',[(k,z[k].shape,str(z[k].dtype)) for k in z.files])\nPY"
+    },
+    {
+      "at": "2026-12-25T12:38:02.440Z",
+      "agent": "PairedMIReadout",
+      "tool": "bash",
+      "intent": "Inspecting execution plan P0-1 contracts",
+      "command": "python3 - <<'PY'\nimport json\np='evaluation/protocol_v1/manifests/execution_plan.json'\nd=json.load(open(p))\nprint(list(d.keys()))\nfor k in d:\n    if any(x in k.lower() for x in ['p0_1','readout','probe','split','metric','seed','feature']):\n        print('\\n##',k)\n        print(json.dumps(d[k],indent=2,ensure_ascii=False)[:6000])\nPY"
+    },
+    {
+      "at": "2026-12-25T12:37:54.235Z",
+      "agent": "PairedMIReadout",
+      "tool": "bash",
+      "intent": "Finding probe and fold scripts",
+      "command": "ls scripts | grep -iE 'eeg|probe|ablat'; grep -rnE \"permutation\\(|fold|n_splits|rng\\(\" scripts/*eeg* scripts/*probe* 2>/dev/null | head -80"
+    },
+    {
+      "at": "2026-12-25T12:37:50.560Z",
+      "agent": "PairedMIReadout",
+      "tool": "bash",
+      "intent": "Listing evaluation files",
+      "command": "find evaluation -maxdepth 3 -type f -not -path '*/.venv/*' | sort"
+    },
+    {
+      "at": "2026-12-25T12:37:48.623Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Reading immutable recovery provenance",
+      "command": "ssh seeta-neobert 'cd /root/autodl-tmp/NeoBERT_logs/pretrain_29m/run/checkpoints/checkpoint_00019872_p9rmo_l1; cat manifest.json trainer_state.json; sed -n \"200,240p;307,420p\" zero_to_fp32.py'"
+    },
+    {
+      "at": "2026-12-25T12:37:48.623Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Acquiring isolated MI EDF files",
+      "command": "export MNE_DONTWRITE_HOME=true PYTHONDONTWRITEBYTECODE=1 MNE_DATA=\"$PWD/evaluation/protocol_v1/data/eegmmidb_raw\"\nevaluation/protocol_v1/.venv/bin/python -u - <<'PY'\nfrom concurrent.futures import ThreadPoolExecutor, as_completed\nfrom pathlib import Path\nimport mne\nroot=Path('evaluation/protocol_v1/data/eegmmidb_raw').resolve(); root.mkdir(parents=True,exist_ok=True)\nsubjects=[1,3,5,19,26,28,29,34,38,39,47,51,56,57,62,80,82,84,86,104,109]\ndef fetch(s):\n    paths=mne.datasets.eegbci.load_data(s,[4,8,12],path=str(root),update_path=False,verbose=False)\n    assert len(paths)==3 and all(Path(p).is_file() for p in paths)\n    return s\nwith ThreadPoolExecutor(max_workers=4) as pool:\n    for f in as_completed([pool.submit(fetch,s) for s in subjects]): print('DOWNLOADED',f.result(),flush=True)\nprint('COMPLETE 63 MI runs',flush=True)\nPY"
+    },
+    {
+      "at": "2026-12-25T12:36:44.118Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Preparing frozen-probe runtime dependencies",
+      "command": "uv pip install --python evaluation/protocol_v1/.venv/bin/python 'accelerate==1.1.1' 'transformers==4.46.3'\nevaluation/protocol_v1/.venv/bin/python - <<'PY'\nimport torch\nprint('MPS',torch.backends.mps.is_available())\nfrom scripts import run_eegmmidb_ablation as a\nprint('S1 subjects',a._select_subjects(105,42)[2])\nPY"
+    },
+    {
+      "at": "2026-12-25T12:36:33.093Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Inspecting remote provenance config",
+      "command": "ssh seeta-neobert 'printf \"ARCHIVED_CONFIG\\n\"; cat /root/autodl-tmp/NeoBERT_archive/l1_29m/T29_003000M/model_config.yaml; printf \"C5_RECOVERY_FUNCTIONS\\n\"; grep -n \"^def\\|param_shapes\\|frozen_param_fragments\\|single_partition_of_fp32_groups\" /root/autodl-tmp/NeoBERT_logs/pretrain_29m/run/checkpoints/checkpoint_00019872_p9rmo_l1/zero_to_fp32.py; printf \"REMOTE_EXISTING_DATA\\n\"; if test -d /root/NeoBERT/logs; then find /root/NeoBERT/logs -maxdepth 2 -type d; fi'"
+    },
+    {
+      "at": "2026-12-25T12:36:19.129Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Importing immutable C5 checkpoint copy",
+      "command": "set -e\nmkdir -p evaluation/protocol_v1/checkpoints/C5_l0\nssh seeta-neobert 'cd /root/autodl-tmp/NeoBERT_logs/pretrain_29m/run/checkpoints/checkpoint_00019872_p9rmo_l1 && tar -cf - COMMITTED manifest.json trainer_state.json exposure_state.npz latest pytorch_model zero_to_fp32.py' | tar -xf - -C evaluation/protocol_v1/checkpoints/C5_l0\nprintf 'COMPLETE: isolated C5 L0 copy imported\\n'"
+    },
+    {
+      "at": "2026-12-25T12:36:19.129Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Preparing isolated evaluation Python environment",
+      "command": "uv venv --python 3.12 evaluation/protocol_v1/.venv && uv pip install --python evaluation/protocol_v1/.venv/bin/python 'torch==2.5.1' 'numpy==1.26.4' 'scikit-learn==1.5.2' 'mne>=1.6,<2' safetensors PyYAML einops scipy tqdm"
+    },
+    {
+      "at": "2026-12-25T12:35:58.476Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Inspecting remote read-only MI cache",
+      "command": "ssh seeta-neobert 'printf \"RAW_CACHE\\n\"; ls -ld /root/NeoBERT/logs/eegmmidb_s1/raw /root/NeoBERT/logs/eegmmidb_ablation/raw /root/NeoBERT/.venv/bin/python 2>/dev/null || true; printf \"RAW_FILE_COUNT\\n\"; if test -d /root/NeoBERT/logs; then find /root/NeoBERT/logs -name \"*.edf\" -printf \"%p\\n\" | head -12; fi; printf \"C5_RECOVERY_IMPORTS\\n\"; head -65 /root/autodl-tmp/NeoBERT_logs/pretrain_29m/run/checkpoints/checkpoint_00019872_p9rmo_l1/zero_to_fp32.py'"
+    },
+    {
+      "at": "2026-12-25T12:35:39.004Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Checking isolated execution environments",
+      "command": "printf 'EXISTING_LOCAL_VENV\\n'; if test -x .venv/bin/python; then .venv/bin/python -c 'import sys; print(sys.version); import torch,numpy,sklearn,mne,yaml,safetensors; print(torch.__version__,numpy.__version__,sklearn.__version__,mne.__version__); print(\"MPS\",torch.backends.mps.is_available())'; fi\nprintf 'REMOTE_PYTHON\\n'; ssh seeta-neobert 'command -v python; python -c \"import sys; print(sys.version); import torch,numpy; print(torch.__version__,numpy.__version__)\"; printf \"REMOTE_CACHE_REFERENCES\\n\"; ls -ld /root/autodl-tmp/NeoBERT /root/NeoBERT /root/autodl-tmp/NeoBERT/logs/eegmmidb_s1/raw /root/autodl-tmp/NeoBERT/logs/eegmmidb_ablation/raw 2>/dev/null || true'"
+    },
+    {
+      "at": "2026-12-25T12:35:21.538Z",
+      "agent": null,
+      "tool": "bash",
+      "intent": "Inspecting local and remote resources",
+      "command": "python3 /Users/yanlu/.agents/skills/get-available-resources/scripts/detect_resources.py --skip-accelerators\nprintf '\\nLOCAL_EXECUTABLES\\n'\ncommand -v uv || true\npython3 - <<'PY'\nimport importlib.util\nfor m in ['torch','numpy','sklearn','yaml','safetensors','mne','scipy','deepspeed']:\n print(m, bool(importlib.util.find_spec(m)))\nPY\nprintf '\\nREMOTE_C5_METADATA\\n'\nssh seeta-neobert 'printf \"REMOTE_PROJECT\\n\"; pwd; printf \"C5_FILES\\n\"; ls -lh /root/autodl-tmp/NeoBERT_logs/pretrain_29m/run/checkpoints/checkpoint_00019872_p9rmo_l1 /root/autodl-tmp/NeoBERT_logs/pretrain_29m/run/checkpoints/checkpoint_00019872_p9rmo_l1/pytorch_model; printf \"C5_METADATA\\n\"; cat /root/autodl-tmp/NeoBERT_logs/pretrain_29m/run/checkpoints/checkpoint_00019872_p9rmo_l1/manifest.json'"
+    }
+  ],
+  "limitation": "Original pre-document protected checksum file is no longer available; protected_final.sha256 records final fingerprints, not an independently recoverable before/after match."
+}

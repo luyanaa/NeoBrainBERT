@@ -1,0 +1,32 @@
+{
+  "status": "passed",
+  "n_subjects": 21,
+  "n_recordings": 63,
+  "n_trials": 940,
+  "n_features": 16,
+  "n_prediction_rows": 45120,
+  "n_readout_runs": 48,
+  "n_finite_json_files": 18,
+  "source_hashes": 19,
+  "n_metric_records": 96,
+  "n_fitted_models": 240,
+  "concrete_schema_definitions": [
+    "split_row",
+    "feature_manifest",
+    "prediction_row",
+    "metric_record"
+  ],
+  "semantic_checks": [
+    "source/weight/feature/split/preprocess hashes",
+    "one-to-one feature and prediction rows",
+    "finite normalized probabilities",
+    "depth normalization mapping",
+    "shared subject coverage",
+    "strict-load fp32 reconstruction and exact bf16 roundtrip",
+    "unresolved development labeling",
+    "subject-disjoint folds and saved train-only scalers",
+    "saved-model OOF probability reproduction",
+    "independent subject metrics and seed aggregation",
+    "independent bootstrap/sign-flip/Holm reconstruction"
+  ]
+}

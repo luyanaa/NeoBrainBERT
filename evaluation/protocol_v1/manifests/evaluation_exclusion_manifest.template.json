@@ -1,0 +1,30 @@
+{
+  "protocol_version": "1.0",
+  "status": "draft_not_locked_not_applied",
+  "purpose": "Evaluation-side overlap audit and proposed future exclusion; does not modify the paused pretraining campaign",
+  "effective_from": null,
+  "pretraining_campaign": "fcc909858ad43d88070db6faac23702e",
+  "pretraining_cutoff": {"checkpoint_id": "C5", "step": 19872, "generation": 1090},
+  "baseline_governance_fingerprint": "e2efd9fa7169ece07fa35f30f60cd1d2b3dafaeb1b15378dea166ae5f5adfc05",
+  "dataset_alias_registry_sha256": null,
+  "source_recording_registry_sha256": null,
+  "observed_window_registry_sha256": null,
+  "split_sha256": null,
+  "approval_record": null,
+  "historical_exposure_policy": "Audit observed windows at each checkpoint; future exclusion cannot erase prior exposure",
+  "existing_heldout_dataset_ids": ["bcic_2a", "bnci2014_001", "chb_mit", "faced", "isruc_sleep", "seed", "siena", "sleep_edf", "tuab", "tuev"],
+  "entries": [],
+  "entry_contract": {
+    "required": ["dataset_id", "aliases", "canonical_subject_ids", "recording_uids", "intervals", "source_sha256", "label_source", "reason", "historical_overlap_status", "audit_evidence"],
+    "interval_fields": ["recording_uid", "sampling_frequency", "start_sample", "stop_sample"],
+    "historical_overlap_status_values": ["ID-Seen", "ID-Unseen", "OOD-Unseen", "OOD-Montage", "unresolved"],
+    "whole_dataset_rule": "Only a reviewed whole-dataset exclusion may use canonical_subject_ids=[] and recording_uids=[]; otherwise empty selectors are invalid"
+  },
+  "lock_requirements": [
+    "Resolve all corpus aliases and duplicate releases before OOD assignment",
+    "Fill stable source recording identities and train/dev/test subject lists",
+    "Compare historical observed UIDs and source interval overlap, not just admitted catalog rows",
+    "Freeze labels, preprocessing, dataset version, split, class order and all hashes before test access",
+    "Record approval and effective_from only for an explicitly authorized future training campaign"
+  ]
+}

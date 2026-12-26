@@ -323,3 +323,13 @@ control to the supervisor rather than ending the campaign.
   a missing or empty ledger fails loudly. This is producer plan replay, not
   exact trainer wall-clock/pause replay — training replays whatever generations
   the consumer advances over.
+
+## Independent frozen baseline and priority scheduling
+
+`scripts/rcist/freeze_training_cache.py` prepares a disjoint baseline corpus and sealed cache from a committed primary checkpoint snapshot. It checks the committed metadata, source admission hashes and file sizes without rehashing large payloads; immutable payloads/manifests are hardlinked on the same filesystem. Source cache state, pins, validation membership and Producer remain unchanged. The private cache has its own campaign, SQLite, status, leases and exposure ledger, with `growing: false`, `eof_policy: freeze_snapshot`, exact checkpoint resume and `max_window_exposure: 4`. Hardlinks retain physical data after primary eviction; enforce the disk floor and never silently copy across filesystems.
+
+For the isolated 5M profile use `conf/eeg_pretraining_5m_musa.yaml` and `conf/eeg_stream_5m_frozen.yaml`. Keep its corpus/cache/staging, output, L1 archive and code runtime disjoint from the primary. Launch through `scripts/rcist/priority_supervisor.py`, not a second independent training supervisor.
+
+The priority scheduler holds an exclusive lock and adopts a live primary by tracing only its legacy CPU supervisor with Linux ptrace. A trace-stop stays frozen even when screen sends SIGCONT; primary accelerator workers and the Producer are never signalled. The host must permit this attachment: missing ptrace permission fails closed without launching the secondary or changing system security policy. Secondary launch requires a valid committed `paused_for_data` checkpoint and complete primary-worker exit. A complete new primary generation requests secondary preemption through `output_dir/stop_requested.json`; all secondary ranks commit at an optimizer boundary and publish `preempted.json`. Primary resume requires full secondary-worker exit. A timeout may reclaim only scheduler-owned secondary workers, retaining the last committed checkpoint; unresolved workers or a damaged primary checkpoint fail closed. A graceful scheduler stop detaches the adopted legacy supervisor; tracer exit also releases it without killing it. Check the scheduler's `status.json` and both consumer statuses; do not infer device exclusivity from the launcher parent exiting alone.
+
+

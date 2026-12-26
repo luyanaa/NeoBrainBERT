@@ -1,0 +1,15 @@
+{
+  "created_at": "2026-12-25T20:45:04+08:00",
+  "overlap_status": "unresolved",
+  "pretraining_exposure_sha256": "7f7b92251f67049895153fab824a84080868aa98a2a4c4bb4d42eade9a926eee",
+  "dataset_manifest_sha256": "de07fa96c988b49c3e58dd1ab82dbd8bb79526713b1f84a05ef8ff38024d44b6",
+  "identity_audit": "Pinned generation 1090 registry checked; explicit dataset names absent; source-alias/release/dedup audit remains unresolved.",
+  "claim_limit": "Legacy S1 development description only; no OOD or locked-test claim.",
+  "pinned_build_meta_sha256": "75c51f7612292060161eb90386e076e81f9d9ac3da8e37156e02317359c7036a",
+  "pinned_splits_sha256": "ca66cb701f3bac5dd4ad6364704912232852fcc3636b5514e7024bc75a79bc34",
+  "pinned_train_subjects": 8373,
+  "pinned_val_subjects": 99,
+  "explicit_eegmmidb_registry_matches": {},
+  "registry_generation": 1090,
+  "registry_datasets": 99
+}

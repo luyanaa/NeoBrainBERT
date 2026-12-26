@@ -1,0 +1,36 @@
+{
+  "source": "scripts/run_eegmmidb_ablation.py:_epoch_tokens",
+  "dataset": "eegmmidb/1.0.0",
+  "runs": [
+    4,
+    8,
+    12
+  ],
+  "annotations": {
+    "T1": 0,
+    "T2": 1
+  },
+  "epoch_tmin": 0.0,
+  "epoch_tmax_inclusive": 4.0,
+  "target_sfreq": 256,
+  "patch_len": 128,
+  "epoch_samples": 1024,
+  "bandpass": [
+    0.5,
+    45.0
+  ],
+  "notch": [
+    50.0,
+    60.0
+  ],
+  "reference": "average",
+  "normalization": "robust",
+  "clamp": 10.0,
+  "asinh": false,
+  "channels": "all 64 EEG; standard_1005 montage; canonical RAS metres",
+  "truncation": "preprocess native inclusive epoch, take first 1024 resampled samples",
+  "implementation_hashes": {
+    "scripts/run_eegmmidb_ablation.py": "c6421237e19177b52b3e46d45f9e9c6abe131d0f6e7a6dc782fcbf9806241d75",
+    "neobert/eeg/data.py": "fb39237e3bec5e4be3e9e4f93fc1fb47cb9c9a3e1ddd3df83e5b475e0f111113"
+  }
+}

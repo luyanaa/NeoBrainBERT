@@ -1,0 +1,469 @@
+{
+  "protocol_version": "1.0",
+  "mode": "preparation_only",
+  "gpu_execution_authorized": false,
+  "remote_mutation_authorized": false,
+  "pretraining_resume_authorized": false,
+  "checkpoint_groups": {
+    "primary": ["R0", "C1", "C2", "C3", "C4", "C5"],
+    "ema_primary": ["C1-EMA", "C2-EMA", "C3-EMA", "C4-EMA", "C5-EMA"],
+    "dense_trajectory": "All inventoried L1 bundles, sorted by actual step and valid_tokens; fresh labels are not unique-token values",
+    "historical": ["R1-A7", "R1-S1"]
+  },
+  "delivery_priority_queue": {
+    "rows": [
+      {
+        "priority": "P0-1",
+        "result": "C5 vs Random Init: MI-mid/last",
+        "tier": "E2",
+        "depends_on": [
+          "E0"
+        ],
+        "status": "not_run",
+        "outputs": [
+          "reports/p0_1_mi_random.csv"
+        ],
+        "contract": "Same 29M architecture, fixed depth 6 pre_final_norm and depth 12 final_norm; paired subject coverage"
+      },
+      {
+        "priority": "P0-2",
+        "result": "C5 Student vs Teacher",
+        "tier": "E2",
+        "depends_on": [
+          "E0"
+        ],
+        "status": "not_run",
+        "outputs": [
+          "reports/p0_2_student_teacher.csv"
+        ],
+        "contract": "Same frozen S1 setup; choose main weights on dev, not test; report both"
+      },
+      {
+        "priority": "P0-3",
+        "result": "C1-C5 and exposure-stage probe curves; C4-C5 marginal gain",
+        "tier": "E5",
+        "depends_on": [
+          "E0"
+        ],
+        "status": "not_run",
+        "outputs": [
+          "reports/checkpoint_probe_curve.csv",
+          "reports/c4_c5_marginal_gain.csv"
+        ],
+        "contract": "Fix readout across checkpoints; retain actual exposure and first-draw counts; collapse duplicate stage assets"
+      },
+      {
+        "priority": "P0-4",
+        "result": "Stem-only vs Full Encoder",
+        "tier": "E2",
+        "depends_on": [
+          "E0"
+        ],
+        "status": "not_run",
+        "outputs": [
+          "reports/p0_4_stem_encoder.csv"
+        ],
+        "contract": "Include random stem-only/full controls; depth 0 is stem_native"
+      },
+      {
+        "priority": "P0-5",
+        "result": "All-layer effective rank and temporal ratio",
+        "tier": "E1",
+        "depends_on": [
+          "E0"
+        ],
+        "status": "not_run",
+        "outputs": [
+          "diagnostics/layer_health.csv"
+        ],
+        "contract": "Same subject-balanced valid support and normalization; rank/ratio is not task accuracy"
+      },
+      {
+        "priority": "P1-1",
+        "result": "EC/EO cross-dataset transfer",
+        "tier": "E3",
+        "depends_on": [
+          "E0",
+          "E2"
+        ],
+        "status": "not_run",
+        "outputs": [
+          "reports/p1_1_ec_eo_transfer.csv"
+        ],
+        "contract": "Same native EC/EO semantics; no target readout fitting; absent labels block only this item"
+      },
+      {
+        "priority": "P1-2",
+        "result": "Subject ID and Dataset ID shortcut probes",
+        "tier": "E1",
+        "depends_on": [
+          "E0"
+        ],
+        "status": "not_run",
+        "outputs": [
+          "reports/p1_2_identity_shortcuts.csv"
+        ],
+        "contract": "Identity is probe target only; disjoint recordings/subjects, task and geometry matched controls"
+      },
+      {
+        "priority": "P1-3",
+        "result": "Exposure-conditioned 0-4 validation",
+        "tier": "E1",
+        "depends_on": [
+          "E0"
+        ],
+        "status": "not_run",
+        "outputs": [
+          "diagnostics/exposure_conditioned.csv",
+          "reports/exposure_generalization_gap.csv"
+        ],
+        "contract": "At most 4096 unique windows/group; actual common support and admission-generation balance; no causal claim"
+      },
+      {
+        "priority": "P1-4",
+        "result": "Temporal shuffle and channel dropout",
+        "tier": "E3",
+        "depends_on": [
+          "E0",
+          "E2"
+        ],
+        "status": "not_run",
+        "outputs": [
+          "reports/p1_4_temporal_channel.csv"
+        ],
+        "contract": "Fixed input permutations and valid support; original train-fitted readout"
+      },
+      {
+        "priority": "P2",
+        "result": "Fine-tuning and few-shot",
+        "tier": "E4",
+        "depends_on": [
+          "E0",
+          "E2",
+          "E3"
+        ],
+        "status": "not_run",
+        "outputs": [
+          "reports/e4.csv"
+        ],
+        "contract": "Nested train-subject budgets and dev-only selection; locked test untouched"
+      }
+    ],
+    "publication_rule": "Independent result artifacts in priority order when ready; do not wait for full suite; unavailable dependencies block only affected item; never select/report only favorable outcomes",
+    "prerequisite_scope": "Immutable weights, relevant E0 identity/split/label checks per item; unresolved source dedup blocks OOD claims but not clearly labeled ID descriptions",
+    "e5_partial_rule": "P0-3 descriptive curves may publish before E3; full E5 decision gate still requires E0/E1/E2/E3",
+    "test_rule": "Freeze all primary endpoint families/readouts before first locked-test access; no adaptive tuning from progressive results",
+    "authorization_rule": "Preparation only; P1 delivery order does not weaken pre_resume_required E0/E1/E2/E3/E5; E4 delivery is P2"
+  },
+  "exposure_conditioned_evaluation": {
+    "priority": "P1-3",
+    "primary_checkpoint": "C5",
+    "groups": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "available_windows": {
+      "0": 2747,
+      "1": 32350,
+      "2": 84302,
+      "3": 92154,
+      "4": 607102
+    },
+    "max_windows_per_group": 4096,
+    "max_windows_per_subject": 128,
+    "sampling_seed": 42,
+    "sampling_replacement": false,
+    "mask_panels": [
+      "J1",
+      "J2",
+      "J3",
+      "J4"
+    ],
+    "match_fields": [
+      "dataset_id",
+      "native_valid_channel_count",
+      "recording_type",
+      "canonical_subject_distribution",
+      "source_recording_duration",
+      "data_quality",
+      "source_or_shard_admission_generation"
+    ],
+    "match_policy": "Predeclare bins using metadata before model outcomes; exact dataset/recording type, common-support channel/duration/quality/admission bins; equalize group strata without replacement; balance subjects; preserve all unmatched counts",
+    "heldout_matching": "0 is subject-disjoint, so match subject distributions not exact identities; current heldout contains only ds002778/lemon/nmt",
+    "non_overlap_rule": "No imputation, forced generation matches or resampling to fill 4096; if joint support fails, publish separate pairwise common-support and unmatched descriptive panels, flag noncomparability",
+    "missing_metadata_rule": "Unknown quality/type/admission fields prevent fully matched inference; do not substitute checkpoint generation for admission generation",
+    "uid_rule": "Join campaign-local observed UID to immutable source metadata before global qualification; counts are checkpoint-specific",
+    "unobserved_train_policy": "2125 admitted but undrawn train windows are a separate cohort, never heldout=0",
+    "metrics": [
+      "fixed_jepa",
+      "tc_sigreg",
+      "effective_rank",
+      "temporal_variance",
+      "teacher_std"
+    ],
+    "results": [
+      {
+        "exposure_count": 0,
+        "status": "not_run",
+        "metrics": {
+          "fixed_jepa": null,
+          "tc_sigreg": null,
+          "effective_rank": null,
+          "temporal_variance": null,
+          "teacher_std": null
+        }
+      },
+      {
+        "exposure_count": 1,
+        "status": "not_run",
+        "metrics": {
+          "fixed_jepa": null,
+          "tc_sigreg": null,
+          "effective_rank": null,
+          "temporal_variance": null,
+          "teacher_std": null
+        }
+      },
+      {
+        "exposure_count": 2,
+        "status": "not_run",
+        "metrics": {
+          "fixed_jepa": null,
+          "tc_sigreg": null,
+          "effective_rank": null,
+          "temporal_variance": null,
+          "teacher_std": null
+        }
+      },
+      {
+        "exposure_count": 3,
+        "status": "not_run",
+        "metrics": {
+          "fixed_jepa": null,
+          "tc_sigreg": null,
+          "effective_rank": null,
+          "temporal_variance": null,
+          "teacher_std": null
+        }
+      },
+      {
+        "exposure_count": 4,
+        "status": "not_run",
+        "metrics": {
+          "fixed_jepa": null,
+          "tc_sigreg": null,
+          "effective_rank": null,
+          "temporal_variance": null,
+          "teacher_std": null
+        }
+      }
+    ],
+    "longitudinal_policy": "Freeze C5-matched cohort UID list before results, reuse across C3/C4/C5; retain each checkpoint own exposure labels and same paired masks; separately keep independent heldout/downstream cohorts",
+    "inference": "Within checkpoint exposure association is descriptive, not causal; paired checkpoint deltas on fixed cohorts, clustered subject bootstrap; heldout and seen subjects are not paired identities",
+    "outputs": [
+      "splits/exposure_cohorts.parquet",
+      "diagnostics/exposure_match_balance.csv",
+      "diagnostics/exposure_conditioned.csv",
+      "reports/exposure_generalization_gap.csv"
+    ],
+    "metric_definitions": {
+      "fixed_jepa": {
+        "source": "neobert/eeg/objectives.py:EEGPretrainObjective; PROTOCOL_v1.0.md section 5.1",
+        "definition": "Matched student/predictor versus own frozen EMA; masked-target smooth-L1 with recorded reduction at depths 3/7/12; cosine and target RMS separate",
+        "primary_panel": "J2",
+        "secondary_panels": [
+          "J1",
+          "J3",
+          "J4"
+        ],
+        "not_a_fixed_truth": "EMA changes by checkpoint; fixed C5 EMA cosine/distance is secondary, never mismatched-predictor loss"
+      },
+      "tc_sigreg": {
+        "source": "neobert/eeg/heads.py:sigreg_loss",
+        "temporal_centering": "Subtract valid per-window per-channel mean along time before flattening",
+        "num_slices": 64,
+        "num_knots": 17,
+        "t_max": 3.0,
+        "bandwidth": 1.0,
+        "projection_seeds": [
+          42,
+          43,
+          44
+        ],
+        "projection_policy": "Independent local generator, same saved unit-direction matrices per seed/depth across cohorts/checkpoints; not training RNG",
+        "formula": "Mean over projections of Gaussian-weighted trapezoidal integral of squared empirical CF distance to exp(-t^2/2), including real and imaginary terms",
+        "zero_reference": "D(0) uses zero-feature CF=1, not a standard-normal CF; raw loss is primary, F_reg=clip(1-D(Z)/D(0),0,1) optional",
+        "support": "Primary unmasked all-valid and matched token budgets; masked-target and visible-context separate, never merge per-group-centered values"
+      },
+      "effective_rank": {
+        "source": "neobert/eeg/objectives.py:representation_diagnostics",
+        "formula": "exp(-sum(p_i log p_i)), p_i=sigma_i/sum(sigma), sigma=SVDvals(X-mean(X)); singular values, not covariance eigenvalues",
+        "normalized_formula": "effective_rank/min(D,N-1)",
+        "zero_or_failure": "Degenerate zero spectrum reported as collapse; missing support or SVD failure is unavailable, not healthy zero",
+        "budget": "Same at most 512 valid rows/subject/depth; N,D and row-index hash mandatory"
+      },
+      "temporal_variance": {
+        "source": "neobert/eeg/objectives.py:_masked_axis_variance(axis=1)",
+        "formula": "Per window/channel/dimension sum squared temporal residual/(n_valid_time-1), average over series with n_valid_time>=2 and dimensions",
+        "grid": "Requires explicit time/channel grid; no grid or no eligible series is unavailable, not measured zero"
+      },
+      "teacher_std": {
+        "source": "neobert/eeg/objectives.py:representation_diagnostics",
+        "formula": "target[valid].std(dim=0,unbiased=False).mean(); min per dimension secondary",
+        "not_feature_norm": "Not mean token L2 norm; use unmasked teacher and same valid row selection as student"
+      },
+      "temporal_ratio": {
+        "source": "neobert/eeg/capacity.py:capacity_report",
+        "formula": "sum_valid((X-valid_mean_time(X))^2)/max(sum_valid(X^2),eps)",
+        "denominator": "Uncentered original feature energy, not variance or temporal residual energy",
+        "historical_name": "cap_energy_temporal; separate from temporal_variance"
+      },
+      "cap_exc": {
+        "source": "neobert/eeg/capacity.py:excitation_capacity",
+        "formula": "clip(logdet(I+gamma Xc^T Xc/(N E))/(m log(1+gamma D/m)),0,1); E=mean(X^2), m=min(D,N-1)",
+        "gamma": 1.0,
+        "rho_for_transmission": 0.001,
+        "comparability": "Fix actual N/D, valid support, centering, normalization, gamma/rho and trial/subject aggregation; different hidden widths remain an architecture confound"
+      }
+    },
+    "match_bins": {
+      "native_valid_channel_count": "exact",
+      "source_recording_duration": "metadata-only pooled quartiles on common dataset candidates, frozen before outputs",
+      "source_admission_generation": "floor(generation/50), identical bins across cohorts",
+      "data_quality": "metadata-only within-dataset quality quartiles, quality definition/hash frozen before outputs",
+      "subject_balance": "at most 128 windows/subject; match contribution and available age/sex distributions; missing metadata declared"
+    },
+    "matched_group_size_rule": "Joint 0-4 groups use identical stratum counts and total n<=2747 current heldout windows, further reduced by common support; 4096 is a cap, never a quota",
+    "interpretation_rules": {
+      "continued_transfer": "Late paired heldout/downstream BA simultaneous CI lower bound>0.01, no health degradation or growing matched seen-heldout gap; same cohort/readout, confirmed transfer labels and overlap",
+      "memorization_warning": "Seen/high-exposure prediction improves while heldout/downstream is equivalent or worse and matched seen-heldout gap widens; only consistent-with-memorization, subject/mix/EMA/LR confounds remain",
+      "healthy_plateau": "Late C3-C4 and C4-C5 BA simultaneous CIs within [-0.01,0.01], health stable; bounded task/readout/single-trajectory plateau, not universal EEG saturation",
+      "inconclusive": "Missing labels, no common support, insufficient metadata or wide CIs; no memoization/plateau declaration from p>0.05 or high TC-SIGReg alone",
+      "no_resume": "All outcomes keep paused_for_data; neither P0 publication nor protocol gates authorize GPU or resume"
+    }
+  },
+  "shortcut_identity_probes": {
+    "priority": "P1-2",
+    "status": "not_run",
+    "targets": [
+      "subject_id",
+      "dataset_id"
+    ],
+    "input": "Frozen EEG features only; target IDs are labels, never feature inputs",
+    "subject_id": "Closed-set subjects with >=2 independent source recordings; train/test recordings and intervals disjoint within same subject; separate from unseen-subject task evaluation",
+    "dataset_id": "Subject/source-disjoint train/test within each dataset; common recording type/task, matched native channels/coords, duration/quality/admission; no unseen-class leakage",
+    "controls": [
+      "random_features",
+      "zero_signal_real_geometry",
+      "matched_channel_geometry"
+    ],
+    "classifier": "Train-only scaler and L2 logistic regression; fixed folds and class order",
+    "metrics": [
+      "balanced_accuracy",
+      "macro_f1",
+      "chance_baseline",
+      "n_classes",
+      "coverage"
+    ],
+    "interpretation": "Identity decodability is nuisance-information evidence, not proof the task readout uses it; do not regress out test identities",
+    "output": "reports/p1_2_identity_shortcuts.csv"
+  },
+  "temporal_shuffle": {
+    "priority": "P1-4",
+    "status": "not_run",
+    "temporal_shuffle": "Fixed per-window permutation of valid time patches, shared across valid channels; permute signal support jointly but retain destination time grid; shuffle only identical-valid-support time strata, preserve padding and class labels",
+    "controls": [
+      "identity_transform",
+      "time_reversal",
+      "phase_randomization"
+    ],
+    "seeds": [
+      42,
+      43,
+      44
+    ],
+    "channel_dropout_reference": "PROTOCOL_v1.0.md section 9.2; sensor_missing and token_missing are separate",
+    "readout": "Original train-fitted frozen classifier; intervention-refitted readout is a separate source-train-only secondary panel",
+    "interpretation": "Drop implies order dependence, not automatically physiological semantics; unchanged performance may reflect order-invariant task signal",
+    "output": "reports/p1_4_temporal_channel.csv"
+  },
+  "historical_a7_s1_comparison": {
+    "source": "user_reported_historical_reference",
+    "source_artifact_status": "No exact local S1 CSV/JSON or predictions verified; remote inventory also did not recover them",
+    "task_status": "requires_exact_S1_task_confirmation",
+    "values": {
+      "s1_ba_mid": 0.783,
+      "s1_ba_last": 0.917,
+      "cap_exc_mid": 0.159,
+      "cap_exc_last": 0.525,
+      "temporal_energy_mid": 0.173,
+      "temporal_energy_last": 0.671
+    },
+    "c5_values": {
+      "s1_ba_mid": null,
+      "s1_ba_last": null,
+      "cap_exc_mid": null,
+      "cap_exc_last": null,
+      "temporal_energy_mid": null,
+      "temporal_energy_last": null
+    },
+    "comparison_status": "blocked_pending_historical_protocol_and_assets",
+    "required_equalities": [
+      "task_and_label_mapping",
+      "actual_subject_split",
+      "readout_and_scaler",
+      "preprocessing",
+      "relative_layer_depth",
+      "normalization",
+      "pooling_and_valid_support",
+      "capacity_formula_and_N_D_rho",
+      "temporal_energy_denominator",
+      "seeds_and_aggregation",
+      "weights_and_config_and_prediction_hashes",
+      "grouped_folds_and_aggregation",
+      "readout_component_student_vs_ema"
+    ],
+    "historical_tiny_if_confirmed": {
+      "num_hidden_layers": 6,
+      "mid_depth": 3,
+      "mid_tap_index": 2,
+      "last_depth": 6,
+      "last_tap_index": 6,
+      "last_normalization": "final_norm"
+    },
+    "new_locked_test_policy": "Legacy A7 same-S1 comparison is development only; no transfer of historical significance to new test",
+    "s1_script_compatibility": "Current _readout_indices rejects 29M source_depth=7/endpoint_depth=12 versus probe tap pair 5/12; independent offline readout adapter required, never edit training config/objective taps",
+    "metric_definitions": {
+      "cap_exc": {
+        "source": "neobert/eeg/capacity.py:excitation_capacity",
+        "formula": "clip(logdet(I+gamma Xc^T Xc/(N E))/(m log(1+gamma D/m)),0,1); E=mean(X^2), m=min(D,N-1)",
+        "gamma": 1.0,
+        "rho_for_transmission": 0.001,
+        "comparability": "Fix actual N/D, valid support, centering, normalization, gamma/rho and trial/subject aggregation; different hidden widths remain an architecture confound"
+      },
+      "temporal_ratio": {
+        "source": "neobert/eeg/capacity.py:capacity_report",
+        "formula": "sum_valid((X-valid_mean_time(X))^2)/max(sum_valid(X^2),eps)",
+        "denominator": "Uncentered original feature energy, not variance or temporal residual energy",
+        "historical_name": "cap_energy_temporal; separate from temporal_variance"
+      }
+    },
+    "output": "reports/c5_a7_s1_same_protocol.csv"
+  },
+  "tiers": [
+    {"tier": "E0", "priority": "P0", "depends_on": [], "status": "partially_inventoried", "outputs": ["manifests/overlap_audit.parquet", "diagnostics/exposure.csv"], "gate": "Immutable assets, exact exposure provenance, audited aliases and recording/subject overlap; unresolved dedup is reported and blocks unique-hour/OOD claims"},
+    {"tier": "E1", "priority": "P0", "depends_on": ["E0"], "status": "not_run", "outputs": ["diagnostics/jepa_fixed_panel.csv", "diagnostics/layer_health.csv", "diagnostics/shortcut_matrix.csv"], "gate": "Fixed J1-J4 panel, padding-aware all-layer health, no evidence of collapse; coupled live evaluate is not used as checkpoint ranking"},
+    {"tier": "E2", "priority": "P0", "depends_on": ["E0"], "status": "not_run", "outputs": ["probes/readout_selection.json", "predictions/e2.parquet", "reports/e2.csv"], "gate": "Legacy development split is separate from locked subject-disjoint test; primary readout and train-only preprocessing fixed before test"},
+    {"tier": "E3", "priority": "P0", "depends_on": ["E0", "E2"], "status": "blocked_on_labels_and_access", "outputs": ["predictions/e3.parquet", "reports/e3.csv"], "gate": "Common label semantics and verified source/target access; observed exposure determines ID/OOD status, no artificial task remapping"},
+    {"tier": "E4", "priority": "P2", "depends_on": ["E0", "E2", "E3"], "status": "not_run", "outputs": ["predictions/e4.parquet", "reports/e4.csv"], "gate": "Nested subject budgets and source-dev-only fine-tuning selection; no test-driven budget or layer choice"},
+    {"tier": "E5", "priority": "P0", "depends_on": ["E0", "E1", "E2", "E3"], "status": "not_run", "outputs": ["reports/saturation.csv", "reports/decision.json"], "gate": "Paired subject-level uncertainty and predeclared practical margin; correlated single-run trajectory supports bounded decisions, not a causal scaling law"}
+  ],
+  "required_additional_experiments": ["six_arm_stem_encoder_swap", "encoder_truncation_0_2_4_6_8_10_12", "eeg_counterfactuals", "electrode_dropout_64_48_32_19_16_8"],
+  "seeds": {"readout": [42, 43, 44], "random_component": [42, 43, 44], "channel_dropout": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], "bootstrap": 20261225},
+  "inference": {"unit": "subject", "bootstrap_replicates": 10000, "confidence_level": 0.95, "multiplicity": "Holm within predeclared endpoint/comparison families", "pretraining_runs": 1},
+  "pre_resume_required": ["E0", "E1", "E2", "E3", "E5"],
+  "resume_rule": "Protocol gates do not authorize resume. Missing P0 evidence keeps paused_for_data unchanged; do not relax exposure cap, pins or LR schedule."
+}

@@ -1,0 +1,929 @@
+{
+  "subjects": [
+    1,
+    3,
+    5,
+    19,
+    26,
+    28,
+    29,
+    34,
+    38,
+    39,
+    47,
+    51,
+    56,
+    57,
+    62,
+    80,
+    82,
+    84,
+    86,
+    104,
+    109
+  ],
+  "n_subjects": 21,
+  "n_recordings": 63,
+  "n_trials": 940,
+  "files": [
+    {
+      "subject": 1,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S001/S001R04.edf",
+      "source_sha256": "3d161f88e1c00632585287d2ce584c2bc0f08862438eb255ea8723e00fac693d",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 1,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S001/S001R08.edf",
+      "source_sha256": "358fb5189220725141968ae285fbe9e3f36210b834ffba71d940af308e3aca68",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 1,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S001/S001R12.edf",
+      "source_sha256": "2b281c9b687b4c4176e83251d74743721f2d6ebd76656a972a3b9c44d9d88cd5",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 3,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S003/S003R04.edf",
+      "source_sha256": "7d0732eea963488a53153835524e55c2b68220b0a0c7c5be99e535a9f5367e7f",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 3,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S003/S003R08.edf",
+      "source_sha256": "0f50978bb972e693b8c758a9223a2d9fa35c7f117226391090bcc32a83ce765d",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 3,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S003/S003R12.edf",
+      "source_sha256": "bbf7137bfa7905724741e95359fa090439d4422c07bdba16c792acb09ebd6421",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 5,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S005/S005R04.edf",
+      "source_sha256": "956d0857b17b040955fee9b2384f818f85bfb02248c387d9aa7930c42934ca0c",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 5,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S005/S005R08.edf",
+      "source_sha256": "eeed6c328ee256dd2c20d1808e05819bed4ce56b8de1c57914ded00565b6b7bc",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 5,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S005/S005R12.edf",
+      "source_sha256": "dfaf07c8ecc583b07363485596258e66a75fb33169496c62918c6dd0803814ce",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 19,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S019/S019R04.edf",
+      "source_sha256": "97eda5477ba1fa369a3718b332a0d5ce6a71e37b5153d6472d65b430103a3d06",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 19,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S019/S019R08.edf",
+      "source_sha256": "ae16abeb147d185bf9bd6e1ceff37d95f73fa2b3d03561225a35447d72cc8020",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 19,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S019/S019R12.edf",
+      "source_sha256": "a3c4942a316f2cc431aaa358288b3c8f55fffa7b832ebca26705f68f007983ea",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 26,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S026/S026R04.edf",
+      "source_sha256": "1e6bb923f94a3b28354244ea4302d213e1656bb309fe3b3ab069e9dc0b2d62ea",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 26,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S026/S026R08.edf",
+      "source_sha256": "2c035db71fdf3615a23be361328ff9e9017feb97c097b49a4f6c8aff2c36f1d8",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 26,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S026/S026R12.edf",
+      "source_sha256": "681a772c11bbdd917acbf081308f8854c972afb4bf8a05d50fdef1b1c86feff2",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 28,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S028/S028R04.edf",
+      "source_sha256": "deee0e2e89467831f8d6d6ad4b142bbe5ffcf79a1e4dc993e1a52b5face5604a",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 28,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S028/S028R08.edf",
+      "source_sha256": "f4faed4d95f419e54b95e5232155fa77af1a1a0a739bdc12b3bdfc6edb5f0a79",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 28,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S028/S028R12.edf",
+      "source_sha256": "ce460f08c9ece9756e66c7e413e565d106676c865bd9a4fe6aa19097ff693bf7",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 29,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S029/S029R04.edf",
+      "source_sha256": "4674f7e44919af804dfd99a38004f6b9ae62b21eacd61ca389df55aa18a00f01",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 29,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S029/S029R08.edf",
+      "source_sha256": "a77d299e99458745c7010d023698208f6b0d56cd5f2a74628688d08a600df781",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 29,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S029/S029R12.edf",
+      "source_sha256": "9d01ce9be2230b87a47050e0fcdbbfde4ff10144b9466fd286b618e59a81473a",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 34,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S034/S034R04.edf",
+      "source_sha256": "16500fe53e24fd3683538d894bc85214a41801e172787e68fd7e1dc5a42bb56c",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 34,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S034/S034R08.edf",
+      "source_sha256": "01d92913e2d1f2bd5eba5d16f1ce03a150f6dba999db83a442e4d6a754fd4c44",
+      "trials": 14,
+      "per_class": [
+        7,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [
+        [
+          "TOO_SHORT"
+        ]
+      ],
+      "complete": true
+    },
+    {
+      "subject": 34,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S034/S034R12.edf",
+      "source_sha256": "e7e7b75d6af726120e7482462e429a9faab0b1509eee0a73e064f972c4ed9779",
+      "trials": 14,
+      "per_class": [
+        7,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [
+        [
+          "TOO_SHORT"
+        ]
+      ],
+      "complete": true
+    },
+    {
+      "subject": 38,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S038/S038R04.edf",
+      "source_sha256": "45e64556375b00e2a2541ed5e14f96c79f4b86c18d54fcb1bafb2508c1ef06f2",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 38,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S038/S038R08.edf",
+      "source_sha256": "2f5146836f84423a5dc0a274f4d9da645bf7e485a5100d74cf98508bdac29b69",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 38,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S038/S038R12.edf",
+      "source_sha256": "edb6693591ebc3e273004339ec6d5eb7b11c60604828cca5e61e0d4df8eb22c1",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 39,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S039/S039R04.edf",
+      "source_sha256": "57302f5f9cd1714693e52b7785a839666da1560ee88b00779fe7f18f56899324",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 39,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S039/S039R08.edf",
+      "source_sha256": "4f5f011e61932f4f5998692bd6324c70b2286191dca137e340afbd4f9b7b93ae",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 39,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S039/S039R12.edf",
+      "source_sha256": "19078a959cce7c535e92c6fdc557dbd01c162549784a409af79929d9c4f20e16",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 47,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S047/S047R04.edf",
+      "source_sha256": "67a0ab9dbf9e0164fbe16036ec578b89056fdfe8efdb1eb4aa441502a23b5a5a",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 47,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S047/S047R08.edf",
+      "source_sha256": "4de761cc5ffcb89ae9a1d4e206a0397742e7a6e34e458bdf8e50883a3f7f6328",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 47,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S047/S047R12.edf",
+      "source_sha256": "d457e75b37b82724af1b7024194e5c4858b31402b01f8b2691bc9d4bd6ea112c",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 51,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S051/S051R04.edf",
+      "source_sha256": "f1560c8e23d36805035cbd36496630af7fe2a16d7676b91df7ec8f2d039b2cd8",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 51,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S051/S051R08.edf",
+      "source_sha256": "548006fe57af6638963b64e36efff127e1581c9f27ac932c7d4f318fcd0008ee",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 51,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S051/S051R12.edf",
+      "source_sha256": "a89b20cfa7435430bd00d59a884e1c9afbd5190636c63ad9d65de5917922d986",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 56,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S056/S056R04.edf",
+      "source_sha256": "a618b25fc7570d8fe836949761a53e9a9a61cad59e99ac53e09bccca78155c14",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 56,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S056/S056R08.edf",
+      "source_sha256": "0fa0554aafcc78c38f2e7d65f5941c528d26741194a1eeea8801225c44799db8",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 56,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S056/S056R12.edf",
+      "source_sha256": "c47457c3baec40f4b7205cd1fdd878ab5855cfe0d32fe00655639101efddd69c",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 57,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S057/S057R04.edf",
+      "source_sha256": "53d8515a722509864bd45b148d02730770f540ef56f44cb1e161fdec6978a0a3",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 57,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S057/S057R08.edf",
+      "source_sha256": "bb2842570aa4a89021f710397914cd810dac010cac428b75173adcc2fbf30a28",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 57,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S057/S057R12.edf",
+      "source_sha256": "a893824591d10cd67a04b1273ed436bff4522e14c1d6b6745f2e75348267d7b1",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 62,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S062/S062R04.edf",
+      "source_sha256": "a054c47a0c59c1a375061a59144160ada314be8ad42ad7bb3971c490572c0324",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 62,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S062/S062R08.edf",
+      "source_sha256": "0653afdbaee66604e8f9f9161e5cfbb24fda28d9dfbd48b8a343a73a544c5e91",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 62,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S062/S062R12.edf",
+      "source_sha256": "f95f21cde281182535aac5a41be11bcd12c1939a485535bf551e6da3f3ffe6f3",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 80,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S080/S080R04.edf",
+      "source_sha256": "39a8fcd0b3e2e7f7e33c54e867036d5bf43350e6525278d42c39cf6e3f642796",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 80,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S080/S080R08.edf",
+      "source_sha256": "b0f8d997cf95924f44e7a6fe44e525d22f66c4760587cd7589d4430d210c2d0b",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 80,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S080/S080R12.edf",
+      "source_sha256": "a0b99813248b36ff650076e0fe38f205e84a6f26e18bce0a43c5510a4cd933f7",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 82,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S082/S082R04.edf",
+      "source_sha256": "b3e4c74b4cbbf1aaec1af0c3613fc9d2a27d6d96ac62c7907551a87fa9bf0bbd",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 82,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S082/S082R08.edf",
+      "source_sha256": "47ba5b30c2427a7dd4117f26ac5491a0bdf9a2e5a619bfc418ee59b3941042c9",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 82,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S082/S082R12.edf",
+      "source_sha256": "a389f918554ba206ee4330deaafe1e21750fb44317401628841ee6e2e9b83a8a",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 84,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S084/S084R04.edf",
+      "source_sha256": "0b79d12851eb2fc57b8fb94c29fc78d228c2125233a0a4ab36581d83e1136456",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 84,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S084/S084R08.edf",
+      "source_sha256": "4228f23c5c8579ed84d2de2a35d33b90ade7202ff18df9e404aad44395acea75",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 84,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S084/S084R12.edf",
+      "source_sha256": "7e726571c4a9b7513e9e0afce0546a9fb221f13681e70e2d29a02725e608451b",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 86,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S086/S086R04.edf",
+      "source_sha256": "606f9e327b219cbd980f4cb5d83497052a07d927415d1769b039bf0ed7eda693",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 86,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S086/S086R08.edf",
+      "source_sha256": "221dca79488392aa00b3462fcfa6a21b185e5814cf6534ca35b24780aa1da799",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 86,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S086/S086R12.edf",
+      "source_sha256": "966b7d92a7e7d3981d56dbf0e159fbfb3fbaf2d955e3573e384918b24431284d",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 104,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S104/S104R04.edf",
+      "source_sha256": "21f1d57c977b6dd8e9d3e1a5893431cf4bf0a142c850e273cb34f7e0864dedab",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 104,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S104/S104R08.edf",
+      "source_sha256": "505ca2e90c3476a945714776461c10ce6112ad70b5893b2ac80722b56d26693f",
+      "trials": 12,
+      "per_class": [
+        6,
+        6
+      ],
+      "annotation_events": 13,
+      "drop_log": [
+        [
+          "TOO_SHORT"
+        ]
+      ],
+      "complete": true
+    },
+    {
+      "subject": 104,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S104/S104R12.edf",
+      "source_sha256": "541340f418003d02928cfd51baeead5dcf82a405bc6dc20499e129d43dd8e8d2",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 109,
+      "run": 4,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S109/S109R04.edf",
+      "source_sha256": "c267b8aa26c70924fc9cb9fc8596b351a83894490bab95325f738d68829aab3e",
+      "trials": 15,
+      "per_class": [
+        7,
+        8
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 109,
+      "run": 8,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S109/S109R08.edf",
+      "source_sha256": "879f8c8cda430e95bcda881f9cb1ede5e0693c9b83849d659e60082dd3e8706d",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    },
+    {
+      "subject": 109,
+      "run": 12,
+      "path": "data/eegmmidb_raw/MNE-eegbci-data/files/eegmmidb/1.0.0/S109/S109R12.edf",
+      "source_sha256": "b9f0f477c70ce519595b74c887af790c78c77a7f67279fabc7fba2989ee59782",
+      "trials": 15,
+      "per_class": [
+        8,
+        7
+      ],
+      "annotation_events": 15,
+      "drop_log": [],
+      "complete": true
+    }
+  ],
+  "missing_runs": [],
+  "missing_subjects": [],
+  "split_name": "legacy_s1_dev",
+  "locked_test_evaluated": false,
+  "split_sha256": "4135a664ff4134b187d0ec827f9d292b2e28b25c986fed2caea5aa38d1b7d567"
+}

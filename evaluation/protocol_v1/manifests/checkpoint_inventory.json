@@ -1,0 +1,307 @@
+{
+  "protocol_version": "1.0",
+  "inventory_at": "2026-12-25T19:05:28+08:00",
+  "status": "read_only_remote_inventory_no_local_weights_imported",
+  "archive_root": "/root/autodl-tmp/NeoBERT_archive/l1_29m",
+  "l1_required_files": ["student.safetensors", "teacher_ema.safetensors", "predictor.safetensors", "exposure_state.npz", "dataset_manifest.json", "validation_panel.json", "metrics.json", "model_config.yaml", "training_config.yaml", "git_commit.txt", "SHA256SUMS"],
+  "checksum_policy": "SHA256SUMS presence inventoried in all 15 bundles; verify contents on isolated import before extraction or evaluation",
+  "trajectory_policy": "One pretraining run. Sort by step and actual valid_tokens; T29F thresholds denote first-draw tokens, not source-deduplicated unique tokens.",
+  "primary": {"R0": "T29_000000M", "C1": "T29_000100M", "C2": "T29_000500M", "C3": "T29_001000M", "C4": "T29_003000M", "C5": "checkpoint_00019872_p9rmo_l1"},
+  "ema_policy": "C1-EMA through C4-EMA select teacher_ema.safetensors from the same bundles; C5-EMA requires isolated extraction from paused L0. R0 EMA is an initialization consistency control.",
+  "model_scale": {
+    "c5_family": "29M",
+    "hidden_size": 448,
+    "num_hidden_layers": 12,
+    "num_attention_heads": 7,
+    "intermediate_size": 1792,
+    "source": "conf/eeg_pretraining_29m_musa.yaml",
+    "claim": "First systematically evaluable 29M baseline candidate; effectiveness not yet measured",
+    "larger_scale_claim": "200M-300M scaling requires independent-data audits, intermediate-scale controlled runs and multiple pretraining repeats; this single trajectory is insufficient"
+  },
+  "exposure_definitions": {
+    "T": "exposure.valid_tokens: cumulative valid token draws",
+    "U": "fresh_tokens_total: first-draw valid tokens per observed UID after online channel dropout; not source-deduplicated unique tokens",
+    "token_draw_ratio": "T / U when U > 0; undefined at R0",
+    "mean_window_exposure": "sum UID draw counts / observed UID count; undefined at R0",
+    "zero_exposure_heldout": "Audited subject/source-disjoint heldout windows with no pretraining draw; excludes admitted-but-unobserved train windows"
+  },
+  "l1_bundles": [
+    {"name": "T29_000000M", "trigger": "init", "threshold_tokens": 0, "step": 0, "generation": 0, "valid_tokens": 0, "fresh_tokens_total": 0, "unique_windows_seen": 0, "unique_subjects_seen": 0, "timestamp": "2026-12-24T20:21:33+08:00", "git_commit_prefix": "da4493f3", "static_uid_tokens_before_dropout": 0, "mean_window_exposure": null, "token_draw_ratio": null},
+    {"name": "T29_000010M", "trigger": "total", "threshold_tokens": 10000000, "step": 80, "generation": 9, "valid_tokens": 12439530, "fresh_tokens_total": 4859370, "unique_windows_seen": 6861, "unique_subjects_seen": 267, "timestamp": "2026-12-24T20:24:27+08:00", "git_commit_prefix": "da4493f3", "static_uid_tokens_before_dropout": 5182080, "mean_window_exposure": 2.266141962, "token_draw_ratio": 2.5599059137295574},
+    {"name": "T29F_000010M", "trigger": "fresh", "threshold_tokens": 10000000, "step": 180, "generation": 16, "valid_tokens": 28907940, "fresh_tokens_total": 10267410, "unique_windows_seen": 12360, "unique_subjects_seen": 404, "timestamp": "2026-12-24T20:27:49+08:00", "git_commit_prefix": "da4493f3", "static_uid_tokens_before_dropout": 10950060, "mean_window_exposure": 2.830420712, "token_draw_ratio": 2.8155045917130024},
+    {"name": "T29_000030M", "trigger": "total", "threshold_tokens": 30000000, "step": 200, "generation": 17, "valid_tokens": 31830900, "fresh_tokens_total": 11176440, "unique_windows_seen": 13699, "unique_subjects_seen": 414, "timestamp": "2026-12-24T20:28:27+08:00", "git_commit_prefix": "da4493f3", "static_uid_tokens_before_dropout": 11916540, "mean_window_exposure": 2.830863567, "token_draw_ratio": 2.848035689360834},
+    {"name": "T29F_000030M", "trigger": "fresh", "threshold_tokens": 30000000, "step": 580, "generation": 37, "valid_tokens": 93012000, "fresh_tokens_total": 30570210, "unique_windows_seen": 38895, "unique_subjects_seen": 673, "timestamp": "2026-12-24T20:41:54+08:00", "git_commit_prefix": "da4493f3", "static_uid_tokens_before_dropout": 32598960, "mean_window_exposure": 2.89106569, "token_draw_ratio": 3.04256987439733},
+    {"name": "T29_000100M", "trigger": "total", "threshold_tokens": 100000000, "step": 640, "generation": 39, "valid_tokens": 101311560, "fresh_tokens_total": 33032460, "unique_windows_seen": 43147, "unique_subjects_seen": 685, "timestamp": "2026-12-24T20:43:45+08:00", "git_commit_prefix": "da4493f3", "static_uid_tokens_before_dropout": 35224680, "mean_window_exposure": 2.875474529, "published_sha256": {"student.safetensors": "2a5d6423c2089d96174a83b2b603af0004b60ba5c4d5efaaa3ef385cce167477", "teacher_ema.safetensors": "9ec062d82938ac27f8cc94295ff7e342f0aeb9170b43f9616fee6ab1b298e41d"}, "token_draw_ratio": 3.0670304300678786},
+    {"name": "T29_000300M", "trigger": "total", "threshold_tokens": 300000000, "step": 1700, "generation": 78, "valid_tokens": 300606510, "fresh_tokens_total": 89863050, "unique_windows_seen": 91114, "unique_subjects_seen": 1615, "timestamp": "2026-12-24T21:25:47+08:00", "git_commit_prefix": "da4493f3", "static_uid_tokens_before_dropout": 96000270, "mean_window_exposure": 3.139496455, "token_draw_ratio": 3.3451625556889066},
+    {"name": "T29F_000100M", "trigger": "fresh", "threshold_tokens": 100000000, "step": 1880, "generation": 88, "valid_tokens": 335625690, "fresh_tokens_total": 100856160, "unique_windows_seen": 101231, "unique_subjects_seen": 1639, "timestamp": "2026-12-24T21:33:21+08:00", "git_commit_prefix": "da4493f3", "static_uid_tokens_before_dropout": 107739540, "mean_window_exposure": 3.124930112, "token_draw_ratio": 3.3277658994750543},
+    {"name": "T29_000500M", "trigger": "total", "threshold_tokens": 500000000, "step": 2820, "generation": 125, "valid_tokens": 500491770, "fresh_tokens_total": 143115210, "unique_windows_seen": 137842, "unique_subjects_seen": 1779, "timestamp": "2026-12-24T22:10:03+08:00", "git_commit_prefix": "457d28c3", "static_uid_tokens_before_dropout": 152878830, "mean_window_exposure": 3.366287486, "published_sha256": {"student.safetensors": "9e3b8438d2336f5b777b02e8ae36cf32878d77f069dc529101aa6dc45e959c23", "teacher_ema.safetensors": "f2e0548db30a1ade5b0c9baf2c24e4bcca4b8373b270d84520f4aa715d1d3097"}, "token_draw_ratio": 3.497124938711965},
+    {"name": "T29_001000M", "trigger": "total", "threshold_tokens": 1000000000, "step": 5580, "generation": 244, "valid_tokens": 1001349060, "fresh_tokens_total": 282670740, "unique_windows_seen": 258731, "unique_subjects_seen": 3323, "timestamp": "2026-12-25T00:05:59+08:00", "git_commit_prefix": "457d28c3", "static_uid_tokens_before_dropout": 301962930, "mean_window_exposure": 3.3125988, "published_sha256": {"student.safetensors": "2a9b70f629beb789590ae5bd0ca21c948228e36d9a0d0cc14d2774f7a30f4af5", "teacher_ema.safetensors": "1661bd78a84776e196f417cc1267bea5e5b8faaa901da587f9f30d466d38e1be"}, "token_draw_ratio": 3.5424574188329503},
+    {"name": "T29F_000300M", "trigger": "fresh", "threshold_tokens": 300000000, "step": 5900, "generation": 254, "valid_tokens": 1067552100, "fresh_tokens_total": 300950640, "unique_windows_seen": 269886, "unique_subjects_seen": 3346, "timestamp": "2026-12-25T00:20:20+08:00", "git_commit_prefix": "457d28c3", "static_uid_tokens_before_dropout": 321484980, "mean_window_exposure": 3.358969336, "token_draw_ratio": 3.5472664221614547},
+    {"name": "T29F_000500M", "trigger": "fresh", "threshold_tokens": 500000000, "step": 9700, "generation": 413, "valid_tokens": 1752569880, "fresh_tokens_total": 501054420, "unique_windows_seen": 456347, "unique_subjects_seen": 6792, "timestamp": "2026-12-25T03:06:48+08:00", "git_commit_prefix": "457d28c3", "static_uid_tokens_before_dropout": 534978570, "mean_window_exposure": 3.328093753, "token_draw_ratio": 3.4977635363440163},
+    {"name": "T29_002000M", "trigger": "total", "threshold_tokens": 2000000000, "step": 10900, "generation": 459, "valid_tokens": 2002172820, "fresh_tokens_total": 588694230, "unique_windows_seen": 509924, "unique_subjects_seen": 7036, "timestamp": "2026-12-25T04:06:37+08:00", "git_commit_prefix": "457d28c3", "static_uid_tokens_before_dropout": 628539540, "mean_window_exposure": 3.348240323, "token_draw_ratio": 3.401040332941602},
+    {"name": "T29_003000M", "trigger": "total", "threshold_tokens": 3000000000, "step": 15720, "generation": 757, "valid_tokens": 3003795000, "fresh_tokens_total": 876188910, "unique_windows_seen": 686892, "unique_subjects_seen": 8061, "timestamp": "2026-12-25T08:44:23+08:00", "git_commit_prefix": "457d28c3", "static_uid_tokens_before_dropout": 935411820, "mean_window_exposure": 3.444711834, "published_sha256": {"student.safetensors": "6a585338d3f2f9f6fe5a9189abedfaf947c4b4de6a232c4bfda884ce3bd3bdc8", "teacher_ema.safetensors": "f221910645e681512e8a61ee3c0771848c2fc268d839eb446311ef0b1672f668"}, "token_draw_ratio": 3.428250421475889},
+    {"name": "T29F_001000M", "trigger": "fresh", "threshold_tokens": 1000000000, "step": 17880, "generation": 952, "valid_tokens": 3441552150, "fresh_tokens_total": 1000704060, "unique_windows_seen": 764424, "unique_subjects_seen": 8192, "timestamp": "2026-12-25T16:07:09+08:00", "git_commit_prefix": "457d28c3", "static_uid_tokens_before_dropout": 1068355800, "mean_window_exposure": 3.527446807, "token_draw_ratio": 3.4391307955720696}
+  ],
+  "paused_l0": {
+    "checkpoint_id": "C5",
+    "path": "/root/autodl-tmp/NeoBERT_logs/pretrain_29m/run/checkpoints/checkpoint_00019872_p9rmo_l1",
+    "state": "paused_for_data",
+    "step": 19872, "micro_step": 39744, "generation": 1090,
+    "commit_marker": "fc29d158509227826d9d18142b07fcc330e84db1914a57f21747bfb3740ed1ed",
+    "config_fingerprint": "028a534d6e2a7d0b452ecd29cb9b6987e0a66e69dd61061c9e135024966f9adf",
+    "git_commit": null,
+    "ema_momentum": 0.9962205658707725, "total_skipped_steps": 0,
+    "valid_tokens": 3851826120, "padded_tokens": 632799480, "samples": 2905824,
+    "fresh_tokens_total": 1084857510, "npz_new_tokens": 1091331810, "new_samples": 804025,
+    "token_draw_ratio": 3.5505364386517453,
+    "data_wait_seconds": 1140.6641125567257,
+    "admitted_train_windows": 818033, "unique_windows_seen": 815908, "unique_subjects_seen": 8373, "registered_subjects": 8472, "unique_datasets_seen": 99,
+    "window_histogram": {"1": 32350, "2": 84302, "3": 92154, "4": 607102},
+    "window_exposure": {"mean": 3.5614603607269446, "p50": 4, "p95": 4, "p99": 4, "max": 4, "fraction_at_cap": 0.7440814405545724},
+    "subject_exposure": {"mean": 347.0469365818703, "p50": 156, "p95": 1509.6, "p99": 2797.92, "max": 14142},
+    "static_uid_capacity_audit": {"audited_at": "2026-12-25T19:14:13+08:00", "view_manifests_present": 1319, "mapped_observed_uids": 815908, "missing_observed_uids": 0, "static_uid_tokens_before_dropout": 1158201960, "static_total_tokens_before_dropout": 4112105580, "window_hours_before_source_dedup": 3399.616666666667, "observed_campaign_recording_ids": 35608, "source_deduplicated_unique_hours": null, "true_unique_observed_channel_time_tokens": null, "warning": "Manifest capacity counts all valid electrodes before online channel dropout. Neither static capacity nor first-draw tokens reconstructs union-of-observed channel-time support across draws."},
+    "checkpoint_files_for_extraction": ["COMMITTED", "manifest.json", "trainer_state.json", "exposure_state.npz", "pytorch_model/mp_rank_00_model_states.pt", "pytorch_model/bf16_zero_pp_rank_0_mp_rank_00_optim_states.pt", "pytorch_model/bf16_zero_pp_rank_1_mp_rank_00_optim_states.pt", "pytorch_model/bf16_zero_pp_rank_2_mp_rank_00_optim_states.pt", "pytorch_model/bf16_zero_pp_rank_3_mp_rank_00_optim_states.pt", "zero_to_fp32.py"],
+    "extraction_status": "not_extracted",
+    "extraction_requirements": ["Read-only copy committed L0 to isolated local checkpoints directory; retain remote pin and all source files", "Inspect exact state keys and frozen-parameter representation before selecting trunk, target and predictors; tensor key layout has not been loaded in this inventory", "Reconstruct fp32 trainable parameters from all four ZeRO-2 optimizer shards to match L1 master-weight convention; upcasting bf16 module values is not an equivalent fp32 recovery", "Recover frozen EMA separately, preserve provenance and strict model key/shape checks", "Write C5 and C5-EMA safetensors, config, hashes and lineage only in evaluation/protocol_v1/checkpoints; do not call live MilestoneExporter or trainer resume"]
+  },
+  "exposure_stage_selection": {
+    "axis": "mean_window_exposure",
+    "targets": [
+      1.0,
+      1.5,
+      2.0,
+      2.5,
+      3.0
+    ],
+    "stage_id_namespace": "X1-X5; user E1-E5 exposure stages are not protocol E1-E5 tiers",
+    "candidate_policy": "Inventoried nonzero L1 bundles; C5 retained separately; no synthetic checkpoints or extra training",
+    "selection_rule": "Minimum absolute mean-window-exposure distance; tie by earliest step then asset name",
+    "rows": [
+      {
+        "stage_id": "X1",
+        "user_stage_label": "E1",
+        "target_mean_window_exposure": 1.0,
+        "checkpoint_asset": "T29_000010M",
+        "step": 80,
+        "actual_mean_window_exposure": 2.266141962,
+        "distance_to_target": 1.2661419619999998,
+        "total_valid_token_draws": 12439530,
+        "first_draw_valid_tokens": 4859370,
+        "token_draw_ratio": 2.5599059137295574,
+        "status": "nearest_archived_not_exact_target"
+      },
+      {
+        "stage_id": "X2",
+        "user_stage_label": "E2",
+        "target_mean_window_exposure": 1.5,
+        "checkpoint_asset": "T29_000010M",
+        "step": 80,
+        "actual_mean_window_exposure": 2.266141962,
+        "distance_to_target": 0.7661419619999998,
+        "total_valid_token_draws": 12439530,
+        "first_draw_valid_tokens": 4859370,
+        "token_draw_ratio": 2.5599059137295574,
+        "status": "nearest_archived_not_exact_target"
+      },
+      {
+        "stage_id": "X3",
+        "user_stage_label": "E3",
+        "target_mean_window_exposure": 2.0,
+        "checkpoint_asset": "T29_000010M",
+        "step": 80,
+        "actual_mean_window_exposure": 2.266141962,
+        "distance_to_target": 0.26614196199999984,
+        "total_valid_token_draws": 12439530,
+        "first_draw_valid_tokens": 4859370,
+        "token_draw_ratio": 2.5599059137295574,
+        "status": "nearest_archived_not_exact_target"
+      },
+      {
+        "stage_id": "X4",
+        "user_stage_label": "E4",
+        "target_mean_window_exposure": 2.5,
+        "checkpoint_asset": "T29_000010M",
+        "step": 80,
+        "actual_mean_window_exposure": 2.266141962,
+        "distance_to_target": 0.23385803800000016,
+        "total_valid_token_draws": 12439530,
+        "first_draw_valid_tokens": 4859370,
+        "token_draw_ratio": 2.5599059137295574,
+        "status": "nearest_archived_not_exact_target"
+      },
+      {
+        "stage_id": "X5",
+        "user_stage_label": "E5",
+        "target_mean_window_exposure": 3.0,
+        "checkpoint_asset": "T29F_000030M",
+        "step": 580,
+        "actual_mean_window_exposure": 2.89106569,
+        "distance_to_target": 0.10893430999999998,
+        "total_valid_token_draws": 93012000,
+        "first_draw_valid_tokens": 30570210,
+        "token_draw_ratio": 3.04256987439733,
+        "status": "nearest_archived_not_exact_target"
+      }
+    ],
+    "unique_selected_assets": [
+      "T29F_000030M",
+      "T29_000010M"
+    ],
+    "minimum_archived_nonzero_mean_window_exposure": 2.266141962,
+    "limitation": "X1-X4 collapse to the same asset; do not count as four learning stages or infer exact 1x/1.5x/2x/2.5x performance"
+  },
+  "c4_to_c5_delta": {
+    "from": "C4",
+    "to": "C5",
+    "delta_valid_tokens": 848031120,
+    "delta_fresh_tokens": 208668600,
+    "fresh_fraction": 0.24606243223715657,
+    "nonfirst_draw_fraction": 0.7539375677628435,
+    "status": "verified_arithmetic_not_evaluation",
+    "classification": "replay_dominated_not_near_zero_fresh",
+    "confounders": [
+      "learning_rate",
+      "EMA_target_change",
+      "data_mixture",
+      "generation_admission",
+      "channel_dropout_support",
+      "checkpoint_code_revision"
+    ]
+  },
+  "t29f_1000m_to_c5_delta": {
+    "from": "T29F_001000M",
+    "to": "C5",
+    "delta_valid_tokens": 410273970,
+    "delta_fresh_tokens": 84153450,
+    "fresh_fraction": 0.20511525505749242,
+    "status": "verified_arithmetic_not_evaluation"
+  },
+  "probe_curve_template": {
+    "rows": [
+      {
+        "checkpoint_id": "R0",
+        "checkpoint_asset": "T29_000000M",
+        "step": 0,
+        "total_valid_token_draws": 0,
+        "first_draw_valid_tokens": 0,
+        "token_draw_ratio": null,
+        "mean_window_exposure": null,
+        "metrics": {
+          "mi_mid_ba": null,
+          "mi_last_ba": null,
+          "ec_eo_ba": null,
+          "ood": null
+        },
+        "evaluation_status": "not_run",
+        "ood_status": "unresolved"
+      },
+      {
+        "checkpoint_id": "C1",
+        "checkpoint_asset": "T29_000100M",
+        "step": 640,
+        "total_valid_token_draws": 101311560,
+        "first_draw_valid_tokens": 33032460,
+        "token_draw_ratio": 3.0670304300678786,
+        "mean_window_exposure": 2.875474529,
+        "metrics": {
+          "mi_mid_ba": null,
+          "mi_last_ba": null,
+          "ec_eo_ba": null,
+          "ood": null
+        },
+        "evaluation_status": "not_run",
+        "ood_status": "unresolved"
+      },
+      {
+        "checkpoint_id": "C2",
+        "checkpoint_asset": "T29_000500M",
+        "step": 2820,
+        "total_valid_token_draws": 500491770,
+        "first_draw_valid_tokens": 143115210,
+        "token_draw_ratio": 3.497124938711965,
+        "mean_window_exposure": 3.366287486,
+        "metrics": {
+          "mi_mid_ba": null,
+          "mi_last_ba": null,
+          "ec_eo_ba": null,
+          "ood": null
+        },
+        "evaluation_status": "not_run",
+        "ood_status": "unresolved"
+      },
+      {
+        "checkpoint_id": "C3",
+        "checkpoint_asset": "T29_001000M",
+        "step": 5580,
+        "total_valid_token_draws": 1001349060,
+        "first_draw_valid_tokens": 282670740,
+        "token_draw_ratio": 3.5424574188329503,
+        "mean_window_exposure": 3.3125988,
+        "metrics": {
+          "mi_mid_ba": null,
+          "mi_last_ba": null,
+          "ec_eo_ba": null,
+          "ood": null
+        },
+        "evaluation_status": "not_run",
+        "ood_status": "unresolved"
+      },
+      {
+        "checkpoint_id": "C4",
+        "checkpoint_asset": "T29_003000M",
+        "step": 15720,
+        "total_valid_token_draws": 3003795000,
+        "first_draw_valid_tokens": 876188910,
+        "token_draw_ratio": 3.428250421475889,
+        "mean_window_exposure": 3.444711834,
+        "metrics": {
+          "mi_mid_ba": null,
+          "mi_last_ba": null,
+          "ec_eo_ba": null,
+          "ood": null
+        },
+        "evaluation_status": "not_run",
+        "ood_status": "unresolved"
+      },
+      {
+        "checkpoint_id": "C5",
+        "checkpoint_asset": "checkpoint_00019872_p9rmo_l1",
+        "step": 19872,
+        "total_valid_token_draws": 3851826120,
+        "first_draw_valid_tokens": 1084857510,
+        "token_draw_ratio": 3.5505364386517453,
+        "mean_window_exposure": 3.5614603607269446,
+        "metrics": {
+          "mi_mid_ba": null,
+          "mi_last_ba": null,
+          "ec_eo_ba": null,
+          "ood": null
+        },
+        "evaluation_status": "not_run",
+        "ood_status": "unresolved"
+      }
+    ],
+    "student_teacher_reporting": "Separate component rows when measured, never choose on test",
+    "mi_readouts_29m": {
+      "mid": {
+        "depth": 6,
+        "tap_index": 5,
+        "normalization": "pre_final_norm"
+      },
+      "last": {
+        "depth": 12,
+        "tap_index": 12,
+        "normalization": "final_norm"
+      },
+      "sensitivity": [
+        "depth_12_pre_final_norm",
+        "affine_free_rms"
+      ]
+    },
+    "output": "reports/checkpoint_probe_curve.csv"
+  },
+  "historical": [
+    {"checkpoint_id": "R1-A7", "status": "not_found_in_remote_inventory", "path": null, "step": null, "weights_sha256": null, "role": "Historical A7 reference, not interchangeable with 29M R0 or C1-C5", "required": ["Exact checkpoint", "training config", "subject exclusion list", "label/preprocess/split hashes", "historical predictions"]},
+    {"checkpoint_id": "R1-S1", "status": "probe_code_present_assets_not_imported", "path": null, "step": null, "weights_sha256": null, "source": "scripts/sadl_s1_cap_probe.py", "role": "Historical S1 development benchmark and normalization/pooling controls; not locked test", "required": ["Exact checkpoint and S1 CSV/JSON", "Actual selected subject IDs", "Legacy readout config and seeds", "Historical predictions and hashes"]}
+  ]
+}

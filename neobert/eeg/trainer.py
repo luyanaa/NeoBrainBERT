@@ -187,6 +187,7 @@ class EEGTrainer:
         batched_ema_gather: bool = True,
         allow_bf16_ema_fallback: bool = False,
         milestone_exporter: Optional[MilestoneExporter] = None,
+        stop_request_path: Optional[str] = None,
     ):
         if max_steps < 1:
             raise ValueError("max_steps must be >= 1")
@@ -302,6 +303,8 @@ class EEGTrainer:
         self._interval_padded_tokens = 0
         self._interval_step_times: list = []
         self._optimizer_step_start: Optional[float] = None
+        self.exited_preempted = False
+        self.stop_request_path = stop_request_path
         self._exposure_stop_reason_text: Optional[str] = None  # unmerged per-step valid tokens, all ranks unknown — used only for the cheap scalar check
         self.exited_paused = False
         self.milestone_exporter = milestone_exporter
@@ -811,6 +814,38 @@ class EEGTrainer:
         self._exposure_stop_reason_text = reason
         return True
 
+    def _preempt_if_requested(self) -> bool:
+        """Commit all ranks at an accumulation boundary before yielding devices."""
+        if self.stop_request_path is None:
+            return False
+        requested = checkpoint._main(
+            self.accelerator, lambda: os.path.isfile(self.stop_request_path)
+        )
+        if not requested:
+            return False
+        self._fresh_tokens_total += int(self._first_exposure_tokens())
+        self._save_state()
+        if self.accelerator.num_processes > 1:
+            self.accelerator.wait_for_everyone()
+
+        def acknowledge():
+            path = os.path.join(self.output_dir, "preempted.json")
+            payload = {
+                "state": "preempted",
+                "step": int(self.global_step),
+                "checkpoint": os.path.realpath(
+                    os.path.join(self.output_dir, "latest_checkpoint")
+                ),
+                "config_fingerprint": self.config_fingerprint,
+            }
+            with open(path + ".tmp", "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, sort_keys=True)
+            os.replace(path + ".tmp", path)
+
+        checkpoint._main(self.accelerator, acknowledge)
+        self.exited_preempted = True
+        return True
+
     def _write_paused_for_data(self) -> None:
         consumer = self.stream_consumer
         payload = {
@@ -1134,7 +1169,16 @@ class EEGTrainer:
         self.objective.train()
         self._interval_start = time.perf_counter()
         self.accelerator.wait_for_everyone()
-        if state is None and self.global_step == 0 and self.milestone_exporter is not None:
+        if self.stop_request_path is not None:
+            def clear_acknowledgement():
+                try:
+                    os.unlink(os.path.join(self.output_dir, "preempted.json"))
+                except FileNotFoundError:
+                    pass
+
+            checkpoint._main(self.accelerator, clear_acknowledgement)
+            terminal |= self._preempt_if_requested()
+        if not terminal and state is None and self.global_step == 0 and self.milestone_exporter is not None:
             self.milestone_exporter.maybe_export_step0(self)
 
         first_pass = True
@@ -1375,6 +1419,9 @@ class EEGTrainer:
 
                 self.micro_step += 1
                 self.epoch_step += 1
+                if synced and self._preempt_if_requested():
+                    terminal = True
+                    break
                 if synced and not step_skipped:
                     if self.global_step % self.log_interval == 0:
                         self._log(out)
@@ -1409,7 +1456,7 @@ class EEGTrainer:
                 # taken; stop instead of looping over the same remainder.
                 break
             if (
-                self.global_step < self.max_steps
+                not terminal and self.global_step < self.max_steps
                 and self._exposure_stop_reason_text is None
             ):
                 # Keep the consumed offset until the transition succeeds: a
@@ -1451,7 +1498,7 @@ class EEGTrainer:
             and self.global_step % self.save_steps != 0
         ):
             self._save_state()
-        if self.milestone_exporter is not None and not self.exited_paused:
+        if self.milestone_exporter is not None and not self.exited_paused and not self.exited_preempted:
             summary = self._merge_exposure()
             if self._interval_draws:
                 self._fresh_tokens_total += int(self._first_exposure_tokens())
@@ -1719,6 +1766,7 @@ def build_trainer(
             "subject_alpha",
             "subject_warmup_steps",
             "verbose",
+            "stop_request_path",
         )
         if key in trainer_cfg
     }

@@ -1,0 +1,141 @@
+# Isolated EEGNeoBERT-Tiny (5,376,962 encoder parameters), 4x MTT S4000.
+# F0 objective and global batch geometry match the locked 29M recipe.
+model:
+  model_type: neobert
+  hidden_size: 192
+  num_hidden_layers: 12
+  num_attention_heads: 4
+  intermediate_size: 768
+  patch_len: 128
+  stem_type: hybrid
+  patch_norm: false
+  rope_min_wavelength: 0.25
+  rope_max_wavelength: 32.0
+  dropout: 0.0
+  qk_norm: true
+  layer_scale_init: 0.1
+  fix_init_weight: true
+  drop_path_rate: 0.0
+  layer_types: [t, s, t, s, t, s, t, s, t, s, t, s]
+  use_spd: false
+  use_legendre: false
+  use_query_unification: false
+  num_register_tokens: 0
+  optimization:
+    sparse_stem: true
+    sparse_spatial_attention: true
+    sparse_temporal_attention: true
+    fused_swiglu: true
+    native_rmsnorm: true
+objective:
+  depths: [3, 7, 12]
+  predictor_size: 128
+  jepa_weight: 1.0
+  vicreg_weight: 0.0
+  sigreg_weight: 0.05
+  sigreg_temporally_centered: true
+  jepa_loss_type: smooth_l1
+  teacher_forward_precision: bf16
+  sadl:
+    diagnostics: true
+    enabled: false
+    weight: 0.01
+    mode: excitation_only
+    space: global
+    seed: 42
+    demand_alpha: 0.5
+    gamma: 1.0
+    rho: 1.0e-3
+    source_depth: 7
+    endpoint_depth: 12
+    max_stat_samples: 1024
+  momentum: 0.996
+  final_momentum: 0.9999
+  momentum_schedule: cosine
+  online_noise_sd: 0.0
+  online_offset_sd: 0.0
+  use_cfm: false
+  use_decoder: false
+  use_dict: false
+  dict_weight: 0.0
+  use_contrastive: false
+  use_subject: false
+  use_quantile: false
+  use_fft: false
+  summary_weight: 0.0
+  visible_weight: 0.0
+masking:
+  span_choices: [3, 4, 5]
+  span_prob: 1.0
+  channel_prob: 0.0
+  bilateral_prob: 0.0
+  spatial_prob: 0.0
+  spatial_radius: 0.06
+  channel_consistent: true
+  context_channels: 0
+schedule:
+  start_ratio: 0.5
+  end_ratio: 0.5
+  start_channel_ratio: 0.4
+  end_channel_ratio: 0.4
+optimizer:
+  lr: 0.0005
+  betas: [0.9, 0.95]
+  eps: 1.0e-8
+  weight_decay: 0.05
+scheduler:
+  decay: cosine
+  warmup_steps: 2000
+  decay_steps: 100000
+  final_ratio: 0.1
+trainer:
+  max_steps: 100000
+  gradient_accumulation_steps: 2
+  grad_clip: 1.0
+  mixed_precision: bf16
+  log_interval: 20
+  eval_interval: 500
+  eval_max_batches: 50
+  save_steps: 600
+  max_checkpoints: 3
+  seed: 42
+  verbose: true
+  log_with: tensorboard
+  output_dir: /root/autodl-tmp/NeoBERT_logs/pretrain_5m/run
+  stop_request_path: /root/autodl-tmp/NeoBERT_logs/pretrain_5m/run/stop_requested.json
+  stream_watchdog:
+    heartbeat_timeout_seconds: 120
+    no_progress_timeout_seconds: 604800
+  optimization:
+    batched_ema_gather: true
+    allow_bf16_ema_fallback: false
+  milestones:
+    enabled: true
+    prefix: T5
+    dir: /root/autodl-tmp/NeoBERT_archive/l1_5m
+    trigger_on: [total, fresh]
+    export_step0: true
+    export_final: true
+    thresholds: [0, 10000000, 30000000, 100000000, 300000000, 500000000, 1000000000, 2000000000, 3000000000, 5000000000]
+data:
+  corpus_dir: /root/autodl-tmp/NeoBERT_data/eeg_pretrain_5m/corpus
+  patch_samples: 128
+  patch_stride: 128
+  normalization: robust
+  clamp: 10.0
+  asinh: false
+  bucket_batch_sizes: {0: 32, 1: 24, 2: 16, 3: 8}
+  val_batch_size: 8
+  max_hours_per_subject: 2.0
+  dataset_alpha: 0.6
+  subject_alpha: 0.6
+  bucket_token_repeat: 1.0
+  drop_last: true
+  num_workers: 4
+  prefetch_factor: 2
+  verify_manifest: true
+  augment:
+    coord_jitter_std: 0.002
+    channel_dropout: 0.1
+    scale_jitter: 0.1
+    sign_flip_prob: 0.0

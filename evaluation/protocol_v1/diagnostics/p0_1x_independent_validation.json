@@ -1,0 +1,22 @@
+{
+  "status": "passed",
+  "exploratory": true,
+  "original_artifacts": 291,
+  "protected_artifacts": 10,
+  "all_sha256_unchanged": true,
+  "features": {
+    "feature_entries": 112,
+    "unique_arrays": 96,
+    "all_finite": true,
+    "native_arrays_bitwise_equal": true
+  },
+  "OOF": {
+    "subjects": 21,
+    "metric_cells": 280,
+    "predictions_replayed": 631680,
+    "pipelines_validated": 3360,
+    "inner_models_validated": 1680,
+    "max_probability_error": 0.0,
+    "outer_training_scaler_and_PCA_bounds_passed": true
+  }
+}

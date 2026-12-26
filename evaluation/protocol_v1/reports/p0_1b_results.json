@@ -1,0 +1,871 @@
+{
+  "protocol_version": "1.0",
+  "run_id": "p0_1b_interactions",
+  "priority": "P0-1b",
+  "tier": "E2",
+  "task": "p0_1b_normalization_depth_interactions",
+  "comparison": "G_contrasts_2x2_normalization_depth",
+  "status": "measured_development_exploratory",
+  "metric_record_status": "measured",
+  "schema_status": "exploratory_extension",
+  "scope": "legacy_subject_grouped_development_exploratory",
+  "result_scope_note": "Exploratory normalization x depth decomposition on legacy grouped-CV development OOF predictions; not the locked subject-disjoint test; no causal claims.",
+  "split_name": "legacy_s1_dev",
+  "split_sha256": "4135a664ff4134b187d0ec827f9d292b2e28b25c986fed2caea5aa38d1b7d567",
+  "rows_manifest_sha256": "4135a664ff4134b187d0ec827f9d292b2e28b25c986fed2caea5aa38d1b7d567",
+  "rows_manifest_sha_method": "file_sha256",
+  "dataset_id": "eegmmidb/1.0.0",
+  "dataset_ids": [
+    "eegmmidb/1.0.0"
+  ],
+  "arms": [
+    "C5",
+    "R0_seed42",
+    "R0_seed43",
+    "R0_seed44"
+  ],
+  "pretrained_arm": "C5",
+  "random_arms": [
+    "R0_seed42",
+    "R0_seed43",
+    "R0_seed44"
+  ],
+  "readout_seeds": [
+    42,
+    43,
+    44
+  ],
+  "random_init_seeds": [
+    42,
+    43,
+    44
+  ],
+  "poolings": [
+    "valid_mean",
+    "lateralized"
+  ],
+  "taps": [
+    "mid",
+    "last"
+  ],
+  "primary_metric": "subject_macro_balanced_accuracy",
+  "contrast_order": [
+    "mean_depth",
+    "lateralized_depth",
+    "three_factor"
+  ],
+  "pretraining_runs": 1,
+  "inference_unit": "subject",
+  "folds_not_independent": true,
+  "folds_note": "Five subject-grouped out-of-fold folds share training subjects and are not independent replicates; all inference treats subjects as the independent unit.",
+  "locked_test_evaluated": false,
+  "overlap_status": "unresolved",
+  "alpha": 0.05,
+  "bootstrap": {
+    "seed": 20261225,
+    "replicates": 10000,
+    "chunk_size": 1000,
+    "confidence_level": 0.95,
+    "method": "percentile",
+    "unit": "subject",
+    "joint_paired_across_all_components": true,
+    "intervals_unadjusted": true
+  },
+  "sign_flip": {
+    "method": "exact_sign_flip",
+    "alternative": "two_sided",
+    "statistic": "mean_paired_difference",
+    "n_subjects": 21,
+    "n_patterns": 2097152,
+    "subject_exchangeability_assumption": "Exact paired sign-flip assumes subject-level differences are exchangeable and sign-symmetric under the null."
+  },
+  "holm": {
+    "family": "p0_1b_three_factor_contrasts",
+    "m": 3,
+    "applicable_contrasts": [
+      "mean_depth",
+      "lateralized_depth",
+      "three_factor"
+    ]
+  },
+  "aggregation": {
+    "per_subject_metric": "balanced_accuracy",
+    "per_seed": "per-subject BA computed from recorded label/prediction trial rows for each arm/pooling/tap/readout seed; probabilities are never pooled before BA",
+    "c5": "per-subject mean over readout seeds 42/43/44, then equal-weight mean over subjects",
+    "random": "per-subject mean over readout seeds 42/43/44 within each R0 init seed, then mean over init seeds 42/43/44, then equal-weight mean over subjects",
+    "G": "per-subject C5 BA minus per-subject Random BA; equal-weight across subjects",
+    "subject_weighting": "equal; subject is the inference unit",
+    "contrasts": {
+      "mean_depth": "G_valid_mean_last - G_valid_mean_mid",
+      "lateralized_depth": "G_lateralized_last - G_lateralized_mid",
+      "three_factor": "G_lateralized_last - G_lateralized_mid - G_valid_mean_last + G_valid_mean_mid"
+    }
+  },
+  "coverage": {
+    "n_oof_rows": 45120,
+    "n_branches": 48,
+    "n_trials": 940,
+    "n_unique_row_uids": 940,
+    "n_subjects": 21,
+    "n_recordings": 63,
+    "n_folds": 5,
+    "subject_ids": [
+      1,
+      3,
+      5,
+      19,
+      26,
+      28,
+      29,
+      34,
+      38,
+      39,
+      47,
+      51,
+      56,
+      57,
+      62,
+      80,
+      82,
+      84,
+      86,
+      104,
+      109
+    ],
+    "subject_trial_counts": {
+      "1": 45,
+      "3": 45,
+      "5": 45,
+      "19": 45,
+      "26": 45,
+      "28": 45,
+      "29": 45,
+      "34": 43,
+      "38": 45,
+      "39": 45,
+      "47": 45,
+      "51": 45,
+      "56": 45,
+      "57": 45,
+      "62": 45,
+      "80": 45,
+      "82": 45,
+      "84": 45,
+      "86": 45,
+      "104": 42,
+      "109": 45
+    },
+    "subject_label_counts": {
+      "1": {
+        "n_trials": 45,
+        "n0": 23,
+        "n1": 22
+      },
+      "3": {
+        "n_trials": 45,
+        "n0": 23,
+        "n1": 22
+      },
+      "5": {
+        "n_trials": 45,
+        "n0": 21,
+        "n1": 24
+      },
+      "19": {
+        "n_trials": 45,
+        "n0": 23,
+        "n1": 22
+      },
+      "26": {
+        "n_trials": 45,
+        "n0": 24,
+        "n1": 21
+      },
+      "28": {
+        "n_trials": 45,
+        "n0": 22,
+        "n1": 23
+      },
+      "29": {
+        "n_trials": 45,
+        "n0": 23,
+        "n1": 22
+      },
+      "34": {
+        "n_trials": 43,
+        "n0": 21,
+        "n1": 22
+      },
+      "38": {
+        "n_trials": 45,
+        "n0": 23,
+        "n1": 22
+      },
+      "39": {
+        "n_trials": 45,
+        "n0": 23,
+        "n1": 22
+      },
+      "47": {
+        "n_trials": 45,
+        "n0": 24,
+        "n1": 21
+      },
+      "51": {
+        "n_trials": 45,
+        "n0": 24,
+        "n1": 21
+      },
+      "56": {
+        "n_trials": 45,
+        "n0": 22,
+        "n1": 23
+      },
+      "57": {
+        "n_trials": 45,
+        "n0": 24,
+        "n1": 21
+      },
+      "62": {
+        "n_trials": 45,
+        "n0": 23,
+        "n1": 22
+      },
+      "80": {
+        "n_trials": 45,
+        "n0": 23,
+        "n1": 22
+      },
+      "82": {
+        "n_trials": 45,
+        "n0": 23,
+        "n1": 22
+      },
+      "84": {
+        "n_trials": 45,
+        "n0": 23,
+        "n1": 22
+      },
+      "86": {
+        "n_trials": 45,
+        "n0": 22,
+        "n1": 23
+      },
+      "104": {
+        "n_trials": 42,
+        "n0": 21,
+        "n1": 21
+      },
+      "109": {
+        "n_trials": 45,
+        "n0": 23,
+        "n1": 22
+      }
+    },
+    "label_counts": {
+      "0": 478,
+      "1": 462
+    },
+    "every_branch_covers_all_940_trials": true,
+    "prerequisite_checks": [
+      "45120 OOF rows = 48 branches x 940 trials",
+      "each branch covers 940 unique row_uid/row_index once",
+      "labels/subjects/hashes agree with splits/p0_1_rows.json",
+      "all 21 subjects have defined per-branch BA"
+    ]
+  },
+  "components": {
+    "c5": {
+      "valid_mean_mid": {
+        "estimate_fraction": 0.5524301727717876,
+        "ci95_fraction": [
+          0.5283284402364371,
+          0.5781981817210854
+        ],
+        "estimate_pp": 55.243017277178765,
+        "ci95_pp": [
+          52.83284402364371,
+          57.81981817210854
+        ],
+        "n_subjects": 21,
+        "bootstrap_unadjusted": true
+      },
+      "valid_mean_last": {
+        "estimate_fraction": 0.5640081680454353,
+        "ci95_fraction": [
+          0.5427342039143281,
+          0.5850798542956926
+        ],
+        "estimate_pp": 56.40081680454353,
+        "ci95_pp": [
+          54.273420391432815,
+          58.50798542956927
+        ],
+        "n_subjects": 21,
+        "bootstrap_unadjusted": true
+      },
+      "lateralized_mid": {
+        "estimate_fraction": 0.629688260899441,
+        "ci95_fraction": [
+          0.5943761035375942,
+          0.6658999834562722
+        ],
+        "estimate_pp": 62.968826089944095,
+        "ci95_pp": [
+          59.43761035375942,
+          66.58999834562722
+        ],
+        "n_subjects": 21,
+        "bootstrap_unadjusted": true
+      },
+      "lateralized_last": {
+        "estimate_fraction": 0.5459228487178797,
+        "ci95_fraction": [
+          0.5261076735261518,
+          0.566012937344459
+        ],
+        "estimate_pp": 54.59228487178797,
+        "ci95_pp": [
+          52.610767352615184,
+          56.6012937344459
+        ],
+        "n_subjects": 21,
+        "bootstrap_unadjusted": true
+      }
+    },
+    "random": {
+      "valid_mean_mid": {
+        "estimate_fraction": 0.5019012216217186,
+        "ci95_fraction": [
+          0.47381445487359053,
+          0.5293652069596686
+        ],
+        "estimate_pp": 50.19012216217186,
+        "ci95_pp": [
+          47.38144548735905,
+          52.93652069596686
+        ],
+        "n_subjects": 21,
+        "bootstrap_unadjusted": true
+      },
+      "valid_mean_last": {
+        "estimate_fraction": 0.5028693222275002,
+        "ci95_fraction": [
+          0.4751872497278812,
+          0.5298275070531798
+        ],
+        "estimate_pp": 50.286932222750025,
+        "ci95_pp": [
+          47.51872497278812,
+          52.98275070531798
+        ],
+        "n_subjects": 21,
+        "bootstrap_unadjusted": true
+      },
+      "lateralized_mid": {
+        "estimate_fraction": 0.5727574223951035,
+        "ci95_fraction": [
+          0.5421973870246385,
+          0.603514750121246
+        ],
+        "estimate_pp": 57.27574223951035,
+        "ci95_pp": [
+          54.21973870246385,
+          60.3514750121246
+        ],
+        "n_subjects": 21,
+        "bootstrap_unadjusted": true
+      },
+      "lateralized_last": {
+        "estimate_fraction": 0.5717721432007147,
+        "ci95_fraction": [
+          0.5415205023965377,
+          0.6024452849504609
+        ],
+        "estimate_pp": 57.17721432007147,
+        "ci95_pp": [
+          54.15205023965377,
+          60.24452849504609
+        ],
+        "n_subjects": 21,
+        "bootstrap_unadjusted": true
+      }
+    },
+    "g": {
+      "valid_mean_mid": {
+        "estimate_fraction": 0.05052895115006916,
+        "ci95_fraction": [
+          0.01570100747442882,
+          0.08522758548961967
+        ],
+        "estimate_pp": 5.052895115006916,
+        "ci95_pp": [
+          1.5701007474428819,
+          8.522758548961967
+        ],
+        "n_subjects": 21,
+        "bootstrap_unadjusted": true
+      },
+      "valid_mean_last": {
+        "estimate_fraction": 0.06113884581793484,
+        "ci95_fraction": [
+          0.026944183653552164,
+          0.09329084931440003
+        ],
+        "estimate_pp": 6.113884581793484,
+        "ci95_pp": [
+          2.6944183653552165,
+          9.329084931440002
+        ],
+        "n_subjects": 21,
+        "bootstrap_unadjusted": true
+      },
+      "lateralized_mid": {
+        "estimate_fraction": 0.056930838504337486,
+        "ci95_fraction": [
+          0.017997615163764268,
+          0.09579976195206524
+        ],
+        "estimate_pp": 5.693083850433749,
+        "ci95_pp": [
+          1.7997615163764267,
+          9.579976195206525
+        ],
+        "n_subjects": 21,
+        "bootstrap_unadjusted": true
+      },
+      "lateralized_last": {
+        "estimate_fraction": -0.025849294482834868,
+        "ci95_fraction": [
+          -0.06156488881967662,
+          0.009291450440518757
+        ],
+        "estimate_pp": -2.5849294482834866,
+        "ci95_pp": [
+          -6.156488881967662,
+          0.9291450440518757
+        ],
+        "n_subjects": 21,
+        "bootstrap_unadjusted": true
+      }
+    }
+  },
+  "contrasts": {
+    "mean_depth": {
+      "name": "mean_depth",
+      "label": "mean_depth (valid_mean last - mid)",
+      "formula": "G_valid_mean_last - G_valid_mean_mid",
+      "expanded_formula": "G_valid_mean_last - G_valid_mean_mid",
+      "n_subjects": 21,
+      "n_trials": 940,
+      "estimate_fraction": 0.010609894667865681,
+      "ci95_fraction": [
+        -0.020789333428437983,
+        0.03963293339587338
+      ],
+      "estimate_pp": 1.060989466786568,
+      "ci95_pp": [
+        -2.0789333428437984,
+        3.963293339587338
+      ],
+      "sign": "positive",
+      "sign_flip": {
+        "method": "exact_sign_flip",
+        "alternative": "two_sided",
+        "statistic": "mean_paired_difference",
+        "n_subjects": 21,
+        "observed_mean_difference": 0.010609894667865681,
+        "p_value": 0.5085763931274414,
+        "n_patterns": 2097152,
+        "extreme_count": 1066562,
+        "algorithm": "meet_in_the_middle_exact_enumeration"
+      },
+      "holm": {
+        "family": "p0_1b_three_factor_contrasts",
+        "m": 3,
+        "rank": 3,
+        "holm_p": 0.5085763931274414,
+        "significant_alpha_0_05": false
+      },
+      "bootstrap_unadjusted": true,
+      "inference_note": "Two-sided exact paired sign-flip tests treat subjects as exchangeable under the null and assume symmetry of subject-level paired differences. OOF predictions come from cross-fitted subject-grouped folds whose training sets overlap, so folds are not independent replicates. Bootstrap 95% percentile intervals are unadjusted; Holm3 p-values adjust only the three pre-specified full-sample contrasts. LOO deletions are descriptive sensitivity summaries with no additional multiplicity inference. The legacy development split has unresolved recording overlap and one pretraining run; inference is conditional on that single run and does not support causal claims."
+    },
+    "lateralized_depth": {
+      "name": "lateralized_depth",
+      "label": "lateralized_depth (lateralized last - mid)",
+      "formula": "G_lateralized_last - G_lateralized_mid",
+      "expanded_formula": "G_lateralized_last - G_lateralized_mid",
+      "n_subjects": 21,
+      "n_trials": 940,
+      "estimate_fraction": -0.08278013298717235,
+      "ci95_fraction": [
+        -0.12086576569948723,
+        -0.045062535975450096
+      ],
+      "estimate_pp": -8.278013298717235,
+      "ci95_pp": [
+        -12.086576569948724,
+        -4.50625359754501
+      ],
+      "sign": "negative",
+      "sign_flip": {
+        "method": "exact_sign_flip",
+        "alternative": "two_sided",
+        "statistic": "mean_paired_difference",
+        "n_subjects": 21,
+        "observed_mean_difference": -0.08278013298717235,
+        "p_value": 0.00039958953857421875,
+        "n_patterns": 2097152,
+        "extreme_count": 838,
+        "algorithm": "meet_in_the_middle_exact_enumeration"
+      },
+      "holm": {
+        "family": "p0_1b_three_factor_contrasts",
+        "m": 3,
+        "rank": 2,
+        "holm_p": 0.0007991790771484375,
+        "significant_alpha_0_05": true
+      },
+      "bootstrap_unadjusted": true,
+      "inference_note": "Two-sided exact paired sign-flip tests treat subjects as exchangeable under the null and assume symmetry of subject-level paired differences. OOF predictions come from cross-fitted subject-grouped folds whose training sets overlap, so folds are not independent replicates. Bootstrap 95% percentile intervals are unadjusted; Holm3 p-values adjust only the three pre-specified full-sample contrasts. LOO deletions are descriptive sensitivity summaries with no additional multiplicity inference. The legacy development split has unresolved recording overlap and one pretraining run; inference is conditional on that single run and does not support causal claims."
+    },
+    "three_factor": {
+      "name": "three_factor",
+      "label": "three_factor (lateralized_depth - mean_depth)",
+      "formula": "lateralized_depth - mean_depth",
+      "expanded_formula": "G_lateralized_last - G_lateralized_mid - G_valid_mean_last + G_valid_mean_mid",
+      "n_subjects": 21,
+      "n_trials": 940,
+      "estimate_fraction": -0.09339002765503801,
+      "ci95_fraction": [
+        -0.1318241678716575,
+        -0.055266185031324806
+      ],
+      "estimate_pp": -9.339002765503801,
+      "ci95_pp": [
+        -13.18241678716575,
+        -5.526618503132481
+      ],
+      "sign": "negative",
+      "sign_flip": {
+        "method": "exact_sign_flip",
+        "alternative": "two_sided",
+        "statistic": "mean_paired_difference",
+        "n_subjects": 21,
+        "observed_mean_difference": -0.09339002765503801,
+        "p_value": 0.00021076202392578125,
+        "n_patterns": 2097152,
+        "extreme_count": 442,
+        "algorithm": "meet_in_the_middle_exact_enumeration"
+      },
+      "holm": {
+        "family": "p0_1b_three_factor_contrasts",
+        "m": 3,
+        "rank": 1,
+        "holm_p": 0.0006322860717773438,
+        "significant_alpha_0_05": true
+      },
+      "bootstrap_unadjusted": true,
+      "inference_note": "Two-sided exact paired sign-flip tests treat subjects as exchangeable under the null and assume symmetry of subject-level paired differences. OOF predictions come from cross-fitted subject-grouped folds whose training sets overlap, so folds are not independent replicates. Bootstrap 95% percentile intervals are unadjusted; Holm3 p-values adjust only the three pre-specified full-sample contrasts. LOO deletions are descriptive sensitivity summaries with no additional multiplicity inference. The legacy development split has unresolved recording overlap and one pretraining run; inference is conditional on that single run and does not support causal claims."
+    }
+  },
+  "loo": {
+    "method": "leave_one_subject_out_descriptive",
+    "n_subjects": 21,
+    "n_deletions": 21,
+    "subjects_retained_per_deletion": 20,
+    "n_contrast_deletion_rows": 63,
+    "bootstrap": {
+      "seed": 20261225,
+      "replicates": 10000,
+      "confidence_level": 0.95,
+      "method": "percentile",
+      "unit": "subject",
+      "joint_across_contrasts_within_deletion": true,
+      "unadjusted": true
+    },
+    "sign_flip": {
+      "method": "exact_sign_flip",
+      "alternative": "two_sided",
+      "statistic": "mean_paired_difference",
+      "n_subjects_per_deletion": 20,
+      "n_patterns": 1048576,
+      "n_tests": 63
+    },
+    "holm": {
+      "family": "p0_1b_loo_three_factor_contrasts",
+      "m": 3,
+      "applied_within_each_deletion": true
+    },
+    "descriptive_only": true,
+    "inference_note": "LOO rows retain 20 of 21 subjects for every deletion (no subject removal choice). Each deletion reports a point estimate, unadjusted 95% subject-bootstrap CI, two-sided exact sign-flip raw p-value (2**20 patterns), and Holm3 p across the three contrasts within that deletion. These LOO p/Holm values are descriptive sensitivity summaries only; no additional multiplicity inference is applied across the 21 deletions.",
+    "per_contrast": {
+      "mean_depth": {
+        "contrast": "mean_depth",
+        "n_deletions": 21,
+        "subjects_retained_per_deletion": 20,
+        "full_point_estimate_fraction": 0.010609894667865681,
+        "full_point_estimate_pp": 1.060989466786568,
+        "min_loo_point_estimate": {
+          "value_fraction": 0.0045927703536399215,
+          "value_pp": 0.45927703536399217,
+          "deleted_subject": 47
+        },
+        "max_loo_point_estimate": {
+          "value_fraction": 0.016503544764414332,
+          "value_pp": 1.6503544764414333,
+          "deleted_subject": 34
+        },
+        "min_sign_flip_p": {
+          "value": 0.2989845275878906,
+          "deleted_subject": 34
+        },
+        "max_sign_flip_p": {
+          "value": 0.7672710418701172,
+          "deleted_subject": 47
+        },
+        "min_holm_p": {
+          "value": 0.2989845275878906,
+          "deleted_subject": 34
+        },
+        "max_holm_p": {
+          "value": 0.7672710418701172,
+          "deleted_subject": 47
+        },
+        "sign_stability": {
+          "full_sign": "positive",
+          "loo_sign_counts": {
+            "positive": 21,
+            "negative": 0,
+            "zero": 0
+          },
+          "all_loo_same_sign": true,
+          "all_loo_match_full_sign": true,
+          "n_loo_match_full_sign": 21,
+          "sign_stable": true
+        },
+        "max_influence": {
+          "deleted_subject": 47,
+          "tied_deleted_subjects": [
+            47
+          ],
+          "abs_point_shift_fraction": 0.0060171243142257596,
+          "abs_point_shift_pp": 0.6017124314225759,
+          "signed_point_shift_fraction": -0.0060171243142257596,
+          "signed_point_shift_pp": -0.6017124314225759,
+          "loo_point_estimate_fraction": 0.0045927703536399215,
+          "loo_point_estimate_pp": 0.45927703536399217,
+          "loo_sign_flip_p": 0.7672710418701172,
+          "loo_holm_p": 0.7672710418701172
+        },
+        "descriptive_only": true,
+        "bootstrap_unadjusted": true,
+        "holm_m_within_deletion": 3,
+        "n_sign_flip_patterns_per_deletion": 1048576
+      },
+      "lateralized_depth": {
+        "contrast": "lateralized_depth",
+        "n_deletions": 21,
+        "subjects_retained_per_deletion": 20,
+        "full_point_estimate_fraction": -0.08278013298717235,
+        "full_point_estimate_pp": -8.278013298717235,
+        "min_loo_point_estimate": {
+          "value_fraction": -0.09366046594307466,
+          "value_pp": -9.366046594307466,
+          "deleted_subject": 39
+        },
+        "max_loo_point_estimate": {
+          "value_fraction": -0.07287653972436584,
+          "value_pp": -7.287653972436583,
+          "deleted_subject": 62
+        },
+        "min_sign_flip_p": {
+          "value": 7.62939453125e-06,
+          "deleted_subject": 39
+        },
+        "max_sign_flip_p": {
+          "value": 0.0007991790771484375,
+          "deleted_subject": 56
+        },
+        "min_holm_p": {
+          "value": 2.288818359375e-05,
+          "deleted_subject": 39
+        },
+        "max_holm_p": {
+          "value": 0.001598358154296875,
+          "deleted_subject": 56
+        },
+        "sign_stability": {
+          "full_sign": "negative",
+          "loo_sign_counts": {
+            "positive": 0,
+            "negative": 21,
+            "zero": 0
+          },
+          "all_loo_same_sign": true,
+          "all_loo_match_full_sign": true,
+          "n_loo_match_full_sign": 21,
+          "sign_stable": true
+        },
+        "max_influence": {
+          "deleted_subject": 39,
+          "tied_deleted_subjects": [
+            39
+          ],
+          "abs_point_shift_fraction": 0.010880332955902308,
+          "abs_point_shift_pp": 1.0880332955902308,
+          "signed_point_shift_fraction": -0.010880332955902308,
+          "signed_point_shift_pp": -1.0880332955902308,
+          "loo_point_estimate_fraction": -0.09366046594307466,
+          "loo_point_estimate_pp": -9.366046594307466,
+          "loo_sign_flip_p": 7.62939453125e-06,
+          "loo_holm_p": 2.288818359375e-05
+        },
+        "descriptive_only": true,
+        "bootstrap_unadjusted": true,
+        "holm_m_within_deletion": 3,
+        "n_sign_flip_patterns_per_deletion": 1048576
+      },
+      "three_factor": {
+        "contrast": "three_factor",
+        "n_deletions": 21,
+        "subjects_retained_per_deletion": 20,
+        "full_point_estimate_fraction": -0.09339002765503801,
+        "full_point_estimate_pp": -9.339002765503801,
+        "min_loo_point_estimate": {
+          "value_fraction": -0.10192426333730682,
+          "value_pp": -10.192426333730682,
+          "deleted_subject": 39
+        },
+        "max_loo_point_estimate": {
+          "value_fraction": -0.08395569305895396,
+          "value_pp": -8.395569305895396,
+          "deleted_subject": 47
+        },
+        "min_sign_flip_p": {
+          "value": 6.67572021484375e-05,
+          "deleted_subject": 39
+        },
+        "max_sign_flip_p": {
+          "value": 0.0004215240478515625,
+          "deleted_subject": 47
+        },
+        "min_holm_p": {
+          "value": 0.000133514404296875,
+          "deleted_subject": 39
+        },
+        "max_holm_p": {
+          "value": 0.0012645721435546875,
+          "deleted_subject": 47
+        },
+        "sign_stability": {
+          "full_sign": "negative",
+          "loo_sign_counts": {
+            "positive": 0,
+            "negative": 21,
+            "zero": 0
+          },
+          "all_loo_same_sign": true,
+          "all_loo_match_full_sign": true,
+          "n_loo_match_full_sign": 21,
+          "sign_stable": true
+        },
+        "max_influence": {
+          "deleted_subject": 47,
+          "tied_deleted_subjects": [
+            47
+          ],
+          "abs_point_shift_fraction": 0.009434334596084046,
+          "abs_point_shift_pp": 0.9434334596084046,
+          "signed_point_shift_fraction": 0.009434334596084046,
+          "signed_point_shift_pp": 0.9434334596084046,
+          "loo_point_estimate_fraction": -0.08395569305895396,
+          "loo_point_estimate_pp": -8.395569305895396,
+          "loo_sign_flip_p": 0.0004215240478515625,
+          "loo_holm_p": 0.0012645721435546875
+        },
+        "descriptive_only": true,
+        "bootstrap_unadjusted": true,
+        "holm_m_within_deletion": 3,
+        "n_sign_flip_patterns_per_deletion": 1048576
+      }
+    },
+    "max_influence_subject_per_contrast": {
+      "mean_depth": 47,
+      "lateralized_depth": 39,
+      "three_factor": 47
+    },
+    "max_abs_influence_across_contrasts": {
+      "contrast": "lateralized_depth",
+      "deleted_subject": 39,
+      "tied_deleted_subjects": [
+        39
+      ],
+      "abs_point_shift_fraction": 0.010880332955902308,
+      "abs_point_shift_pp": 1.0880332955902308,
+      "signed_point_shift_fraction": -0.010880332955902308,
+      "signed_point_shift_pp": -1.0880332955902308
+    },
+    "all_contrasts_sign_stable": true,
+    "rows_csv_path": "probes/p0_1b_loo.csv"
+  },
+  "provenance": {
+    "inputs": {
+      "splits_rows_path": "splits/p0_1_rows.json",
+      "splits_rows_sha256": "4135a664ff4134b187d0ec827f9d292b2e28b25c986fed2caea5aa38d1b7d567",
+      "splits_folds_path": "splits/p0_1_folds.json",
+      "splits_folds_sha256": "5017ff7860c13d66fcdb21eca7825e6cd98c8e259ce74f61b451742665de3bcf",
+      "splits_coverage_path": "splits/p0_1_coverage.json",
+      "splits_coverage_sha256": "f5c851a237c7702513a5b0965fc4f8e9c389a58abb6c7499c772178964eba7e5",
+      "predictions_path": "predictions/p0_1_mi_oof.csv",
+      "predictions_sha256": "9e054f439069a35b9718ff442a016adcc8be2336d7594b2a5cc0c1f6c982a770",
+      "split_sha256": "4135a664ff4134b187d0ec827f9d292b2e28b25c986fed2caea5aa38d1b7d567",
+      "rows_manifest_sha256": "4135a664ff4134b187d0ec827f9d292b2e28b25c986fed2caea5aa38d1b7d567",
+      "rows_manifest_sha_method": "file_sha256"
+    },
+    "outputs": {
+      "interactions_csv": {
+        "path": "reports/p0_1b_interactions.csv",
+        "sha256": "8530c0adfb4398e3a81a5daebce09a935ad759ddcebed44dc0515f18de2e7f76"
+      },
+      "subject_interactions_csv": {
+        "path": "probes/p0_1b_subject_interactions.csv",
+        "sha256": "abd9026bc3a35045a8f5459c903fa54f41d765ce2530f5b589696b56bc82393e"
+      },
+      "loo_csv": {
+        "path": "probes/p0_1b_loo.csv",
+        "sha256": "8d6df8f8d47b960a6dc025ccb09a871dc80fecc9c761c56bcd84201f56fd43e7"
+      }
+    },
+    "generated_at": "2026-12-25T21:50:13+08:00",
+    "script": "p0_1b.py",
+    "python_version": "3.12.16",
+    "numpy_version": "1.26.4"
+  },
+  "verification": {
+    "status": "passed",
+    "diagnostics_path": "diagnostics/p0_1b_validation.json",
+    "synthetic_verification": {
+      "status": "passed",
+      "n_checks": 8,
+      "n_passed": 8
+    },
+    "independent_real_reconstruction": {
+      "status": "passed",
+      "n_checks": 6
+    },
+    "readback": {
+      "status": "passed",
+      "csv_rows_checked": 87
+    }
+  },
+  "inference_note": "Two-sided exact paired sign-flip tests treat subjects as exchangeable under the null and assume symmetry of subject-level paired differences. OOF predictions come from cross-fitted subject-grouped folds whose training sets overlap, so folds are not independent replicates. Bootstrap 95% percentile intervals are unadjusted; Holm3 p-values adjust only the three pre-specified full-sample contrasts. LOO deletions are descriptive sensitivity summaries with no additional multiplicity inference. The legacy development split has unresolved recording overlap and one pretraining run; inference is conditional on that single run and does not support causal claims.",
+  "caveats": [
+    "subject exchangeability/sign symmetry assumed by sign-flip p-values",
+    "cross-fitted OOF predictions share training subjects; folds are not independent",
+    "legacy development split has unresolved recording overlap",
+    "inference is conditional on one pretraining run and no causal claims",
+    "bootstrap 95% CIs are unadjusted; Holm3 corrects only the three contrasts",
+    "LOO p/Holm values are descriptive sensitivity summaries with no extra multiplicity inference"
+  ]
+}

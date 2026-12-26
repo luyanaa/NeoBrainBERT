@@ -1,0 +1,54 @@
+{
+  "analysis_status": "exploratory_post_P0_1",
+  "original_results_policy": "immutable; preserve original C=1 results",
+  "split_name": "legacy_s1_dev",
+  "locked_test_evaluated": false,
+  "overlap_status": "unresolved",
+  "pretraining_runs": 1,
+  "arms": ["C5", "R0_seed42", "R0_seed43", "R0_seed44"],
+  "readout_seeds": [42, 43, 44],
+  "P0_1b": {
+    "source": "predictions/p0_1_mi_oof.csv",
+    "aggregation": "per-subject BA within each readout seed, then mean readout seeds, then mean Random initialization seeds",
+    "contrasts": [
+      "mean_depth: G_last_mean - G_mid_mean",
+      "lateralized_depth: G_last_lat - G_mid_lat",
+      "three_factor: lateralized_depth - mean_depth"
+    ],
+    "bootstrap": {"unit": "paired subject", "replicates": 10000, "seed": 20261225, "confidence_level": 0.95},
+    "test": "two-sided exact subject sign-flip",
+    "multiplicity": "Holm across the three exploratory contrasts only",
+    "sensitivity": "leave each of all 21 subjects out; no selective exclusion; repeat all three contrasts"
+  },
+  "representations": {
+    "M-pre": {"depth": 6, "state_tuple_index": 5, "normalization": "pre_final_norm", "intervention": "none"},
+    "M-post": {"depth": 6, "state_tuple_index": 5, "normalization": "tokenwise final RMSNorm from same checkpoint", "intervention": "diagnostic_non_native_intermediate_layer"},
+    "L-pre": {"depth": 12, "state_tuple_index": 11, "normalization": "pre_final_norm", "intervention": "export_before_final_norm"},
+    "L-post": {"depth": 12, "state_tuple_index": 12, "normalization": "native final RMSNorm", "intervention": "none"}
+  },
+  "readouts": {
+    "V0": {"definition": "valid_mean", "dimension": 448},
+    "V1": {"definition": "left - right", "dimension": 448},
+    "V2": {"definition": "concat(left, right)", "dimension": 896},
+    "V3": {"definition": "concat(valid_mean, left - right)", "dimension": 896},
+    "V4": {"definition": "legacy concat(left, right, left - right, midline)", "dimension": 1792},
+    "V5": {"definition": "legacy -> train-only StandardScaler -> train-only PCA448 -> train-only StandardScaler", "dimension": 448},
+    "V6": {"definition": "fixed random electrode partition concat(groupL, groupR, groupL-groupR, groupM)", "dimension": 1792}
+  },
+  "spatial_groups": {"coordinates": "canonical RAS metres", "left": "x < -0.015", "right": "x > 0.015", "midline": "abs(x) <= 0.015", "random_seed": 20261225, "random_group_sizes": "match anatomical cardinalities per montage", "random_selection": "one fixed partition, shared across all arms and representations; no label use or favorable partition selection"},
+  "probe": {
+    "modes": ["fixed_C1", "nested_C"],
+    "outer_folds": "reuse immutable original subject-grouped 5-fold assignments for each readout seed",
+    "inner_folds": 4,
+    "inner_method": "permutation of sorted outer training subjects using default_rng(readout_seed + 1000*(outer_fold+1)); array_split into 4 groups",
+    "inner_choice_reason": "inner3 yielded only 445 training samples in one split and cannot fit PCA448; inner4 minimum observed training samples 535",
+    "C_grid": [0.001, 0.01, 0.1, 1, 10, 100],
+    "selection_metric": "mean of individual held-out inner subjects' balanced accuracies",
+    "tie_break": "smaller C",
+    "scaler_fit": "respective inner or outer training rows only",
+    "PCA_fit": "respective inner or outer training rows only; no outer-held-out information",
+    "classifier": {"penalty": "l2", "solver": "lbfgs", "max_iter": 5000, "tol": 0.0001, "class_weight": null},
+    "readout_selection": "none; report every readout and representation, not an outer-result-selected winner"
+  },
+  "verification": ["original file fingerprints unchanged", "exact subject/trial OOF coverage", "independent subject BA and interaction reconstruction", "small-n exact sign enumeration and Holm boundary checks", "all 21 leave-one-out sensitivity", "native feature cache parity", "tokenwise normalization and norm-before-pool tests", "left/right sign and random partition membership", "inner/outer subject disjointness", "outer-held-out perturbation leaves inner scores and transforms unchanged", "PCA448 feasible fitted sample counts", "saved pipeline OOF probability replay", "all requested branches complete and finite"]
+}

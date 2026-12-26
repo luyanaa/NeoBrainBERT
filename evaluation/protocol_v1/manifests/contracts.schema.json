@@ -1,0 +1,352 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "neobrainbert-evaluation-protocol-v1-contracts",
+  "title": "NeoBrainBERT Evaluation Protocol v1.0 artifact contracts",
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "exposure_cohort_row": {
+      "type": "object",
+      "required": [
+        "cohort_id",
+        "checkpoint_id",
+        "dataset_id",
+        "canonical_subject_id",
+        "recording_uid",
+        "window_uid",
+        "pretraining_draw_count",
+        "role",
+        "native_valid_channel_count",
+        "recording_type",
+        "source_recording_duration_seconds",
+        "quality_stratum",
+        "source_admission_generation",
+        "match_stratum",
+        "mask_sha256",
+        "metadata_sha256",
+        "match_status",
+        "generation_admission_bin"
+      ],
+      "properties": {
+        "cohort_id": {
+          "type": "string"
+        },
+        "checkpoint_id": {
+          "type": "string"
+        },
+        "dataset_id": {
+          "type": "string"
+        },
+        "canonical_subject_id": {
+          "type": "string"
+        },
+        "recording_uid": {
+          "type": "string"
+        },
+        "window_uid": {
+          "type": "string"
+        },
+        "pretraining_draw_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4
+        },
+        "role": {
+          "enum": [
+            "pretraining_seen",
+            "subject_disjoint_heldout",
+            "admitted_unobserved_train"
+          ]
+        },
+        "native_valid_channel_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "recording_type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_recording_duration_seconds": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "exclusiveMinimum": 0
+        },
+        "quality_stratum": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_admission_generation": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Source/shard admission generation, not evaluation checkpoint generation; same governance mapping for heldout"
+        },
+        "match_stratum": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mask_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "metadata_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "match_status": {
+          "enum": [
+            "joint_common_support",
+            "pairwise_common_support",
+            "unmatched",
+            "missing_metadata"
+          ]
+        },
+        "generation_admission_bin": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "floor(source_admission_generation/50); null if provenance absent"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "role": {
+                "const": "pretraining_seen"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "pretraining_draw_count": {
+                "minimum": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "role": {
+                "enum": [
+                  "subject_disjoint_heldout",
+                  "admitted_unobserved_train"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "pretraining_draw_count": {
+                "const": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "split_row": {
+      "type": "object",
+      "required": ["dataset_id", "canonical_subject_id", "recording_uid", "window_uid", "start_sample", "stop_sample", "split", "label", "label_source", "source_sha256", "preprocess_sha256", "overlap_status"],
+      "properties": {
+        "dataset_id": {"type": "string"},
+        "canonical_subject_id": {"type": "string"},
+        "recording_uid": {"type": "string"},
+        "window_uid": {"type": "string"},
+        "start_sample": {"type": "integer", "minimum": 0},
+        "stop_sample": {"type": "integer", "minimum": 1},
+        "split": {"enum": ["train", "dev", "test"]},
+        "label": {"type": ["string", "integer", "null"]},
+        "label_source": {"type": "string"},
+        "source_sha256": {"$ref": "#/$defs/sha256"},
+        "preprocess_sha256": {"$ref": "#/$defs/sha256"},
+        "overlap_status": {"enum": ["ID-Seen", "ID-Unseen", "OOD-Unseen", "OOD-Montage", "unresolved"]}
+      }
+    },
+    "feature_manifest": {
+      "type": "object",
+      "required": ["checkpoint_id", "weights_sha256", "component", "depth", "normalization", "pooling", "mask_policy", "split_sha256", "preprocess_sha256", "intervention", "seed", "dtype", "shape", "row_index_sha256", "feature_sha256"],
+      "properties": {
+        "checkpoint_id": {"type": "string"},
+        "weights_sha256": {"$ref": "#/$defs/sha256"},
+        "component": {"enum": ["student", "teacher_ema", "swap", "random"]},
+        "depth": {"type": "integer", "minimum": 0, "maximum": 12},
+        "normalization": {"enum": ["pre_final_norm", "final_norm", "affine_free_rms", "stem_native"]},
+        "pooling": {"enum": ["valid_mean", "valid_mean_var", "lateralized", "fixed_grid", "tokens"]},
+        "mask_policy": {"type": "string"},
+        "split_sha256": {"$ref": "#/$defs/sha256"},
+        "preprocess_sha256": {"$ref": "#/$defs/sha256"},
+        "intervention": {"type": "string"},
+        "seed": {"type": ["integer", "null"]},
+        "dtype": {"enum": ["float32", "float16", "bfloat16"]},
+        "shape": {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 2},
+        "row_index_sha256": {"$ref": "#/$defs/sha256"},
+        "feature_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "prediction_row": {
+      "type": "object",
+      "required": ["run_id", "checkpoint_id", "dataset_id", "canonical_subject_id", "recording_uid", "window_uid", "split", "label", "class_order", "probabilities", "prediction", "readout_seed", "intervention", "split_sha256"],
+      "properties": {
+        "run_id": {"type": "string"},
+        "checkpoint_id": {"type": "string"},
+        "dataset_id": {"type": "string"},
+        "canonical_subject_id": {"type": "string"},
+        "recording_uid": {"type": "string"},
+        "window_uid": {"type": "string"},
+        "split": {"enum": ["dev", "test"]},
+        "label": {"type": ["integer", "string"]},
+        "class_order": {"type": "array", "minItems": 2},
+        "probabilities": {"type": "array", "minItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 1}},
+        "prediction": {"type": ["integer", "string"]},
+        "readout_seed": {"type": "integer"},
+        "intervention": {"type": "string"},
+        "split_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "metric_record": {
+      "type": "object",
+      "required": ["run_id", "tier", "checkpoint_id", "dataset_id", "split_sha256", "metric", "estimate", "ci95", "n_subjects", "n_recordings", "n_windows", "pretraining_runs", "readout_seeds", "inference_unit", "status"],
+      "properties": {
+        "run_id": {"type": "string"},
+        "tier": {"enum": ["E0", "E1", "E2", "E3", "E4", "E5"]},
+        "checkpoint_id": {"type": "string"},
+        "dataset_id": {"type": "string"},
+        "split_sha256": {"$ref": "#/$defs/sha256"},
+        "exposure_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 4
+        },
+        "generation_admission_bin": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "cohort_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "support": {
+          "enum": [
+            "all_valid",
+            "masked_target",
+            "visible_context"
+          ]
+        },
+        "normalization": {
+          "enum": [
+            "pre_final_norm",
+            "final_norm",
+            "affine_free_rms",
+            "stem_native"
+          ]
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 12
+        },
+        "identity_probe_target": {
+          "enum": [
+            "subject_id",
+            "dataset_id"
+          ]
+        },
+        "priority": {
+          "enum": [
+            "P0-1",
+            "P0-2",
+            "P0-3",
+            "P0-4",
+            "P0-5",
+            "P1-1",
+            "P1-2",
+            "P1-3",
+            "P1-4",
+            "P2"
+          ]
+        },
+        "metric_definition_id": {
+          "type": "string"
+        },
+        "match_status": {
+          "enum": [
+            "joint_common_support",
+            "pairwise_common_support",
+            "unmatched",
+            "missing_metadata"
+          ]
+        },
+        "metric": {"type": "string"},
+        "estimate": {"type": ["number", "null"]},
+        "ci95": {"type": ["array", "null"], "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+        "n_subjects": {"type": "integer", "minimum": 0},
+        "n_recordings": {"type": "integer", "minimum": 0},
+        "n_windows": {"type": "integer", "minimum": 0},
+        "pretraining_runs": {"type": "integer", "minimum": 1},
+        "readout_seeds": {"type": "array", "items": {"type": "integer"}},
+        "inference_unit": {"const": "subject"},
+        "status": {"enum": ["measured", "not_run", "blocked", "not_identifiable"]}
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "not_run",
+                  "blocked",
+                  "not_identifiable"
+                ]
+              }
+            },
+            "required": [
+              "status"
+            ]
+          },
+          "then": {
+            "properties": {
+              "estimate": {
+                "type": "null"
+              },
+              "ci95": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "x-semantic-invariants": [
+    "stop_sample > start_sample; intervals are zero-based half-open at the declared resampled sampling frequency",
+    "canonical subject, source recording and overlapping sample interval may not cross train/dev/test",
+    "split_row window_uid is dataset-qualified and stable; never recycle a campaign-local integer UID as a global identity",
+    "class_order, probabilities and label mapping agree; finite probabilities sum to one within numerical tolerance",
+    "feature row order joins one-to-one to the split row index; weights and preprocessing hashes are immutable",
+    "unresolved overlap status blocks confirmatory OOD claims",
+    "null estimate or ci95 denotes unavailable evidence, not zero performance",
+    "pretraining_runs is one for all T29 trajectory checkpoints; readout seeds do not multiply that number",
+    "exposure_cohort_row draw count is checkpoint-specific; heldout=0 excludes admitted_unobserved_train and requires audited subject/source exclusion",
+    "generation_admission_bin=floor(source_admission_generation/50); absent admission or quality provenance prevents fully matched inference",
+    "exposure groups are sampled without replacement on common metadata strata; 4096 is an upper bound, not a required filled quota",
+    "tc_sigreg, temporal_variance, temporal_ratio and teacher_std must reference distinct fixed formulas and valid support; feature norm is not teacher std",
+    "subject_id/dataset_id are shortcut probe labels only, never task feature inputs; shortcut recognition splits are separately declared",
+    "all unrun metrics have null estimates and intervals; historical user-reported A7 values are not measured C5 results"
+  ]
+}

@@ -174,3 +174,13 @@ python3 scripts/verify_l2_remote.py \
 - 本地正式 L2 保留最新 **1** 份；仅在远端 `ARCHIVE_COMMITTED.json`、下载的 `SHA256SUMS` 与抽检文件均通过后清理更旧且已验收的正式 L2。未验收归档不得自动删除。
 - 已授权清理旧 `l2_verify_test`、`eeg_modelscope` 及 5 个旧测试日志目录；3 份早期配置保留在正式日志目录的 `inactive_configs/`，不混入正式 `conf/`。正式缓存、日志、L0、L1 不在清理范围。
 - [ ] **停机前动作（`2027-01-01 19:30:41 UTC+8` 前）**：确认 `T29_FINAL` 导出完成、最后一份 L2 归档上传并验收，检查 `screen` 无遗留任务；有预算时才启动已选方案 A 的 5M 基线。
+
+## 4. 独立 5M 与 29M 优先调度
+
+- 5M 使用 `conf/eeg_pretraining_5m_musa.yaml` 与 `conf/eeg_stream_5m_frozen.yaml`；编码器 5,376,962 参数，F0/TC-SIGReg、固定验证面板、全局 batch geometry 与 4× 曝光上限保留。
+- `scripts/rcist/freeze_training_cache.py` 从已提交检查点的不可变 snapshot 建立 `/root/autodl-tmp/NeoBERT_data/eeg_pretrain_5m/{corpus,cache,staging}`。仅硬链已入库验证的 payload/manifest；独立 SQLite、campaign、状态与 ledger，无第二个 Producer。硬链会延长对应 inode 生命周期；始终保留 150 GiB 空间底线，不跨盘退化为复制。
+- 5M 的日志、检查点与里程碑分别在 `/root/autodl-tmp/NeoBERT_logs/pretrain_5m`、该目录的 `run/checkpoints`、`/root/autodl-tmp/NeoBERT_archive/l1_5m`（`T5_*` / `T5F_*`），不得复用 29M 路径。
+- `scripts/rcist/priority_supervisor.py` 独占 scheduler lock。接管时用 Linux ptrace 只冻结旧 `growing_supervisor.py` CPU 父进程，避免 screen 的自动 SIGCONT 恢复；不向 accelerate 或 4 个 rank 发信号。需要宿主允许该单进程 ptrace；权限不足时接管失败，不启动 5M、不改系统安全策略。只有 `paused_for_data` 已提交且所有 29M worker 退出后才允许启动 5M。
+- 新的 29M generation 完成时，调度器写入 5M `run/stop_requested.json`；5M 在 optimizer/梯度累积边界集体保存完整检查点，写 `preempted.json` 后退出。调度器确认所有 5M worker 退出才恢复 29M；超时只回收调度器拥有的 5M worker，保留最后已提交检查点，若未退出则禁止恢复 29M。
+- 5M 使用独立代码 runtime；不覆盖运行中 29M 的 trainer。29M 配置指纹、130000 步、7 天等待、Producer 与 `neobert-29m-monitor` 的 `read_only=true` 均不改变。正常停止接管中的调度器会解除旧 CPU supervisor 的冻结；调度器异常退出也不强杀被接管进程。未取得 ptrace 权限时保持旧调度器运行，不启用 5M。
+

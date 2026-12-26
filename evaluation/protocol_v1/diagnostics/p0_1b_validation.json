@@ -1,0 +1,245 @@
+{
+  "status": "passed",
+  "run_id": "p0_1b_interactions",
+  "generated_at": "2026-12-25T21:50:13+08:00",
+  "mode": "full_analysis_and_independent_reconstruction",
+  "split_name": "legacy_s1_dev",
+  "split_sha256": "4135a664ff4134b187d0ec827f9d292b2e28b25c986fed2caea5aa38d1b7d567",
+  "coverage": {
+    "n_oof_rows": 45120,
+    "n_branches": 48,
+    "n_trials": 940,
+    "n_subjects": 21,
+    "n_recordings": 63,
+    "n_contrasts": 3,
+    "n_loo_rows": 63
+  },
+  "input_sha256": {
+    "splits_rows": "4135a664ff4134b187d0ec827f9d292b2e28b25c986fed2caea5aa38d1b7d567",
+    "splits_folds": "5017ff7860c13d66fcdb21eca7825e6cd98c8e259ce74f61b451742665de3bcf",
+    "splits_coverage": "f5c851a237c7702513a5b0965fc4f8e9c389a58abb6c7499c772178964eba7e5",
+    "predictions": "9e054f439069a35b9718ff442a016adcc8be2336d7594b2a5cc0c1f6c982a770"
+  },
+  "synthetic_verify": {
+    "status": "passed",
+    "mode": "synthetic_only_no_real_data",
+    "n_checks": 8,
+    "n_passed": 8,
+    "n_failed": 0,
+    "checks": [
+      {
+        "name": "metrics_independent_parity",
+        "passed": true,
+        "cases_checked": 4,
+        "metric": "balanced_accuracy",
+        "independent_reference": "sklearn.metrics.balanced_accuracy_score",
+        "max_abs_diff": 0.0,
+        "single_class_undefined": true,
+        "reused_probe_metric_parity": true
+      },
+      {
+        "name": "aggregation_order_and_probability_no_pooling",
+        "passed": true,
+        "c5_readout_mean_subject1": 0.5,
+        "random_mean_subject1": 0.1,
+        "g_subject1": 0.4,
+        "per_seed_ba_mean_example": 0.6666666666666666,
+        "pooled_probability_ba_example": 1.0,
+        "probabilities_never_pooled": true
+      },
+      {
+        "name": "sign_flip_zero_effects_nsmall_mixed_allpositive",
+        "passed": true,
+        "zero_effect_p": 1.0,
+        "zero_effect_bootstrap_ci": [
+          0.0,
+          0.0
+        ],
+        "empty_and_single_subject_undefined": true,
+        "small_n_cases": [
+          {
+            "diffs": [
+              0.2,
+              0.3
+            ],
+            "p_value": 0.5
+          },
+          {
+            "diffs": [
+              -0.2,
+              -0.3
+            ],
+            "p_value": 0.5
+          },
+          {
+            "diffs": [
+              0.2,
+              -0.1
+            ],
+            "p_value": 1.0
+          },
+          {
+            "diffs": [
+              0.1,
+              0.2,
+              0.3
+            ],
+            "p_value": 0.25
+          },
+          {
+            "diffs": [
+              -0.1,
+              -0.2,
+              -0.3
+            ],
+            "p_value": 0.25
+          },
+          {
+            "diffs": [
+              1.0,
+              0.0
+            ],
+            "p_value": 1.0
+          },
+          {
+            "diffs": [
+              1.0,
+              -1.0
+            ],
+            "p_value": 1.0
+          }
+        ]
+      },
+      {
+        "name": "exact_small_n_sign_enumeration",
+        "passed": true,
+        "n_range": [
+          2,
+          10
+        ],
+        "cases_checked": 45,
+        "max_abs_diff_vs_naive_and_probe": 0.0,
+        "methods": [
+          "half_split_exact",
+          "full_enumeration_exact",
+          "itertools_naive",
+          "p0_1_probe"
+        ]
+      },
+      {
+        "name": "linear_contrast_identities",
+        "passed": true,
+        "n_subjects": 7,
+        "mean_depth_identity": true,
+        "lateralized_depth_identity": true,
+        "three_factor_difference_identity": true,
+        "three_factor_expanded_identity": true,
+        "random_readout_then_init_mean_verified": true
+      },
+      {
+        "name": "bootstrap_joint_pairs",
+        "passed": true,
+        "n_subjects": 8,
+        "replicates": 10000,
+        "seed": 20261225,
+        "joint_linear_identities_verified": true,
+        "explicit_single_draw_match": true,
+        "p0_1_probe_bootstrap_pair_match": true,
+        "deterministic_repeat": true
+      },
+      {
+        "name": "holm_adjustment",
+        "passed": true,
+        "fixed_cases": 5,
+        "none_slot_handling": true,
+        "random_monotonicity_cases": 20,
+        "production_vs_independent_match": true
+      },
+      {
+        "name": "loo_synthetic_all_deletions",
+        "passed": true,
+        "n_subjects": 4,
+        "n_deletions": 4,
+        "n_rows": 12,
+        "zero_effect_loo_checked": true,
+        "multinomial_no_removal_choice": true
+      }
+    ],
+    "failures": []
+  },
+  "independent_real_reconstruction": {
+    "status": "passed",
+    "checks": [
+      {
+        "name": "independent_subject_seed_balanced_accuracy",
+        "passed": true,
+        "n_metrics": 1008,
+        "max_abs_diff": 0.0,
+        "independent_metric": "sklearn.metrics.balanced_accuracy_score"
+      },
+      {
+        "name": "independent_subject_aggregation_and_contrasts",
+        "passed": true,
+        "max_abs_diff": 2.220446049250313e-16,
+        "aggregation": "readout_mean_then_random_init_mean_then_G_C5_minus_Random"
+      },
+      {
+        "name": "independent_joint_bootstrap_and_contrast_identities",
+        "passed": true,
+        "replicates": 10000,
+        "seed": 20261225,
+        "max_abs_ci_diff": 6.245004513516506e-17,
+        "components_checked": 12,
+        "joint_replicate_identities_verified": true,
+        "unadjusted_confidence_level": 0.95
+      },
+      {
+        "name": "independent_exact_sign_flip_and_holm_full",
+        "passed": true,
+        "n_patterns": 2097152,
+        "max_abs_p_diff": 0.0,
+        "holm_m": 3
+      },
+      {
+        "name": "independent_loo_all_21_deletions",
+        "passed": true,
+        "n_rows": 63,
+        "n_deletions": 21,
+        "n_patterns_per_test": 1048576,
+        "max_abs_point_diff": 5.551115123125783e-17,
+        "max_abs_ci_diff": 7.632783294297951e-17,
+        "max_abs_sign_flip_p_diff": 0.0,
+        "descriptive_only": true
+      },
+      {
+        "name": "loo_summary_ranges_and_sign_stability",
+        "passed": true,
+        "checks": 18,
+        "includes_min_max_points_raw_p_holm": true,
+        "descriptive_loo_no_extra_multiplicity": true
+      }
+    ]
+  },
+  "readback_verification": {
+    "status": "passed",
+    "name": "outputs_readback_and_provenance",
+    "passed": true,
+    "csv_rows_checked": 87,
+    "results_sha256": "60bc43140ffec70a91cedc26f53989ba2df9e76883a04d4768b8ba75df493780",
+    "output_sha256": {
+      "reports/p0_1b_interactions.csv": "8530c0adfb4398e3a81a5daebce09a935ad759ddcebed44dc0515f18de2e7f76",
+      "probes/p0_1b_subject_interactions.csv": "abd9026bc3a35045a8f5459c903fa54f41d765ce2530f5b589696b56bc82393e",
+      "probes/p0_1b_loo.csv": "8d6df8f8d47b960a6dc025ccb09a871dc80fecc9c761c56bcd84201f56fd43e7"
+    },
+    "results_json_strict_reload": true
+  },
+  "output_sha256": {
+    "reports/p0_1b_interactions.csv": "8530c0adfb4398e3a81a5daebce09a935ad759ddcebed44dc0515f18de2e7f76",
+    "probes/p0_1b_subject_interactions.csv": "abd9026bc3a35045a8f5459c903fa54f41d765ce2530f5b589696b56bc82393e",
+    "probes/p0_1b_loo.csv": "8d6df8f8d47b960a6dc025ccb09a871dc80fecc9c761c56bcd84201f56fd43e7",
+    "reports/p0_1b_results.json": "60bc43140ffec70a91cedc26f53989ba2df9e76883a04d4768b8ba75df493780"
+  },
+  "numeric_outputs_finite": true,
+  "json_written_with_allow_nan_false": true,
+  "inference_note": "Two-sided exact paired sign-flip tests treat subjects as exchangeable under the null and assume symmetry of subject-level paired differences. OOF predictions come from cross-fitted subject-grouped folds whose training sets overlap, so folds are not independent replicates. Bootstrap 95% percentile intervals are unadjusted; Holm3 p-values adjust only the three pre-specified full-sample contrasts. LOO deletions are descriptive sensitivity summaries with no additional multiplicity inference. The legacy development split has unresolved recording overlap and one pretraining run; inference is conditional on that single run and does not support causal claims."
+}

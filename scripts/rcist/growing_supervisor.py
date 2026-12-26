@@ -207,8 +207,21 @@ def main(argv: Optional[list[str]] = None) -> int:
         # fresh run; validate the checkpoint and wait for new data to resume.
         pending = marker
     else:
+        resume_argv = list(trainer_argv)
+        latest = output_dir / "latest_checkpoint"
+        if (latest / "COMMITTED").is_file():
+            # No pause marker but a committed checkpoint exists: this is a
+            # crash/kill restart, not a fresh experiment. Without resume the
+            # trainer would silently fork a new chain from step zero and the
+            # crash-restart watchdog would amplify that corruption.
+            resume_argv = trainer_argv + ["--set", "trainer.resume=true"]
+            print(
+                "[supervisor] committed checkpoint present without pause "
+                "marker; first launch resumes after crash",
+                flush=True,
+            )
         before_marker = _marker_identity(marker)
-        rc = _run(trainer_argv)
+        rc = _run(resume_argv)
         marker = _read_json(marker_path)
         identity = _marker_identity(marker)
         if rc != 0 or marker is None or marker.get("state") != "paused_for_data":
@@ -260,7 +273,25 @@ def main(argv: Optional[list[str]] = None) -> int:
         pending = marker
 
 
+def _declare_ptraceable() -> None:
+    """Allow the priority scheduler to ptrace-seize this supervisor.
+
+    yama ptrace_scope=1 otherwise limits ptrace to descendants, and the
+    priority scheduler is a sibling process, not a descendant.  Declaring
+    PR_SET_PTRACER_ANY is confined to this process: it changes no system
+    policy and exposes nothing beyond what the owning user can already do.
+    Failure is non-fatal — adoption then fails closed per spec."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        PR_SET_PTRACER = 0x59616D61
+        libc.prctl(PR_SET_PTRACER, ctypes.c_ulong(-1).value, 0, 0, 0)
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
+    _declare_ptraceable()
     try:
         sys.exit(main())
     except RuntimeError as exc:

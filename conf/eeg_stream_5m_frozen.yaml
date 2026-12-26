@@ -1,0 +1,29 @@
+# Prepared from a verified, committed 29M snapshot by freeze_training_cache.py.
+# No live acquisition and no shared status/database/view/ledger with 29M.
+stream:
+  cache_dir: /root/autodl-tmp/NeoBERT_data/eeg_pretrain_5m/cache
+  staging_dir: /root/autodl-tmp/NeoBERT_data/eeg_pretrain_5m/staging
+  quota_bytes: 751619276800
+  disk_reserve_bytes: 161061273600
+  append_only: true
+  physical_high_watermark: 0.85
+  physical_low_watermark: 0.80
+  install_mode: link
+  verify_hashes: true
+  growing: false
+  recovery:
+    pin_checkpoint_generation: true
+    exact_resume: true
+  watchdog:
+    heartbeat_timeout_seconds: 120
+    no_progress_timeout_seconds: 604800
+    supervisor_max_wait_seconds: 604800
+  eof_policy: freeze_snapshot
+  eof_epochs: 4
+  sampling:
+    mix_unit: valid_tokens
+    new_data_fraction: 1.0
+    historical_fraction: 0.0
+    exposure_aware: true
+    max_window_exposure: 4
+sources: []
