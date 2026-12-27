@@ -36,6 +36,12 @@ from .ema import gather_fp32_master_params
 from . import checkpoint
 from .milestones import MilestoneExporter
 from .streaming import StreamEOF, StreamPausedForData
+from .schedule_revision import (
+    ScheduleRevision,
+    RevisionMomentum,
+    build_revision_scheduler,
+    rebind_scheduler_refs,
+)
 
 __all__ = ["EEGTrainer", "build_trainer", "trainer"]
 
@@ -188,6 +194,7 @@ class EEGTrainer:
         allow_bf16_ema_fallback: bool = False,
         milestone_exporter: Optional[MilestoneExporter] = None,
         stop_request_path: Optional[str] = None,
+        schedule_revision: Optional[Mapping[str, Any]] = None,
     ):
         if max_steps < 1:
             raise ValueError("max_steps must be >= 1")
@@ -250,6 +257,13 @@ class EEGTrainer:
         self.batched_ema_gather = bool(batched_ema_gather)
         self.allow_bf16_ema_fallback = bool(allow_bf16_ema_fallback)
         self._ema_gather_layout_cache: Dict[int, bool] = {}
+        # Training-schedule revision (see neobert.eeg.schedule_revision): when
+        # the run is resumed with a shortened max_steps/decay, the scheduler
+        # and EMA momentum are re-anchored to a continuous cosine so resume
+        # does not silently reinstate the original long trajectory.  Inert
+        # unless a revision config block is supplied.
+        self._schedule_revision_cfg = dict(schedule_revision) if schedule_revision else None
+        self._revision_momentum: Optional[Any] = None
         # Accelerate 1.1 rejects mixed_precision='fp16' on MPS.  Keep the
         # model/optimizer in fp32 and use PyTorch autocast for the forward.
         self.autocast_dtype = autocast_dtype
@@ -451,6 +465,69 @@ class EEGTrainer:
                 "that precision loss is explicitly intended."
             )
         return parameters
+
+    def _apply_schedule_revision(self) -> None:
+        """Re-anchor scheduler + EMA momentum to a continuous cosine.
+
+        Runs once, immediately after ``_load_state`` restores the old
+        long-horizon scheduler state.  Without this the resumed cosine would
+        reinstate the original ``decay_steps`` trajectory (``load_state``
+        overwrites any freshly built shorter scheduler), so the LR would
+        never reach ``final_ratio`` by the revised ``max_steps``.
+        """
+        cfg = self._schedule_revision_cfg
+        if not cfg:
+            return
+        s0 = int(self.global_step)
+        s1 = int(cfg["s1"])
+        peak_lr = float(cfg["peak_lr"])
+        final_ratio = float(cfg.get("final_ratio", 0.1))
+        # Measured encoder LR at the resume instant: read it from the live
+        # optimizer BEFORE rebuilding, since the continuous cosine anchors
+        # here.  Group 0 is the encoder decay group.
+        # Prefer an explicitly pinned lr0 from config (deterministic,
+        # independent of restore-ordering); fall back to the live
+        # optimizer group lr, which round-trips through the checkpoint.
+        lr0 = float(cfg.get("lr0", self.optimizer.param_groups[0]["lr"]))
+        rev = ScheduleRevision(
+            s0=s0, s1=s1, lr0=lr0, peak_lr=peak_lr, final_ratio=final_ratio
+        )
+        new_scheduler = build_revision_scheduler(self.optimizer, rev, start_epoch=s0)
+        rebound = rebind_scheduler_refs(self, new_scheduler)
+
+        # EMA momentum: re-anchor continuous with the same s0/s1.  Capture
+        # the momentum the ORIGINAL schedule would use at s0 so the revision
+        # starts exactly where the trajectory left off.
+        unwrapped = self.accelerator.unwrap_model(self.objective)
+        ema = getattr(unwrapped, "target", None)
+        if ema is not None and hasattr(ema, "momentum_at"):
+            # m0 must come from the ORIGINAL long-horizon progress
+            # (step/orig_total_steps), not the revised max_steps — the
+            # whole point is to anchor where the original trajectory was.
+            orig_total = int(cfg.get("orig_total_steps", self.max_steps))
+            m0 = float(ema.momentum_at(s0, orig_total))
+            final_m = float(getattr(ema, "final_momentum", cfg.get("final_momentum", 0.9999)))
+            self._revision_momentum = RevisionMomentum(rev, m0, final_m)
+            revision_mom = self._revision_momentum
+            # Route every subsequent EMA update through the revised
+            # continuous momentum.  The stock momentum_at(step, total)
+            # would jump because progress=step/total uses the shortened
+            # total; binding the instance method keeps objective/ema
+            # call sites untouched.  Re-applied on every resume, so the
+            # behavior is reproducible across kill/resume cycles.
+            def _revised_momentum_at(step, total_steps=None, _rm=revision_mom):
+                if step is None:
+                    return _rm.m0
+                return _rm.momentum_at(int(step))
+            ema.momentum_at = _revised_momentum_at
+
+        if self.verbose:
+            print(
+                f"[schedule_revision] anchored cosine ({s0}, {lr0:.6e}) -> "
+                f"({s1}, {rev.lr1:.6e}); rebound={sorted(rebound)}; "
+                f"ema_m0={getattr(self._revision_momentum, 'm0', None)}",
+                flush=True,
+            )
 
     def _update_ema(self) -> float:
         unwrapped = self.accelerator.unwrap_model(self.objective)
@@ -1118,6 +1195,12 @@ class EEGTrainer:
         state = None
         if self.resume:
             state = self._load_state(resume_root)
+            if state is not None:
+                # Training-schedule revision: re-anchor the cosine LR
+                # and EMA momentum AFTER load_state has restored the
+                # original long-horizon scheduler state, so the resume
+                # continues on the revised continuous trajectory.
+                self._apply_schedule_revision()
             if state is not None:
                 self._exposure_stop_reason_text = self._exposure_stop_reason(summarize(self._exposure))
                 if streaming and state.get("stream_state"):
@@ -1794,6 +1877,8 @@ def build_trainer(
     )
     if trainer_cfg.get("resume_ignore_fingerprint"):
         kwargs["resume_ignore_fingerprint"] = True
+    if trainer_cfg.get("schedule_revision"):
+        kwargs["schedule_revision"] = _as_dict(trainer_cfg.get("schedule_revision"))
     return EEGTrainer(
         objective,
         masker,
