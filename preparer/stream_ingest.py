@@ -46,6 +46,12 @@ CONSTRAINTS = {"min_channels": 19, "max_channels": 256,
                "min_sfreq": 200.0, "min_record_seconds": 15.0}
 SUBJECT_REGEX = r"(?P<subject>sub-[A-Za-z0-9]+)"
 
+# Non-EEG / trigger channels that name-based picking keeps but the strict coords
+# gate rejects. The auto-probe misses these because MNE types them non-EEG (stim/eog)
+# so the probe's type-based pick drops them before the coords check, while the real
+# ingest's name-based pick (exclude list given) keeps them. Always exclude explicitly.
+ALWAYS_EXCLUDE = ["Trigger", "EKG", "EMG", "ECG", "VEO", "HEO", "EOG", "STI", "STI014"]
+
 
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
@@ -154,9 +160,12 @@ def stream_dataset(ds, read_suffix, sidecar_suffixes, exclude_channels=(),
         if unknown:
             log(f"{ds}: pre-excluding probed unknown electrodes: {unknown}")
             spec["exclude_channels"] = unknown
+    # always merge non-EEG/trigger channels (see ALWAYS_EXCLUDE comment)
+    spec["exclude_channels"] = sorted(set(spec["exclude_channels"]) | set(ALWAYS_EXCLUDE))
+    log(f"{ds}: effective exclude_channels ({len(spec['exclude_channels'])}): {spec['exclude_channels']}")
 
     writer = ShardWriter(
-        root_dir=root, config=PROTOCOL, max_shard_bytes=2 * 1024**3,
+        root_dir=root, config=PROTOCOL, max_shard_bytes=256 * 1024**2,  # 256MB shards: more files -> upload parallelizes (compat proven)
         manifest_format="parquet",
         heldout_datasets=expand_heldout(B.HELDOUT),
         heldout_subject_ids=frozenset(), skip_heldout=True,

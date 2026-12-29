@@ -1,0 +1,182 @@
+[
+ {
+  "name": "CastillosCVEP",
+  "size_gb": 0.64,
+  "nemar": "nm000163",
+  "title": "c-VEP and Burst-VEP dataset from Castillos et al. (2023"
+ },
+ {
+  "name": "Rozado2015",
+  "size_gb": 1.2,
+  "nemar": null,
+  "title": "NO NEMAR MATCH | VIABLE-heavy-cat5: Harvard Dataverse RARs (ids 2531738/2531739 userdata1/2.rar, 30 subj), XDF format 32ch@512Hz; needs unrar + XDF reader (MOABB vendors _xdf.py)"
+ },
+ {
+  "name": "Wairagkar2018",
+  "size_gb": 1.2,
+  "nemar": "nm000141",
+  "title": "Motor execution dataset from Wairagkar et al 2018"
+ },
+ {
+  "name": "GrosseWentrup2009",
+  "size_gb": 1.2,
+  "nemar": null,
+  "title": "GrosseWentrup2009 MPI MI | RESOLVED via NEMAR nm000145 (BIDS: .bdf + CapTrak electrodes.tsv measured coords); driver nemar_grossewentrup.py, canary PASS 2026-12-23 (128ch@500Hz continuous 3117s, coords via file montage); full run in progress. Supersedes Zenodo 1217449 direct plan."
+ },
+ {
+  "name": "Kumar2024",
+  "size_gb": 1.2,
+  "nemar": "nm000177",
+  "title": "Multi-session longitudinal motor imagery EEG dataset (K"
+ },
+ {
+  "name": "Yi2025",
+  "size_gb": 1.2,
+  "nemar": null,
+  "title": "NO NEMAR MATCH | VIABLE-direct: Figshare ndownloader 42320127 FineMI.zip ~14.2GB single zip, raw .cnt 64ch Neuroscan SynAmps2 @1000Hz, 62 EEG after aux drop (M1,M2,HEO,VEO,EKG,EMG); needs zip driver + local_ingest --ext .cnt"
+ },
+ {
+  "name": "BNCI2024_001",
+  "size_gb": 10.9,
+  "nemar": "nm000161",
+  "title": "BNCI 2024-001 Handwritten Character Classification data"
+ },
+ {
+  "name": "BNCI2015_009",
+  "size_gb": 4.91,
+  "nemar": "nm000234",
+  "title": "BNCI 2015-009 AMUSE (Auditory Multi-class Spatial ERP) "
+ },
+ {
+  "name": "Lee2021Mobile_ERP",
+  "size_gb": 1.2,
+  "nemar": null,
+  "title": "NO NEMAR MATCH - nm000125 is task-ssvep@100Hz mobile variant (fails gates); ERP variant needs OSF osf.io/r7s9b direct probe (table: 24subj/32ch/500Hz) | VIABLE-direct VERIFIED 2026-12-23: OSF r7s9b top-level sourcedata/ (hidden by API pagination); sourcedata/sub-XX/ses-YY/eeg/ = 50ch@500Hz BrainVision (SamplingInterval=2000us verified .vhdr); 32 standard 10-20 scalp + 4 EOG + 14 ear-EEG(L/R); ~42."
+ },
+ {
+  "name": "BNCI2015_010",
+  "size_gb": 2.21,
+  "nemar": "nm000194",
+  "title": "BNCI 2015-010 RSVP P300 dataset"
+ },
+ {
+  "name": "BNCI2020_002",
+  "size_gb": 1.2,
+  "nemar": "nm000219",
+  "title": "BNCI 2020-002 Attention Shift (Covert Spatial Attention"
+ },
+ {
+  "name": "Lee2024",
+  "size_gb": 1.2,
+  "nemar": null,
+  "title": "NO NEMAR MATCH | VIABLE-direct-cat5: GitHub jml226/Home-Appliance-Control-Dataset, .mat sig_vec/sig (n_ch x n_samples) + trigger, CONTINUOUS @500Hz, 31ch(LCD)/25ch(AR) uV; needs custom .mat loader (loadmat->RawArray)"
+ },
+ {
+  "name": "Chen2017SingleFlicker",
+  "size_gb": 1.2,
+  "nemar": "nm000122",
+  "title": "Chen2017 \u2013 Single-flicker online SSVEP BCI dataset"
+ },
+ {
+  "name": "Hinss2021",
+  "size_gb": 1.31,
+  "nemar": "nm000343",
+  "title": "Hinss et al. 2021 \u2014 Open multi-session and multi-task E"
+ },
+ {
+  "name": "EPFLP300",
+  "size_gb": 1.2,
+  "nemar": null,
+  "title": "NO NEMAR MATCH | DONE-inert (already ingested via other route)"
+ },
+ {
+  "name": "Weibo2014",
+  "size_gb": 1.7,
+  "nemar": "nm000146",
+  "title": "Motor Imagery dataset from Weibo et al 2014"
+ },
+ {
+  "name": "Sosulski2019",
+  "size_gb": 6.15,
+  "nemar": "nm000266",
+  "title": "Sosulski et al. 2019 \u2014 Online Optimization of Stimulati"
+ },
+ {
+  "name": "Ofner2017",
+  "size_gb": 9.15,
+  "nemar": "nm000173",
+  "title": "Motor Imagery ataset from Ofner et al 2017 | coords RESOLVED 2026-12-23 via 10-05 table extension (NeoBrainBERT bf4f747)"
+ },
+ {
+  "name": "Wang2016",
+  "size_gb": 6.48,
+  "nemar": "nm000126",
+  "title": "Wang2016 \u2013 SSVEP Wang 2016 dataset"
+ },
+ {
+  "name": "MAMEM",
+  "size_gb": 8.0,
+  "nemar": null,
+  "title": "Oikonomou2016 \u2013 SSVEP MAMEM 1 dataset | HOLD-coords: 256ch EGI E1-E256 names, coords_from_names fails on all; needs EGI HydroCel montage policy (like Kaneshiro), cannot fix by exclusion"
+ },
+ {
+  "name": "ERPcore",
+  "size_gb": 14.1,
+  "nemar": "nm000132",
+  "title": "ERP CORE"
+ },
+ {
+  "name": "Dreyer2023A/B/C",
+  "size_gb": 9.47,
+  "nemar": "nm000250",
+  "title": "Dreyer et al. 2023 \u2014 A large EEG database with users' p"
+ },
+ {
+  "name": "Bi2014b",
+  "size_gb": 0.42,
+  "nemar": "nm000215",
+  "title": "P300 dataset BI2014b from a \"Brain Invaders\" experiment"
+ },
+ {
+  "name": "HighGamma",
+  "size_gb": 21.5,
+  "nemar": "nm000172",
+  "title": "High Gamma Dataset (Schirrmeister2017) - NEMAR BIDS .bdf, 14 subj, 128ch@500Hz continuous, standard_1005 + electrodes.tsv (header-verified) | coords RESOLVED 2026-12-23 via 10-05 table extension (NeoBrainBERT bf4f747)"
+ },
+ {
+  "name": "BNCI2025_001",
+  "size_gb": 39.24,
+  "nemar": "nm000162",
+  "title": "BNCI2025_001 - NEMAR nm000162 (manifest verified: 20 bdf self-contained + 20 set/fdt, 39.24GB; detect_ext=.bdf avoids set/fdt companion issue)"
+ },
+ {
+  "name": "Mainsah2025",
+  "size_gb": 44.6,
+  "nemar": "nm000269",
+  "title": "BigP3BCI Study A \u2014 P300 BCI EEG dataset (13 healthy sub"
+ },
+ {
+  "name": "Zhou2020",
+  "size_gb": 94.6,
+  "nemar": null,
+  "title": "NO NEMAR MAPPED - nm000237 exists (101.5GB, 833 bdf) but held as GIANT per user policy (report before giant downloads); direct: Zenodo 18988317 | GIANT-held: nm000237 verified exists 101.5GB; giants policy: only after non-giants exhausted + user report"
+ },
+ {
+  "name": "Lee2019",
+  "size_gb": 209,
+  "nemar": null,
+  "title": "NO NEMAR - GigaDB 100542 direct (209GB GIANT, held per user policy) | GIANT-held: 209GB GigaDB; giants policy applies"
+ },
+ {
+  "name": "Zuo2025",
+  "size_gb": 6.2,
+  "nemar": "nm000230",
+  "title": "Zuo2025 lower-limb MI (knee pain) - NEMAR BIDS .bdf x118, 30ch@500Hz continuous (header-verified); note T3/T4/T5/T6 aliases"
+ },
+ {
+  "name": "SADT_Driving",
+  "size_gb": 19.5,
+  "nemar": "nm000275",
+  "title": "Cao2019 sustained-attention driving - NEMAR BIDS .set x62, 32ch@500Hz continuous ~82h, 10-20 template; correct figshare DOI 6427334"
+ }
+]

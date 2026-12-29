@@ -57,6 +57,57 @@ def download(url, dest, retries=3):
             time.sleep(3)
     raise RuntimeError(f"download failed {url}")
 
+def fetch_manifest(nid):
+    """NEMAR per-file manifest: list of {path,size,bytes_url}."""
+    url = f"https://data.nemar.org/{nid}/latest/manifest.json"
+    req = urllib.request.Request(url, headers=UA)
+    with urllib.request.urlopen(req, timeout=40) as r:
+        return json.loads(r.read().decode())
+
+def _is_raw_entry(f, ext):
+    pl = f["path"].lower(); pt = pl.split("/")
+    return ("derivatives" not in pt and "sourcedata" not in pt and pl.endswith(ext))
+
+# BrainVision recordings are triplets: .vhdr (header) + .eeg (data) + .vmrk (markers).
+# Selective download must fetch ALL companions or the recording is unreadable
+# (chen2017singleflicker nm000122 failed 2026-12-23: only .vhdr fetched -> FileNotFoundError .eeg).
+COMPANION_EXTS = {".vhdr": (".vhdr", ".eeg", ".vmrk"),
+                    # EEGLAB .set often keeps data in an external .fdt next to it
+                    # (erpcore nm000132 failed 2026-12-23: only .set fetched -> FileNotFoundError .fdt).
+                    # Self-contained .set datasets (e.g. MAMEM nm000119) simply have no .fdt entries.
+                    ".set": (".set", ".fdt")}
+
+def _raw_exts(ext):
+    return COMPANION_EXTS.get(ext, (ext,))
+
+def _is_raw_entry_any(f, exts):
+    pl = f["path"].lower(); pt = pl.split("/")
+    return ("derivatives" not in pt and "sourcedata" not in pt
+            and any(pl.endswith(e) for e in exts))
+
+def selective_download(nid, man, ext, mirror_dir, cap=0):
+    """Download ONLY the needed raw files (exclude sourcedata/derivatives) via bytes_url.
+    Bounded by the real raw-data size (no runaway full-package zip). Resume-safe + disk-guarded.
+    cap>0 limits how many files are downloaded (canary)."""
+    picked = [f for f in man if _is_raw_entry_any(f, _raw_exts(ext))]
+    if cap and cap > 0:
+        picked = picked[:cap]
+    total = sum(f.get("size", 0) for f in picked)
+    log(f"selective download: {len(picked)} raw {ext} files, {total/1e9:.2f}GB (bounded; no full zip)")
+    if not picked:
+        log("NO raw files match -> fail"); sys.exit(1)
+    for i, f in enumerate(picked):
+        if B.free_bytes() < B.DISK_RESERVE_BYTES:
+            raise RuntimeError(f"disk guard free {B.free_bytes()/1e9:.1f}GB during selective download")
+        dest = mirror_dir / f["path"]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists() and dest.stat().st_size == f.get("size"):
+            continue  # resume: skip already-complete file
+        download(f["bytes_url"], dest)
+        if (i + 1) % 20 == 0:
+            log(f"  {i+1}/{len(picked)} downloaded, free {B.free_bytes()/1e9:.1f}GB")
+    log(f"selective download complete: {len(picked)} files")
+
 def fix_vhdr_refs(vh: Path):
     txt = vh.read_text(encoding="utf-8", errors="replace")
     d = vh.parent
@@ -117,6 +168,12 @@ def main():
     ap.add_argument("--units", default="uV")
     ap.add_argument("--max-files", type=int, default=0, help="canary: cap number of files")
     ap.add_argument("--no-download", action="store_true")
+    ap.add_argument("--max-zip-gb", type=float, default=10.0,
+                    help="full-zip only if package <= this GB; larger -> selective raw-only download (disk guard)")
+    ap.add_argument("--force-selective", action="store_true",
+                    help="force selective raw-only download (skip full zip)")
+    ap.add_argument("--session-from-stem", action="store_true",
+                    help="derive per-file session id from filename stem (for multi-run files in the same BIDS session)")
     args = ap.parse_args()
 
     DS = args.ds
@@ -126,27 +183,53 @@ def main():
     mirror_dir = B.WORK / "mirrors" / DS
     EXTRACT = B.WORK / "stream_staging" / DS / "extracted"
 
-    # download
+    # download: full-zip for small packages (proven path), selective raw-only for large ones (disk guard)
+    zip_path = None
+    files_src = EXTRACT
     if not args.no_download:
         ver = nemar_latest(args.nemar)
         zip_path = mirror_dir / f"{args.nemar}_{ver}.zip"
-        if not zip_path.exists():
-            download(f"https://data.nemar.org/{args.nemar}/{ver}.zip", zip_path)
+        man = None
+        try:
+            man = fetch_manifest(args.nemar)
+        except Exception as e:
+            log(f"manifest fetch failed ({type(e).__name__} {str(e)[:60]}); fall back to full zip")
+        use_selective = bool(args.force_selective)
+        if man and not use_selective:
+            raw_bytes = sum(f.get("size", 0) for f in man if _is_raw_entry_any(f, _raw_exts(ext)))
+            total_bytes = sum(f.get("size", 0) for f in man)
+            log(f"manifest: package~{total_bytes/1e9:.2f}GB, raw {ext}~{raw_bytes/1e9:.2f}GB (full-zip limit {args.max_zip_gb}GB)")
+            if total_bytes > args.max_zip_gb * 1e9:
+                use_selective = True
+                log(f"package exceeds {args.max_zip_gb}GB -> SELECTIVE raw-only download (bounded {raw_bytes/1e9:.2f}GB)")
+        if use_selective:
+            if man is None:
+                log("ESCALATE: selective download required but manifest unavailable"); sys.exit(2)
+            selective_download(args.nemar, man, ext, mirror_dir, cap=args.max_files)
+            files_src = mirror_dir
+            zip_path = None
+            log(f"selective mode: ingest from {files_src}")
+        else:
+            if not zip_path.exists():
+                download(f"https://data.nemar.org/{args.nemar}/{ver}.zip", zip_path)
     else:
         zips = sorted(mirror_dir.glob("*.zip"))
         zip_path = zips[0]
-    log(f"zip = {zip_path}")
 
     if root.exists():
         shutil.rmtree(root)
-    if EXTRACT.exists():
-        shutil.rmtree(EXTRACT)
-    EXTRACT.mkdir(parents=True)
-    log("extracting ...")
-    with zipfile.ZipFile(zip_path) as z:
-        z.extractall(EXTRACT)
+    if zip_path is not None:
+        if EXTRACT.exists():
+            shutil.rmtree(EXTRACT)
+        EXTRACT.mkdir(parents=True)
+        log(f"zip = {zip_path}")
+        log("extracting ...")
+        with zipfile.ZipFile(zip_path) as z:
+            z.extractall(EXTRACT)
+        files_src = EXTRACT
 
-    files = sorted([p for p in EXTRACT.rglob(f"*{ext}") if "derivatives" not in str(p)])
+    files = sorted([p for p in files_src.rglob(f"*{ext}")
+                    if "derivatives" not in str(p) and "sourcedata" not in str(p)])
     if args.max_files:
         files = files[: args.max_files]
     log(f"found {len(files)} raw {ext} files")
@@ -160,9 +243,25 @@ def main():
         log(f"PROBE {files[0].name}: nch={nch} sfreq={sf}")
         log(f"  ch_names={ch}")
         log(f"  unresolved(coords gate)={unresolved}")
-        # auto-add unresolved to exclude if user didn't specify
-        if unresolved and not exclude:
-            log(f"  NOTE: unresolved channels present; will be rejected by coords gate unless excluded: {unresolved}")
+        # Auto-exclude unresolvable non-template/aux channels (e.g. vEOG/hEOG, CB1/CB2).
+        # Rationale: strict coords gate rejects the WHOLE record if ANY channel is
+        # unresolvable (kojima first run failed 180/180 this way). Dropping the few
+        # unresolvable channels keeps the record's remaining channels - strictly more
+        # data yield, and NOT coordinate fabrication. Logged prominently for audit.
+        # Safeguard: if too many channels are unresolvable, abort + escalate to user.
+        if unresolved:
+            threshold = max(4, int(0.25 * nch))
+            # BUGFIX 2026-12-23: names already declared via --exclude must not
+            # count toward the escalate threshold (Lee2021Mobile_ERP aborted with
+            # exit=2 despite passing all 18 unresolvable names in --exclude).
+            unresolved = [u for u in unresolved if u not in exclude]
+            if len(unresolved) <= threshold:
+                exclude = sorted(set(exclude) | set(unresolved))
+                log(f"  AUTO-EXCLUDE {len(unresolved)} unresolved non-template/aux channel(s) (threshold {threshold}): {unresolved}")
+                log(f"  -> effective exclude_channels={exclude}")
+            else:
+                log(f"  ESCALATE: {len(unresolved)}/{nch} channels unresolvable (>{threshold}) - too non-standard, abort for user review: {unresolved}")
+                sys.exit(2)
     else:
         log("PROBE failed (will rely on ingest errors)")
 
@@ -170,7 +269,7 @@ def main():
     spec = {"name": DS, "dataset_id": DS, "kind": "mne", "subject_regex": SUBJECT_REGEX,
             "split": "by_subject", "reference_type": "unknown", "units": args.units,
             "coords": "montage", "chunk_seconds": 600.0, "exclude_channels": exclude}
-    writer = ShardWriter(root_dir=root, config=PROTOCOL, max_shard_bytes=2 * 1024**3,
+    writer = ShardWriter(root_dir=root, config=PROTOCOL, max_shard_bytes=256 * 1024**2,  # 256MB shards: more files -> upload max_workers can parallelize (compatibility proven via canary_small_shard.py)
                          manifest_format="parquet", heldout_datasets=expand_heldout(B.HELDOUT),
                          heldout_subject_ids=frozenset(), skip_heldout=True)
     report = {"root_dir": str(root), "status": "ok", "sources": [], "errors": [], "counts": {}}
@@ -181,7 +280,10 @@ def main():
                 raise RuntimeError(f"disk guard free {B.free_bytes()/1e9:.1f}GB")
             if ext == ".vhdr":
                 fix_vhdr_refs(f)
+            file_session = (f.relative_to(files_src).with_suffix("").as_posix().replace("/", "-")
+                            if args.session_from_stem else None)
             records = iter_mne_records([str(f)], dataset_id=DS, subject_regex=SUBJECT_REGEX,
+                                       session_id=file_session,
                                        reference_type="unknown", units=args.units, coords=True,
                                        chunk_seconds=600.0, exclude_channels=exclude)
             ingest_records(records, writer, source_name=DS, spec=spec, corpus=corpus,
@@ -222,11 +324,14 @@ def main():
         f"corpus={entry['corpus_gb']:.2f}GB errors={len(errors)}")
     if ok:
         shutil.rmtree(EXTRACT, ignore_errors=True)
-        try:
-            zip_path.unlink()
-        except Exception:
-            pass
-        log("cleaned extracted + zip")
+        if zip_path is not None:
+            try:
+                zip_path.unlink()
+            except Exception:
+                pass
+            log("cleaned extracted + zip")
+        else:
+            log("cleaned extracted (selective mode: mirror raw files kept for resume)")
     sys.exit(0 if ok else 1)
 
 if __name__ == "__main__":

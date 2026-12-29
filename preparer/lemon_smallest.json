@@ -1,0 +1,138 @@
+{
+ ".bidsignore": [
+  "ds000221/.bidsignore",
+  168390
+ ],
+ ".gitattributes": [
+  "ds000221/.datalad/.gitattributes",
+  132
+ ],
+ "config": [
+  "ds000221/.datalad/config",
+  63
+ ],
+ "CHANGES": [
+  "ds000221/CHANGES",
+  229
+ ],
+ "README": [
+  "ds000221/README",
+  9545
+ ],
+ "dataset_description.json": [
+  "ds000221/dataset_description.json",
+  1241
+ ],
+ "bidsvalidatorOutput_long": [
+  "ds000221/derivatives/bidsvalidatorOutput_long",
+  1902880
+ ],
+ "participants.tsv": [
+  "ds000221/participants.tsv",
+  6078
+ ],
+ "sub-X_ses-X-lowres_FLAIR.json": [
+  "ds000221/sub-010001/ses-02/anat/sub-010001_ses-02_acq-lowres_FLAIR.json",
+  254
+ ],
+ "nii.gz": [
+  "ds000221/sub-010139/ses-02/anat/sub-010139_ses-02_acq-mp2rage_defacemask.nii.gz",
+  19054
+ ],
+ "sub-X_ses-X-1_mp2rage.json": [
+  "ds000221/sub-010082/ses-02/anat/sub-010082_ses-02_inv-1_mp2rage.json",
+  248
+ ],
+ "sub-X_ses-X-2_mp2rage.json": [
+  "ds000221/sub-010082/ses-02/anat/sub-010082_ses-02_inv-2_mp2rage.json",
+  248
+ ],
+ "sub-X_ses-X-GEfmap_run-N_magnitude1.json": [
+  "ds000221/sub-010283/ses-01/fmap/sub-010283_ses-01_acq-GEfmap_run-01_magnitude1.json",
+  421
+ ],
+ "sub-X_ses-X-GEfmap_run-N_magnitude2.json": [
+  "ds000221/sub-010283/ses-01/fmap/sub-010283_ses-01_acq-GEfmap_run-01_magnitude2.json",
+  421
+ ],
+ "sub-X_ses-X-GEfmap_run-N_phasediff.json": [
+  "ds000221/sub-010283/ses-01/fmap/sub-010283_ses-01_acq-GEfmap_run-01_phasediff.json",
+  432
+ ],
+ "sub-X_ses-X-SEfmap01_dir-AP_epi.json": [
+  "ds000221/sub-010180/ses-02/fmap/sub-010180_ses-02_acq-SEfmap01_dir-AP_epi.json",
+  527
+ ],
+ "sub-X_ses-X-SEfmap01_dir-PA_epi.json": [
+  "ds000221/sub-010180/ses-02/fmap/sub-010180_ses-02_acq-SEfmap01_dir-PA_epi.json",
+  526
+ ],
+ "sub-X_ses-X-SEfmap02_dir-AP_epi.json": [
+  "ds000221/sub-010133/ses-02/fmap/sub-010133_ses-02_acq-SEfmap02_dir-AP_epi.json",
+  513
+ ],
+ "sub-X_ses-X-SEfmap02_dir-PA_epi.json": [
+  "ds000221/sub-010133/ses-02/fmap/sub-010133_ses-02_acq-SEfmap02_dir-PA_epi.json",
+  512
+ ],
+ "sub-X_ses-X-rest_acq-AP_run-N_bold.json": [
+  "ds000221/sub-010002/ses-01/func/sub-010002_ses-01_task-rest_acq-AP_run-01_bold.json",
+  1743
+ ],
+ "sub-X_ses-X-rest_acq-PA_run-N_bold.json": [
+  "ds000221/sub-010023/ses-02/func/sub-010023_ses-02_task-rest_acq-PA_run-01_bold.json",
+  1742
+ ],
+ "sub-X_ses-X.json": [
+  "ds000221/sub-010002/ses-01/anat/sub-010002_ses-01_T2w.json",
+  250
+ ],
+ "sub-X_ses-X.bval": [
+  "ds000221/sub-010045/ses-01/dwi/sub-010045_ses-01_dwi.bval",
+  200
+ ],
+ "sub-X_ses-X.bvec": [
+  "ds000221/sub-010045/ses-01/dwi/sub-010045_ses-01_dwi.bvec",
+  1272
+ ],
+ "sub-X_ses-X-SEfmapBOLDpost_dir-AP_epi.json": [
+  "ds000221/sub-010002/ses-01/fmap/sub-010002_ses-01_acq-SEfmapBOLDpost_dir-AP_epi.json",
+  496
+ ],
+ "sub-X_ses-X-SEfmapBOLDpost_dir-PA_epi.json": [
+  "ds000221/sub-010002/ses-01/fmap/sub-010002_ses-01_acq-SEfmapBOLDpost_dir-PA_epi.json",
+  495
+ ],
+ "sub-X_ses-X-SEfmapBOLDpre_dir-AP_epi.json": [
+  "ds000221/sub-010002/ses-01/fmap/sub-010002_ses-01_acq-SEfmapBOLDpre_dir-AP_epi.json",
+  496
+ ],
+ "sub-X_ses-X-SEfmapBOLDpre_dir-PA_epi.json": [
+  "ds000221/sub-010002/ses-01/fmap/sub-010002_ses-01_acq-SEfmapBOLDpre_dir-PA_epi.json",
+  495
+ ],
+ "sub-X_ses-X-SEfmapDWI_dir-AP_epi.json": [
+  "ds000221/sub-010002/ses-01/fmap/sub-010002_ses-01_acq-SEfmapDWI_dir-AP_epi.json",
+  468
+ ],
+ "sub-X_ses-X-SEfmapDWI_dir-PA_epi.json": [
+  "ds000221/sub-010002/ses-01/fmap/sub-010002_ses-01_acq-SEfmapDWI_dir-PA_epi.json",
+  467
+ ],
+ "sub-X_ses-X-highres_FLAIR.json": [
+  "ds000221/sub-010005/ses-01/anat/sub-010005_ses-01_acq-highres_FLAIR.json",
+  248
+ ],
+ "sub-X_ses-X-mprage_T1w.json": [
+  "ds000221/sub-010025/ses-02/anat/sub-010025_ses-02_acq-mprage_T1w.json",
+  250
+ ],
+ "sub-X_ses-X-mag_GRE.json": [
+  "ds000221/sub-010036/ses-01/anat/sub-010036_ses-01_acq-mag_GRE.json",
+  393
+ ],
+ "sub-X_ses-X-phase_GRE.json": [
+  "ds000221/sub-010036/ses-01/anat/sub-010036_ses-01_acq-phase_GRE.json",
+  393
+ ]
+}

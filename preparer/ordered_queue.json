@@ -1,0 +1,212 @@
+[
+ {
+  "order": 1,
+  "row": 130,
+  "name": "ValidPain2",
+  "id": "ds008115",
+  "gb": 0.13,
+  "kind": "openneuro",
+  "status": "ineligible",
+  "flag": "CONFIRMED 4ch (Fp1/Fp2/F7/F8) @178Hz < gates(>=19ch,>=200Hz); mirror kept"
+ },
+ {
+  "order": 2,
+  "row": 127,
+  "name": "CLN3/Batten",
+  "id": "ds008896",
+  "gb": 0.3,
+  "kind": "openneuro",
+  "status": "ineligible",
+  "flag": "EPOCHED (51 trials/set) -> skipped per user policy 2026-12-22; mirror kept"
+ },
+ {
+  "order": 3,
+  "row": 102,
+  "name": "Auditory EEG",
+  "id": "auditory-eeg",
+  "gb": 0.79,
+  "kind": "physionet",
+  "status": "ineligible",
+  "flag": "CONFIRMED OpenBCI Ganglion 4ch (T7/F8/Cz/P4) @200Hz <19ch gate; table 64ch claim WRONG; raw is 2min segments"
+ },
+ {
+  "order": 4,
+  "row": 36,
+  "name": "Kaya binary MI",
+  "id": "nm001695",
+  "gb": 1.2,
+  "kind": "nemar",
+  "status": "pending",
+  "flag": "Kaya NEMAR nm001695 VIABLE: BIDS BrainVision continuous, 21ch@200Hz (19 resolvable after A1/A2 ref excl + T3-T6 aliases), uV clear, 6GB/49rec. Needs HTTP ingest path (stream_ingest is S3-only)"
+ },
+ {
+  "order": 5,
+  "row": 77,
+  "name": "TxState Resting",
+  "id": "ANS9Q1",
+  "gb": 1.2,
+  "kind": "dataverse",
+  "status": "deferred",
+  "flag": "user also gets 403 -> DEFERRED per user"
+ },
+ {
+  "order": 6,
+  "row": 26,
+  "name": "BCI IV-1",
+  "id": "002-2014",
+  "gb": 1.37,
+  "kind": "bnci",
+  "status": "queued",
+  "flag": "7subj 59ch@1kHz"
+ },
+ {
+  "order": 7,
+  "row": 43,
+  "name": "BNCI2020_001",
+  "id": "001-2020",
+  "gb": 8.67,
+  "kind": "bnci",
+  "status": "queued",
+  "flag": "45subj"
+ },
+ {
+  "order": 8,
+  "row": 73,
+  "name": "SADT Driving",
+  "id": "14273687",
+  "gb": 18.21,
+  "kind": "figshare",
+  "status": "blocked_source",
+  "flag": "SADT figshare 14273687 dataset.mat 180MB exists but ndownloader returns persistent 202 from this env - download blocked"
+ },
+ {
+  "order": 9,
+  "row": 90,
+  "name": "Kara-One",
+  "id": "karaOne",
+  "gb": 24.0,
+  "kind": "web",
+  "status": "queued",
+  "flag": "14subj 64ch@1kHz"
+ },
+ {
+  "order": 10,
+  "row": 31,
+  "name": "High-Gamma",
+  "id": "robintibor/high-gamma-dataset",
+  "gb": 31.3,
+  "kind": "github",
+  "status": "queued",
+  "flag": "14subj 128ch"
+ },
+ {
+  "order": 11,
+  "row": 88,
+  "name": "ChineseEEG-2",
+  "id": "cf79be5a415c488b9ebbee97e77a2f16",
+  "gb": 56.3,
+  "kind": "scidb",
+  "status": "queued",
+  "flag": "ChineseEEG-2: 12 zips ALL BrainVision EEG (~55.4GB, incl f1/f2/m1/m2). http_zip remote-streaming VALIDATED (no full download). 128ch@1000Hz continuous float32. CRUX: channels E1..E128 numbered -> strict name-coords REJECTS; MUST inject provided CapTrak electrodes.tsv coords as array (real measured, not fabricated). Needs custom multi-zip driver + per-subject coord injection."
+ },
+ {
+  "order": 12,
+  "row": 101,
+  "name": "NMED-T/H",
+  "id": "nmed",
+  "gb": 57.0,
+  "kind": "web",
+  "status": "queued",
+  "flag": "only T/H public"
+ },
+ {
+  "order": 13,
+  "row": 55,
+  "name": "EmoEEG-MC",
+  "id": "ds005540",
+  "gb": 70.4,
+  "kind": "openneuro",
+  "status": "done",
+  "flag": "ds005540 ingested(646rec/17756win)+uploaded to ModelScope (done=30)"
+ },
+ {
+  "order": 14,
+  "row": 45,
+  "name": "Gao 2026",
+  "id": "30227503",
+  "gb": 75.4,
+  "kind": "figshare",
+  "status": "zip_based",
+  "flag": "44 per-subject zips sub-01..44.zip; need extract-and-probe inside"
+ },
+ {
+  "order": 15,
+  "row": 21,
+  "name": "DREAM",
+  "id": "22133105",
+  "gb": 80.0,
+  "kind": "figshare",
+  "status": "registry_only",
+  "flag": "only Datasets/People/DataRecords CSV registry; real data in sub-libraries"
+ },
+ {
+  "order": 16,
+  "row": 42,
+  "name": "Zhou 2020",
+  "id": "18988317",
+  "gb": 94.6,
+  "kind": "zenodo",
+  "status": "zip_based",
+  "flag": "20 per-subject zips S01-S20.zip (~534MB each); MOABB Zhou2020, table 26ch@500Hz"
+ },
+ {
+  "order": 17,
+  "row": 5,
+  "name": "MIPDB",
+  "id": "fcp-indi",
+  "gb": 110.3,
+  "kind": "s3",
+  "status": "complex_format",
+  "flag": "S3 accessible but EGI proprietary .raw+.mat (128ch EGI); phaseC-style parsing needed, not quick win"
+ },
+ {
+  "order": 18,
+  "row": 20,
+  "name": "AHPHY-SLEEP",
+  "id": "R26FH",
+  "gb": 150.0,
+  "kind": "osf",
+  "status": "queued",
+  "flag": "29subj 83ch@1kHz"
+ },
+ {
+  "order": 19,
+  "row": 93,
+  "name": "THINGS-EEG2",
+  "id": "3jk45",
+  "gb": 241.5,
+  "kind": "osf",
+  "status": "queued",
+  "flag": "10subj 64ch@1kHz"
+ },
+ {
+  "order": 20,
+  "row": 41,
+  "name": "Stieger long-term",
+  "id": "13123148",
+  "gb": 377.0,
+  "kind": "figshare",
+  "status": "large_mat",
+  "flag": "REAL data: 598 .mat files (~480MB each, 377GB total); continuous long-term per table; needs .mat probe + huge download"
+ },
+ {
+  "order": 21,
+  "row": 1,
+  "name": "HBN",
+  "id": "ds005505",
+  "gb": 1770.0,
+  "kind": "openneuro",
+  "status": "HELD",
+  "flag": "user-held; 1 release ~160GB option"
+ }
+]

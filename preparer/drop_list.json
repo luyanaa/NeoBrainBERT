@@ -1,0 +1,138 @@
+{
+ "_comment": "Confirmed drops. reason codes: mat_trial=epoched trial-array; low_ch=<19ch; low_sfreq=<200Hz; coords=unresolvable; dup=duplicate; framework=not a dataset; no_eeg=no EEG waveforms",
+ "ValidPain2_ds008115": {
+  "reason": "low_ch+low_sfreq",
+  "detail": "all 180 edf are 4ch(Fp1/Fp2/F7/F8)@178.2Hz; fails >=19ch and >=200Hz",
+  "confirmed": "2026-12-23"
+ },
+ "CLN3_Batten_ds008896": {
+  "reason": "mat_trial",
+  "detail": ".set epoched (56 trials/file) + ICA preprocessed (desc-preproc); not continuous raw",
+  "confirmed": "2026-12-23"
+ },
+ "Upper_Limb_MI": {
+  "reason": "dup",
+  "detail": "same source as DONE ofner_upperlimb (Zenodo 834976 / Ofner2017); not added to queue",
+  "confirmed": "2026-12-23"
+ },
+ "Kaneshiro2015_OCED": {
+  "reason": "low_sfreq",
+  "detail": "NEMAR/BIDS documented 62.5Hz; original Stanford OCED is continuous-raw .mat (see MAT_CANDIDATES.md) sfreq TBC",
+  "confirmed": "2026-12-23"
+ },
+ "BCI_Comp_IV-1": {
+  "reason": "frozen_eval",
+  "detail": "BCI Competition IV dataset 1 = classic frozen-eval benchmark; excluded from pretraining per user",
+  "confirmed": "2026-12-23"
+ },
+ "BCI_IV-2b": {
+  "reason": "frozen_eval",
+  "detail": "BCI Competition IV dataset 2b = frozen-eval benchmark; excluded from pretraining per user",
+  "confirmed": "2026-12-23"
+ },
+ "Weibo_7class": {
+  "reason": "dup",
+  "detail": "cross-queue dup of MOABB Weibo2014 (nm000146); kept in MOABB line only",
+  "confirmed": "2026-12-23"
+ },
+ "ERP_Core": {
+  "reason": "dup",
+  "detail": "cross-queue dup of MOABB ERPcore (nm000132); kept in MOABB line only",
+  "confirmed": "2026-12-23"
+ },
+ "bi2014b_2015": {
+  "reason": "dup",
+  "detail": "cross-queue dup of MOABB Bi2014b (nm000215); kept in MOABB line only",
+  "confirmed": "2026-12-23"
+ },
+ "Auditory_EEG": {
+  "reason": "low_ch",
+  "detail": "physionet auditory-eeg 1.0.0: OpenBCI Ganglion 4ch (T7/F8/Cz/P4) @200Hz, .csv 2-min segments; fails >=19ch",
+  "confirmed": "2026-12-22"
+ },
+ "UCI_EEG_Alcoholism": {
+  "reason": "mat_trial",
+  "detail": "UCI dataset 121 (zip 0.8GB verified): per-subject tar.gz of per-trial files (visual ERP trials); trial-array not continuous raw",
+  "confirmed": "2026-12-22"
+ },
+ "PhysioNet_MI_eegmmidb": {
+  "reason": "low_sfreq",
+  "detail": "EDF header-verified 64ch @160.0Hz (S001R01); fails >=200Hz; removed from both queues",
+  "confirmed": "2026-12-22"
+ },
+ "OpenMIIR": {
+  "reason": "reclassified_viable",
+  "detail": "2026-12-23 reclassified: hyper.ai datasets/5591 provides OpenMIIR via BitTorrent (orion.hyper.ai/tracker/download?torrent=6828, 9 subjects P04-P14, 6.31GB .fif). Specs verified from author's own preprocessing notebook (Subject P04.ipynb Info output): 64 EEG ch + 4 EOG + 1 STIM @ 512.0Hz, standard 10-10 names (Fp1,AF7,AF3,F1...), continuous raw with STIM events -> passes all gates. Downloading via transmission-cli (tmux session 'openmiir'); ingest via local_ingest.py. License note: hyper.ai tags Non-Commercial; authors' GitHub calls it public domain.",
+  "confirmed": "2026-12-23"
+ },
+ "Vianney2026_ds007358": {
+  "reason": "low_sfreq",
+  "detail": "OpenNeuro ds007358: 5/5 sampled subjects' sidecar JSON SamplingFrequency=128.0 (continuous, 50-72ch); fails >=200Hz",
+  "confirmed": "2026-12-22"
+ },
+ "Juvenile_offenders_ds006923": {
+  "reason": "low_sfreq",
+  "detail": "OpenNeuro ds006923: BioSemi 128ch but sidecar SamplingFrequency=128 both acq-epochs (epoched 60s) and desc-preprocessed (continuous, already 1-40Hz filtered); fails >=200Hz",
+  "confirmed": "2026-12-22"
+ },
+ "EEG-ImageNet": {
+  "reason": "mat_trial",
+  "detail": "official repo: 87,850 EEG-image pairs, each sample (62ch, 1000Hz x 0.5s) = epoched trial segments in .pth; trial-array not continuous",
+  "confirmed": "2026-12-22"
+ },
+ "Cho2017": {
+  "reason": "mat_trial",
+  "detail": "GigaDB 100295 s01-S52.mat: MOABB gigadb.py docstring confirms 'not continuous recordings: each class stored as tiled trial blocks'; removed from moabb queue",
+  "confirmed": "2026-12-22"
+ },
+ "Cattan2019_PHMD": {
+  "reason": "low_ch",
+  "detail": "NEMAR nm000341 probe: 16ch (Fp1,Fp2,FC5,Fz,FC6,T7,Cz,T8,P7,P3,Pz,P4,P8,O1,Oz,O2) @512Hz, coords clean, but 16 < 19 min_channels gate -> ingest produced 0 records (DONE FAIL rec=0). Removed from moabb queue.",
+  "confirmed": "2026-12-23"
+ },
+ "Lee2021Mobile_nm000125": {
+  "reason": "low_sfreq+coords",
+  "detail": "NEMAR nm000125 contains ONLY task-ssvep files (85 .set): 73ch @100.0Hz = 32 standard EEG + 14 ear-EEG (L1-L10,R1-R8) + 27 motion sensors (acc/gyro/mag); 41/73 unresolvable -> ESCALATE abort; also 100Hz < 200Hz gate. The ERP variant (user table: OSF osf.io/r7s9b, 24subj/32ch/500Hz) is a DIFFERENT source and needs direct OSF probe. Queue entry Lee2021Mobile_ERP nemar mapping removed.",
+  "confirmed": "2026-12-23"
+ },
+ "Kalunga2016": {
+  "reason": "low_ch",
+  "detail": "NEMAR nm000123 probe: 8ch (Oz,O1,O2,PO3,POz,PO7,PO8,PO4) @256Hz, coords clean, but 8 < 19 min_channels gate -> all 30 records rejected, 0 windows 0 errors. Removed from queue.",
+  "confirmed": "2026-12-23"
+ },
+ "MartinezCagigal2023Pary": {
+  "reason": "low_ch",
+  "detail": "16 EEG ch @256Hz (nm000239 channels.tsv verified; BDF nch=17 incl annotations) < 19 gate",
+  "confirmed": "2026-12-23"
+ },
+ "MartinezCagigal2023Checker": {
+  "reason": "low_ch",
+  "detail": "16 EEG ch (nm000240); ingest ran 383/383 rec, all POLICY_EXCLUDED too_few_channels, 0 windows < 19 gate",
+  "confirmed": "2026-12-23"
+ },
+ "Thielen2021": {
+  "reason": "low_ch",
+  "detail": "8 EEG ch @512Hz (nm000214 channels.tsv: Fpz,T7,O1,POz,Oz,Iz,O2,T8) < 19 gate",
+  "confirmed": "2026-12-23"
+ },
+ "TrianaGuzman2024": {
+  "reason": "low_ch",
+  "detail": "OpenNeuro ds005342, 17ch g.Nautilus @250Hz continuous < 19 gate (MOABB triana_guzman2024.py + ds005342 verified)",
+  "confirmed": "2026-12-23"
+ },
+ "BCIComp2020WalkingERP": {
+  "reason": "low_sfreq+mat_trial",
+  "detail": "OSF pq7vb, 100Hz + 1s epoched trials; fails >=200Hz and continuous-raw gate (MOABB bcicomp2020_walking_erp.py)",
+  "confirmed": "2026-12-23"
+ },
+ "Cattan2019_VR": {
+  "reason": "low_ch",
+  "detail": "Zenodo 2617085 Passive HD Display Music-Listening, 16 EEG ch @512Hz < 19 gate (same record as dropped PHMD)",
+  "confirmed": "2026-12-23"
+ },
+ "BNCI2015_001": {
+  "reason": "low_ch",
+  "detail": "BNCI 001-2015 S{s}{r}.mat, 13 channels (FC3,FCz,FC4,C5,C3,C1,Cz,C2,C4,C6,CP3,CPz,CP4) < 19 gate",
+  "confirmed": "2026-12-23"
+ }
+}

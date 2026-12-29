@@ -1,0 +1,398 @@
+[
+ {
+  "file": "sub-01/ses-03/eeg/sub-01_ses-03_task-innerspeech_eeg.bdf",
+  "n_bads": 3,
+  "bads": [
+   "B13",
+   "C8",
+   "D6"
+  ],
+  "std_min": 73.2,
+  "std_max": 463.1,
+  "max_abs": 19311.9,
+  "dur_s": 969.0
+ },
+ {
+  "file": "sub-02/ses-01/eeg/sub-02_ses-01_task-innerspeech_eeg.bdf",
+  "n_bads": 10,
+  "bads": [
+   "A1",
+   "A2",
+   "A3",
+   "A30",
+   "A31",
+   "B1",
+   "B2",
+   "B20",
+   "C1",
+   "C11"
+  ],
+  "std_min": 108.2,
+  "std_max": 2534.6,
+  "max_abs": 30378.2,
+  "dur_s": 1631.0
+ },
+ {
+  "file": "sub-02/ses-02/eeg/sub-02_ses-02_task-innerspeech_eeg.bdf",
+  "n_bads": 6,
+  "bads": [
+   "A31",
+   "B2",
+   "B27",
+   "C3",
+   "C4",
+   "D10"
+  ],
+  "std_min": 84.0,
+  "std_max": 1074.9,
+  "max_abs": 31439.8,
+  "dur_s": 1653.0
+ },
+ {
+  "file": "sub-02/ses-03/eeg/sub-02_ses-03_task-innerspeech_eeg.bdf",
+  "n_bads": 3,
+  "bads": [
+   "A30",
+   "B15",
+   "B27"
+  ],
+  "std_min": 64.2,
+  "std_max": 1202.8,
+  "max_abs": 31711.4,
+  "dur_s": 1644.0
+ },
+ {
+  "file": "sub-03/ses-01/eeg/sub-03_ses-01_task-innerspeech_eeg.bdf",
+  "n_bads": 2,
+  "bads": [
+   "B32",
+   "C14"
+  ],
+  "std_min": 220.7,
+  "std_max": 2576.4,
+  "max_abs": 13805.0,
+  "dur_s": 1632.0
+ },
+ {
+  "file": "sub-03/ses-02/eeg/sub-03_ses-02_task-innerspeech_eeg.bdf",
+  "n_bads": 1,
+  "bads": [
+   "C8"
+  ],
+  "std_min": 63.3,
+  "std_max": 594.9,
+  "max_abs": 11185.7,
+  "dur_s": 1636.0
+ },
+ {
+  "file": "sub-03/ses-03/eeg/sub-03_ses-03_task-innerspeech_eeg.bdf",
+  "n_bads": 0,
+  "bads": [],
+  "std_min": 50.9,
+  "std_max": 814.9,
+  "max_abs": 10210.8,
+  "dur_s": 960.0
+ },
+ {
+  "file": "sub-04/ses-01/eeg/sub-04_ses-01_task-innerspeech_eeg.bdf",
+  "n_bads": 1,
+  "bads": [
+   "C7"
+  ],
+  "std_min": 124.1,
+  "std_max": 2026.1,
+  "max_abs": 19015.9,
+  "dur_s": 1618.0
+ },
+ {
+  "file": "sub-04/ses-02/eeg/sub-04_ses-02_task-innerspeech_eeg.bdf",
+  "n_bads": 0,
+  "bads": [],
+  "std_min": 111.8,
+  "std_max": 1626.5,
+  "max_abs": 16716.0,
+  "dur_s": 1648.0
+ },
+ {
+  "file": "sub-04/ses-03/eeg/sub-04_ses-03_task-innerspeech_eeg.bdf",
+  "n_bads": 7,
+  "bads": [
+   "B14",
+   "C8",
+   "C9",
+   "C10",
+   "C16",
+   "C25",
+   "D9"
+  ],
+  "std_min": 59.3,
+  "std_max": 625.9,
+  "max_abs": 26872.3,
+  "dur_s": 1638.0
+ },
+ {
+  "file": "sub-05/ses-01/eeg/sub-05_ses-01_task-innerspeech_eeg.bdf",
+  "n_bads": 6,
+  "bads": [
+   "A11",
+   "A13",
+   "B8",
+   "C8",
+   "C29",
+   "C31"
+  ],
+  "std_min": 85.3,
+  "std_max": 1652.1,
+  "max_abs": 18106.0,
+  "dur_s": 1623.0
+ },
+ {
+  "file": "sub-05/ses-02/eeg/sub-05_ses-02_task-innerspeech_eeg.bdf",
+  "n_bads": 5,
+  "bads": [
+   "A13",
+   "A31",
+   "C29",
+   "C31",
+   "C32"
+  ],
+  "std_min": 54.0,
+  "std_max": 1558.0,
+  "max_abs": 27405.7,
+  "dur_s": 1612.0
+ },
+ {
+  "file": "sub-05/ses-03/eeg/sub-05_ses-03_task-innerspeech_eeg.bdf",
+  "n_bads": 2,
+  "bads": [
+   "C29",
+   "C32"
+  ],
+  "std_min": 72.3,
+  "std_max": 745.8,
+  "max_abs": 31719.7,
+  "dur_s": 1655.0
+ },
+ {
+  "file": "sub-06/ses-01/eeg/sub-06_ses-01_task-innerspeech_eeg.bdf",
+  "n_bads": 3,
+  "bads": [
+   "A9",
+   "A25",
+   "C6"
+  ],
+  "std_min": 134.9,
+  "std_max": 1280.4,
+  "max_abs": 12611.1,
+  "dur_s": 1609.0
+ },
+ {
+  "file": "sub-06/ses-02/eeg/sub-06_ses-02_task-innerspeech_eeg.bdf",
+  "n_bads": 1,
+  "bads": [
+   "C17"
+  ],
+  "std_min": 150.4,
+  "std_max": 965.7,
+  "max_abs": 12637.2,
+  "dur_s": 1632.0
+ },
+ {
+  "file": "sub-06/ses-03/eeg/sub-06_ses-03_task-innerspeech_eeg.bdf",
+  "n_bads": 3,
+  "bads": [
+   "A25",
+   "A28",
+   "C21"
+  ],
+  "std_min": 90.8,
+  "std_max": 901.6,
+  "max_abs": 11762.6,
+  "dur_s": 1196.0
+ },
+ {
+  "file": "sub-07/ses-01/eeg/sub-07_ses-01_task-innerspeech_eeg.bdf",
+  "n_bads": 6,
+  "bads": [
+   "B10",
+   "B13",
+   "C5",
+   "C11",
+   "D23",
+   "D24"
+  ],
+  "std_min": 125.7,
+  "std_max": 938.5,
+  "max_abs": 14021.1,
+  "dur_s": 1615.0
+ },
+ {
+  "file": "sub-07/ses-02/eeg/sub-07_ses-02_task-innerspeech_eeg.bdf",
+  "n_bads": 6,
+  "bads": [
+   "A16",
+   "B27",
+   "B28",
+   "B29",
+   "D23",
+   "D24"
+  ],
+  "std_min": 65.4,
+  "std_max": 980.9,
+  "max_abs": 13024.1,
+  "dur_s": 1607.0
+ },
+ {
+  "file": "sub-07/ses-03/eeg/sub-07_ses-03_task-innerspeech_eeg.bdf",
+  "n_bads": 5,
+  "bads": [
+   "A12",
+   "A16",
+   "C1",
+   "C12",
+   "D31"
+  ],
+  "std_min": 40.8,
+  "std_max": 902.0,
+  "max_abs": 14650.6,
+  "dur_s": 1655.0
+ },
+ {
+  "file": "sub-08/ses-01/eeg/sub-08_ses-01_task-innerspeech_eeg.bdf",
+  "n_bads": 5,
+  "bads": [
+   "A27",
+   "D5",
+   "D22",
+   "D31",
+   "D32"
+  ],
+  "std_min": 124.6,
+  "std_max": 2616.2,
+  "max_abs": 23192.4,
+  "dur_s": 1619.0
+ },
+ {
+  "file": "sub-08/ses-02/eeg/sub-08_ses-02_task-innerspeech_eeg.bdf",
+  "n_bads": 1,
+  "bads": [
+   "C13"
+  ],
+  "std_min": 76.1,
+  "std_max": 1487.3,
+  "max_abs": 27169.7,
+  "dur_s": 1651.0
+ },
+ {
+  "file": "sub-08/ses-03/eeg/sub-08_ses-03_task-innerspeech_eeg.bdf",
+  "n_bads": 6,
+  "bads": [
+   "A23",
+   "A24",
+   "A25",
+   "A26",
+   "A27",
+   "B13"
+  ],
+  "std_min": 35.9,
+  "std_max": 544.8,
+  "max_abs": 22672.4,
+  "dur_s": 960.0
+ },
+ {
+  "file": "sub-09/ses-01/eeg/sub-09_ses-01_task-innerspeech_eeg.bdf",
+  "n_bads": 13,
+  "bads": [
+   "A1",
+   "A2",
+   "A3",
+   "B1",
+   "B20",
+   "C1",
+   "C2",
+   "C19",
+   "C23",
+   "C24",
+   "C29",
+   "D1",
+   "D13"
+  ],
+  "std_min": 113.6,
+  "std_max": 1039.7,
+  "max_abs": 13820.7,
+  "dur_s": 1625.0
+ },
+ {
+  "file": "sub-09/ses-02/eeg/sub-09_ses-02_task-innerspeech_eeg.bdf",
+  "n_bads": 9,
+  "bads": [
+   "A1",
+   "A2",
+   "A3",
+   "B1",
+   "B20",
+   "C1",
+   "C2",
+   "D1",
+   "D15"
+  ],
+  "std_min": 31.5,
+  "std_max": 589.4,
+  "max_abs": 12863.4,
+  "dur_s": 1597.0
+ },
+ {
+  "file": "sub-09/ses-03/eeg/sub-09_ses-03_task-innerspeech_eeg.bdf",
+  "n_bads": 8,
+  "bads": [
+   "A1",
+   "A2",
+   "A3",
+   "B1",
+   "B20",
+   "C1",
+   "C2",
+   "D1"
+  ],
+  "std_min": 36.2,
+  "std_max": 884.4,
+  "max_abs": 13251.1,
+  "dur_s": 1619.0
+ },
+ {
+  "file": "sub-10/ses-01/eeg/sub-10_ses-01_task-innerspeech_eeg.bdf",
+  "n_bads": 3,
+  "bads": [
+   "B31",
+   "C3",
+   "D23"
+  ],
+  "std_min": 117.2,
+  "std_max": 2399.7,
+  "max_abs": 38051.9,
+  "dur_s": 1601.0
+ },
+ {
+  "file": "sub-10/ses-02/eeg/sub-10_ses-02_task-innerspeech_eeg.bdf",
+  "n_bads": 1,
+  "bads": [
+   "C9"
+  ],
+  "std_min": 162.1,
+  "std_max": 2007.5,
+  "max_abs": 54738.7,
+  "dur_s": 1617.0
+ },
+ {
+  "file": "sub-10/ses-03/eeg/sub-10_ses-03_task-innerspeech_eeg.bdf",
+  "n_bads": 2,
+  "bads": [
+   "C14",
+   "C15"
+  ],
+  "std_min": 62.6,
+  "std_max": 1130.5,
+  "max_abs": 54639.2,
+  "dur_s": 1602.0
+ }
+]

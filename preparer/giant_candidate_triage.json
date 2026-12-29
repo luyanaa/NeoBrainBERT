@@ -1,0 +1,463 @@
+{
+ "generated_at": "2026-12-23T04:10:18Z",
+ "title": "Giant Held / original-list shortlist (A/B/H only)",
+ "planning_only": true,
+ "auto_start": false,
+ "active_queue_files_modified": false,
+ "scope": "仅保留 A、B、H 候选。C、X、Q 及已完成参考项按用户最新口径不再列入本清单；原始 done/drop/status 文件不修改。范围仍为原 Scalp+MOABB 列表中的大型、held 和去重候选。",
+ "grade_definitions": {
+  "A": "源和门禁证据基本充分，可作为手动候选；仍需资源决策及所述驱动加固，绝不自动启动",
+  "B": "有潜在收益，但必须先完成源/格式/连续性/坐标/读取器/去重探测",
+  "H": "用户、作者或 partial 状态明确要求不动"
+ },
+ "candidates": [
+  {
+   "id": "hbn",
+   "name": "HBN R1–R11（首选 ds005510）",
+   "line": "Scalp",
+   "grade": "A",
+   "size": "全集 1768.16GB；首选 97.49GB",
+   "source": "OpenNeuro ds005505–ds005515",
+   "evidence": "本轮只读 S3 census 逐 release 核实；ds005510 有 1227 个 .set；旧驱动 2 文件 canary=2rec/14win/0err，EGI-129→HydroCel→CAR→spline 61ch。",
+   "next_step": "仅手动排队。启动前把 hbn_stream.py 改为 256MB 分片、禁止重跑时删除已有 corpus，并先做新 canary；之后才逐 release 评估。",
+   "note": "最新用户决定：只整理，不启动，不设自动链。",
+   "auto_start": false
+  },
+  {
+   "id": "ma2020",
+   "name": "Ma2020",
+   "line": "MOABB",
+   "grade": "A",
+   "size": "实测 57.77GB（旧表 29.8GB）",
+   "source": "NEMAR nm000167；Harvard DVN/RBN3XG",
+   "evidence": "moabb_probe2: continuous_raw、62ch@1000Hz、gate=PASS；moabb_probe3: 60/62 名称可解析，仅 CB1/CB2 失败；375 .cnt + 375 .bdf。",
+   "next_step": "选择 .cnt 或 .bdf 单一原料，排除 CB1/CB2，改流式/选择性下载，避免旧方案约 114GB 峰值；具备资源后手动 canary。",
+   "note": "早前不是门禁失败，而是磁盘峰值受阻。",
+   "auto_start": false
+  },
+  {
+   "id": "zhou2020",
+   "name": "Zhou2020 / ZJU",
+   "line": "Cross",
+   "grade": "A",
+   "size": "NEMAR 实测 raw 18.7GB（833 BDF）；Zenodo 实测 17.61GB/20 zip",
+   "source": "NEMAR nm000237 或 Zenodo 18988317",
+   "evidence": "两个源均有记录，nm000237 已验证存在；non-MOABB 与 MOABB 是重复候选。",
+   "next_step": "Read-only header gate PASSED; manual launch only after resource/dedup/hold decisions (see probe_evidence).",
+   "note": "",
+   "auto_start": false,
+   "promoted_from": "B",
+   "probe_evidence": "NEMAR nm000237 v1.1.0: 833 BDF/18.7GB; Range head 46ch@500Hz, 198s, uV, continuous; 41 std 10-10 + hEOG/vEOG/M1/M2/Annotations (exclude aux). Zenodo 18988317 17.61GB/20 zips = duplicate source."
+  },
+  {
+   "id": "openbmi_lee2019",
+   "name": "OpenBMI = Lee2019 MI/SSVEP/ERP",
+   "line": "Cross",
+   "grade": "B",
+   "size": "209GB",
+   "source": "GigaDB 100542 / Wasabi S3",
+   "evidence": "源 range 206 已验证；54 人、62ch@1kHz；MOABB 三个 paradigm 条目共享同一队列。",
+   "next_step": "合并为一个 canonical dataset；先探测连续性/坐标，并按 (dataset,subject,session) 解决跨 paradigm 受试者重叠与 split。",
+   "note": "",
+   "auto_start": false,
+   "probe_evidence": "Wasabi S3 census 227.16GB/433 .mat; raw format/continuity/coords not probed."
+  },
+  {
+   "id": "cross_env",
+   "name": "Cross-Environment MI",
+   "line": "Scalp",
+   "grade": "A",
+   "size": "S3 实测 154.15GB",
+   "source": "OpenNeuro ds007221",
+   "evidence": "84 人、64–69ch@1kHz、1265 recordings/135h；大小口径不一；曾为保护 milestone 被单独 HOLD。",
+   "next_step": "Read-only header gate PASSED; manual launch only after resource/dedup/hold decisions (see probe_evidence).",
+   "note": "",
+   "auto_start": false,
+   "promoted_from": "B",
+   "probe_evidence": "Fresh OpenNeuro S3 census 154.15GB, 1265 .vhdr/.eeg/.vmrk; .vhdr head 64ch@1000Hz BINARY. Old milestone HOLD still needs explicit user lift."
+  },
+  {
+   "id": "ahphy",
+   "name": "ANPHY/AHPHY-SLEEP",
+   "line": "Scalp",
+   "grade": "B",
+   "size": "150GB",
+   "source": "OSF R26FH",
+   "evidence": "原列表：29 人、83ch hdEEG@1kHz、约 8h/人；2026-12-24 重探 OSF 可列出 29 个 EPCTL*.zip，但尚无原料门禁证据。",
+   "next_step": "恢复 B：先只读探测 EPCTL*.zip 内部格式、83ch@1kHz 连续性及坐标，再评估驱动；未探测前不下载。",
+   "note": "",
+   "auto_start": false,
+   "probe_evidence": "2026-12-24 OSF re-probe: R26FH API 200, public=true, 34 files/88,731,297,729B; 29 EPCTL*.zip=88,731,241,567B; Readme.txt and EPCTL01-2025.zip range HTTP 206 (zip magic PK). Hold lifted H->B (logs/osf_hold_probe_20261224.json)."
+  },
+  {
+   "id": "chineseeeg",
+   "name": "ChineseEEG",
+   "line": "Scalp",
+   "grade": "A",
+   "size": "S3 实测 748.1GB 总 / 438.09GB raw .eeg",
+   "source": "OpenNeuro ds004952",
+   "evidence": "10 人、128ch@1kHz；大小差异大，旧 wave-2 曾因磁盘 HOLD，尚无本轮 fresh census。",
+   "next_step": "Read-only header gate PASSED; manual launch only after resource/dedup/hold decisions (see probe_evidence).",
+   "note": "",
+   "auto_start": false,
+   "promoted_from": "B",
+   "probe_evidence": "Fresh OpenNeuro S3 census 748.1GB total / 438.09GB raw .eeg, 1196 vhdr triplets + 248 .rar; .vhdr head 128ch@1000Hz. Size differs from 697/222.4GB estimates."
+  },
+  {
+   "id": "things2",
+   "name": "THINGS-EEG2",
+   "line": "Scalp",
+   "grade": "B",
+   "size": "241.5GB",
+   "source": "OSF 3jk45",
+   "evidence": "10 人、64ch@1kHz、RSVP；2026-12-24 重探 OSF 8 个 public child nodes，Raw EEG 提供 10 个 sub-*.zip；连续 raw 与 trial/epoched 结构未验证。",
+   "next_step": "恢复 B：只读探测 Raw EEG 的 10 个 sub-*.zip 内部格式、连续性、64ch@1kHz 坐标；未验证前不下载。",
+   "note": "",
+   "auto_start": false,
+   "probe_evidence": "2026-12-24 OSF re-probe: 3jk45 API 200, public=true; 8 public child nodes; crxs4 Raw EEG data osfstorage empty, figshare/googledrive each 10 sub-01..10.zip; sample z3xya/b69u8 range HTTP 206 zip magic PK; resting 10 zips 10,422,443,462B, preprocessed 20 zips 51,083,570,811B. Hold lifted H->B (logs/osf_hold_probe_20261224.json)."
+  },
+  {
+   "id": "nmed",
+   "name": "NMED-T / NMED-H",
+   "line": "Scalp",
+   "grade": "B",
+   "size": "57GB",
+   "source": "Stanford SDR jn859kj8079；OSF g23fh",
+   "evidence": "仅 T(20人/128ch) 与 H(48人/125ch) 公开，目录称 500Hz；Stanford 直接文件 URL曾 404，PURL 页 200。",
+   "next_step": "仅走 Stanford SDR PURL jn859kj8079（39.71GB/52 .mat）：探测 .mat 格式/采样率/连续性与坐标；OSF g23fh API 404，不再投入时间。",
+   "note": "",
+   "auto_start": false,
+   "probe_evidence": "PURL jn859kj8079 = 39.71GB/52 .mat (NMED-T only); raw .mat format/sfreq not probed. 2026-12-24 re-probe: OSF g23fh node/files/registrations API all HTTP 404 (web only generic SPA shell); g23fh stays H, no further time."
+  },
+  {
+   "id": "mipdb",
+   "name": "MIPDB",
+   "line": "Scalp",
+   "grade": "B",
+   "size": "实测 S3 855.5GB（原表 110.3GB）",
+   "source": "fcp-indi S3",
+   "evidence": "census: 14504 files/855.5GB，含 131.97GB .raw、91.96GB .mat 及大量其他模态；EGI 专有格式。",
+   "next_step": "先建可验证的 EGI .raw/.mat reader 和坐标方案，只下载单被试样本；在读取器 canary 前不列为可执行。",
+   "note": "",
+   "auto_start": false,
+   "probe_evidence": "Reuse census 855.5GB/14504 files; EGI .raw/.mat reader missing."
+  },
+  {
+   "id": "stieger",
+   "name": "Stieger2021 long-term",
+   "line": "Scalp/MOABB",
+   "grade": "B",
+   "size": "377GB",
+   "source": "Figshare 13123148",
+   "evidence": "598 个 .mat，约 480MB/个；目录称连续 long-term、62 人、60ch@1kHz，但尚无本地 parser 证据。",
+   "next_step": "单文件 .mat 结构 probe→建 continuous reader→canary；确认真连续后才升 A。",
+   "note": "",
+   "auto_start": false,
+   "probe_evidence": "Figshare 376.89GB/598 .mat; .mat structure/reader not probed."
+  },
+  {
+   "id": "gao2026",
+   "name": "Gao2026",
+   "line": "Scalp/MOABB",
+   "grade": "B",
+   "size": "75.4GB",
+   "source": "Figshare 30227503",
+   "evidence": "44 个 per-subject zip；原表写 22 人、32ch@1kHz，zip 命名却到 44，存在口径冲突。",
+   "next_step": "选择性解压最小 zip，核实被试数、连续性、32ch 坐标和采样率。",
+   "note": "",
+   "auto_start": false,
+   "probe_evidence": "Figshare 12.04GB/22 zip (vs table 75.4GB); zip interior not probed."
+  },
+  {
+   "id": "yang2025",
+   "name": "Yang2025",
+   "line": "MOABB",
+   "grade": "B",
+   "size": "实测 zip 65.63GB",
+   "source": "Figshare 22671172",
+   "evidence": "zip 内 372 .bdf + 498 .mat + 代码/文档，kind=mixed_raw；原列表称 59ch@1kHz、7.5s trials。",
+   "next_step": "只探测 .bdf 子集，判断连续 raw 还是 epoched，并验证坐标；不要把 mixed zip 整包下载。",
+   "note": "",
+   "auto_start": false,
+   "probe_evidence": "Figshare 65.63GB single mixed zip; .bdf subset not probed."
+  },
+  {
+   "id": "jeong2020",
+   "name": "Jeong2020",
+   "line": "MOABB",
+   "grade": "B",
+   "size": "表 326GB，实测大小未知",
+   "source": "Zenodo 19021436",
+   "evidence": "原列表：25 人、60ch、2500Hz（MOABB 重采样 1kHz）、11 类 MI；上次 Zenodo probe 仅超时。",
+   "next_step": "重试只读 metadata/file list，核实真实字节和原料格式，再做连续性/坐标 probe。",
+   "note": "",
+   "auto_start": false,
+   "probe_evidence": "Zenodo 48.51GB/5 files (vs table 326GB); format not probed."
+  },
+  {
+   "id": "rewardpos",
+   "name": "Reward Positivity flavors",
+   "line": "Scalp",
+   "grade": "A",
+   "size": "S3 实测 46.96GB",
+   "source": "OpenNeuro ds008730",
+   "evidence": "原列表 H.1/H.9 条目，104 人、CC0；未进入早前 74 行 direct 子表，也没有本地 corpus/done。",
+   "next_step": "Read-only header gate PASSED; manual launch only after resource/dedup/hold decisions (see probe_evidence).",
+   "note": "",
+   "auto_start": false,
+   "promoted_from": "B",
+   "probe_evidence": "Fresh OpenNeuro S3 census 46.96GB, 311 vhdr triplets; .vhdr head 137ch@1000Hz = EGI E1-E128 + VREF + 8 aux. MUST use egi_to_1010.py -> 61ch before ingest (137ch overflows B3 pad=128)."
+  },
+  {
+   "id": "behaviomed_related",
+   "name": "BehavioMed 同批其他 release",
+   "line": "Scalp",
+   "grade": "A",
+   "size": "S3 实测 5 releases 合计 537.67GB",
+   "source": "OpenNeuro ds005286/005289/005291/005292/005293",
+   "evidence": "原列表 H.1 将它们列为 ds005280 同批 ANT/BioSemi/BrainProducts 多设备 release，各 29–142 人。",
+   "next_step": "Read-only header gate PASSED; manual launch only after resource/dedup/hold decisions (see probe_evidence).",
+   "note": "",
+   "auto_start": false,
+   "promoted_from": "B",
+   "probe_evidence": "Fresh OpenNeuro S3 census 5 releases = 537.67GB (ds005286 20.78 / 289 23.74 / 291 46.1 / 292 124.6 / 293 322.45); headers 32/64/32/65(BDF)/63ch @1000-1024Hz. Need subject-level dedup vs DONE ds005280."
+  },
+  {
+   "id": "liu2022",
+   "name": "Liu2022EldBETA",
+   "line": "MOABB",
+   "grade": "B",
+   "size": "实测 18.63GB/101 tar.gz（旧表 34.8GB）",
+   "source": "Figshare 18032669",
+   "evidence": "原列表称 100 人、64ch@1kHz、7 sessions；zipgroup 仅完成文件列表，未探测内部原料。",
+   "next_step": "选最小 tar.gz 探测内部格式、连续性、坐标和采样率；非巨型，但属于未清理的旧候选。",
+   "note": "",
+   "auto_start": false,
+   "probe_evidence": "Figshare 18.63GB/101 tar.gz; interior not probed."
+  },
+  {
+   "id": "guttmann_p300",
+   "name": "GuttmannFlury2025_P300",
+   "line": "MOABB",
+   "grade": "B",
+   "size": "实测 28.36GB",
+   "source": "Zenodo 18978288",
+   "evidence": "zipgroup kind=continuous_raw；31 个 zip；通道数版本有 66 vs 62 争议；此前 deferred。",
+   "next_step": "核实版本与坐标/采样率，建设选择性 zip driver；与已 DONE 的 MI 条目保持受试者级去重。",
+   "note": "",
+   "auto_start": false,
+   "probe_evidence": "Zenodo 28.36GB/31 zip; interior not probed."
+  },
+  {
+   "id": "guttmann_ssvep",
+   "name": "GuttmannFlury2025_SSVEP",
+   "line": "MOABB",
+   "grade": "B",
+   "size": "大小待核实",
+   "source": "Zenodo 18971758",
+   "evidence": "此前 deferred；通道数版本争议，尚无充分门禁证据。",
+   "next_step": "先 metadata/最小包 probe，再决定是否进入手动队列。",
+   "note": "",
+   "auto_start": false,
+   "probe_evidence": "Zenodo 27.47GB/31 zip; interior not probed."
+  },
+  {
+   "id": "bnci2020_001",
+   "name": "BNCI2020_001",
+   "line": "MOABB",
+   "grade": "B",
+   "size": "8.67GB",
+   "source": "bnci-horizon-2020 001-2020",
+   "evidence": "gel 58EEG+6EOG、water 32EEG+6EOG、dry 11EEG；.mat signal 连续，256Hz，colin27_1005；dry 组不满足 19ch。",
+   "next_step": "建 .mat continuous reader；只入 gel+water，排除 dry 和 EOG；canary 后才升 A。",
+   "note": "",
+   "auto_start": false,
+   "probe_evidence": ".mat continuous reader not built (MAT_CANDIDATES.md:21)."
+  },
+  {
+   "id": "zuco2",
+   "name": "ZuCo 2.0",
+   "line": "Scalp",
+   "grade": "B",
+   "size": "raw EEG 約 20.95GB",
+   "source": "OSF 2urht",
+   "evidence": "MAT_CANDIDATES 已记录 18 人、raw 20.95GB；与 ZuCo 1.0 是不同数据集，不能混淆；2026-12-24 重探 OSF 两个任务 Raw data 均有 18 名被试。",
+   "next_step": "恢复 B：只读探测 raw EEG .mat 结构、连续性及 128ch@500Hz EGI 坐标（可与 ZuCo 1.0 EGI 管线同源评估）；未验证前不下载。",
+   "note": "",
+   "auto_start": false,
+   "probe_evidence": "2026-12-24 OSF re-probe: 2urht API 200, public=true; task1-NR and task2-TSR Raw data each 18 subject folders; YAC task1=7 _EEG.mat + 7 _ET.mat (EEG 52.6-126.2MB); YAC_NR5_EEG.mat (4rusv) range HTTP 206, MATLAB 5.0 MAT-file magic. Hold lifted H->B (logs/osf_hold_probe_20261224.json)."
+  },
+  {
+   "id": "nencki",
+   "name": "Nencki-Symfonia",
+   "line": "Scalp",
+   "grade": "H",
+   "size": "77.4GB；本地 partial corpus 约 4.88GB",
+   "source": "OpenNeuro ds004621",
+   "evidence": "stream_queue.py PID 2186001 处于用户 SIGSTOP；done=false。",
+   "next_step": "不唤醒、不续传、不删除；只有用户明确恢复指令才能改变状态。",
+   "note": "",
+   "auto_start": false
+  },
+  {
+   "id": "lpp",
+   "name": "Le Petit Prince HK",
+   "line": "Scalp",
+   "grade": "H",
+   "size": "37.03GB；partial 60rec/1980win",
+   "source": "OpenNeuro ds004718",
+   "evidence": "ingest_report=partial，含 1 个错误；standing constraint 禁止清理或改动。",
+   "next_step": "保持 partial 不动，等待用户专门处置。",
+   "note": "",
+   "auto_start": false
+  },
+  {
+   "id": "iowa8768",
+   "name": "Iowa PD resting longitudinal",
+   "line": "Scalp",
+   "grade": "H",
+   "size": "59.2GB",
+   "source": "OpenNeuro ds008768",
+   "evidence": "作者 2026-10-02 置顶要求暂停使用；与已 DONE 的 ds008875 可能存在队列重叠。",
+   "next_step": "作者重新发布前不下载、不使用；恢复后还需与 ds008875 去重。",
+   "note": "",
+   "auto_start": false
+  }
+ ],
+ "hbn_releases": [
+  {
+   "id": "ds005510",
+   "size_gb": 97.49,
+   "set_files": 1227,
+   "grade": "A",
+   "note": "首选；旧 canary 已过，驱动需先加固",
+   "auto_start": false
+  },
+  {
+   "id": "ds005505",
+   "size_gb": 110.71,
+   "set_files": 1342,
+   "grade": "B",
+   "note": "条件候选：需逐 release canary、受试者去重及前一 release 上传验证后再评估。",
+   "auto_start": false
+  },
+  {
+   "id": "ds005506",
+   "size_gb": 120.13,
+   "set_files": 1405,
+   "grade": "B",
+   "note": "条件候选：需逐 release canary、受试者去重及前一 release 上传验证后再评估。",
+   "auto_start": false
+  },
+  {
+   "id": "ds005507",
+   "size_gb": 149.65,
+   "set_files": 1812,
+   "grade": "B",
+   "note": "条件候选：需逐 release canary、受试者去重及前一 release 上传验证后再评估。",
+   "auto_start": false
+  },
+  {
+   "id": "ds005512",
+   "size_gb": 168.78,
+   "set_files": 2320,
+   "grade": "B",
+   "note": "条件候选：需逐 release canary、受试者去重及前一 release 上传验证后再评估。",
+   "auto_start": false
+  },
+  {
+   "id": "ds005515",
+   "size_gb": 172.39,
+   "set_files": 2516,
+   "grade": "B",
+   "note": "条件候选：需逐 release canary、受试者去重及前一 release 上传验证后再评估。",
+   "auto_start": false
+  },
+  {
+   "id": "ds005514",
+   "size_gb": 198.68,
+   "set_files": 2885,
+   "grade": "B",
+   "note": "条件候选：需逐 release canary、受试者去重及前一 release 上传验证后再评估。",
+   "auto_start": false
+  },
+  {
+   "id": "ds005509",
+   "size_gb": 240.7,
+   "set_files": 3326,
+   "grade": "B",
+   "note": "条件候选：需逐 release canary、受试者去重及前一 release 上传验证后再评估。",
+   "auto_start": false
+  },
+  {
+   "id": "ds005508",
+   "size_gb": 246.75,
+   "set_files": 3342,
+   "grade": "B",
+   "note": "条件候选：需逐 release canary、受试者去重及前一 release 上传验证后再评估。",
+   "auto_start": false
+  },
+  {
+   "id": "ds005511",
+   "size_gb": 262.88,
+   "set_files": 3100,
+   "grade": "B",
+   "note": "条件候选：需逐 release canary、受试者去重及前一 release 上传验证后再评估。",
+   "auto_start": false
+  }
+ ],
+ "evidence_files": [
+  "/home/debian/data/NeoBrainBERT/EEG-Datasets.md",
+  "datasets.json",
+  "coverage_report.py",
+  "logs/gap_analysis.txt",
+  "logs/census_big3.log",
+  "logs/moabb_probe.json",
+  "logs/moabb_probe2.json",
+  "logs/moabb_probe3.json",
+  "logs/zipgroup_probe.json",
+  "logs/scout_directlink_round2.json",
+  "MAT_CANDIDATES.md",
+  "NEEDS_SOURCE.md",
+  "verification-report.md",
+  "logs/ms_upload_state.json",
+  "drop_list.json",
+  "logs/osf_hold_probe_20261224.json"
+ ],
+ "fresh_hbn_census": "本轮只读 S3 listObjectsV2；短清单保留的 10 个非空 release 合计 1768.16GB。",
+ "summary": {
+  "candidate_groups": 24,
+  "grades": {
+   "A": 7,
+   "B": 14,
+   "H": 3
+  },
+  "hbn_nonempty_releases": 10,
+  "hbn_release_grades": {
+   "A": 1,
+   "B": 9
+  },
+  "shortlist_grades": [
+   "A",
+   "B",
+   "H"
+  ]
+ },
+ "shortlist_grades": [
+  "A",
+  "B",
+  "H"
+ ],
+ "filtered_at": "2026-12-23T04:12:41Z",
+ "filter_request": "只保留 A、B、H；C、X、Q 不保留在清单中。",
+ "osf_blocked_probe_entries": [
+  {
+   "probe_id": "nmed_osf",
+   "osf_node": "g23fh",
+   "grade": "H",
+   "reason": "OSF API HTTP 404; nmed PURL sub-source stays B"
+  }
+ ],
+ "updated_at": "2026-12-23T17:36:02Z",
+ "update_note": "2026-12-24 OSF hold re-probe (logs/osf_hold_probe_20261224.json): R26FH/3jk45/2urht API 200 with real data file range probes OK -> holds lifted from H to B; g23fh API 404 -> nmed_osf remains H. No downloads, no queue edits, no uploader/driver changes."
+}
