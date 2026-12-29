@@ -2453,3 +2453,97 @@ def test_growing_transport_error_policy(tmp_path, monkeypatch, failure):
             else:
                 assert status["state"] == "retry_wait" and len(attempts) == 2
         assert not prod.cache.generation_is_complete(0)
+
+
+def _serving_bytes_for(mirror: Path, root: Path):
+    return {
+        p.relative_to(mirror).as_posix(): p.read_bytes()
+        for p in root.rglob("*")
+        if p.is_file()
+    }
+
+
+def _meta_counts(root: Path) -> dict:
+    meta = json.loads((root / "build_meta.json").read_text(encoding="utf-8"))
+    return dict(meta.get("counts") or {})
+
+
+def test_remote_poll_admits_verified_consistent_partial_report(monkeypatch, tmp_path):
+    """A fail_stream/errors report is admissible when verify counts match the
+    sealed build_meta counts exactly: record-level rejects never enter shards,
+    so a verified-consistent partial corpus is sound training data."""
+    mirror = tmp_path / "mirror"
+    root = _write_dataset(mirror, "ds_part")
+    counts = _meta_counts(root)
+    assert counts.get("windows", 0) > 0 and counts.get("recordings", 0) > 0
+    report = {
+        "status": "fail_stream",
+        "errors": [{"source": "ds_part", "error": "prep_failed: all bad"}],
+        "counts": counts,
+        "verified": {"counts": counts},
+    }
+    (root / "ingest_report.json").write_text(json.dumps(report), encoding="utf-8")
+    _make_fake_remote_urllib(monkeypatch, _serving_bytes_for(mirror, root))
+    cat = ShardCatalog({"kind": "modelscope_shards", "repo_id": "luyanaa/Data"}, tmp_path / "c")
+    result = cat.poll()
+    assert {b["dataset"] for b in result["batches"]} == {"ds_part"}
+    assert not [p for p in result["pending"] if p.get("dataset") == "ds_part"]
+
+
+def test_remote_poll_admits_interrupted_report_with_zero_errors(monkeypatch, tmp_path):
+    """interrupted=True with zero record errors but exact verify counts is the
+    same shape: the stream was cut short, what landed is proven consistent."""
+    mirror = tmp_path / "mirror"
+    root = _write_dataset(mirror, "ds_intr")
+    counts = _meta_counts(root)
+    report = {
+        "status": "ok",
+        "partial": True,
+        "interrupted": True,
+        "errors": [],
+        "counts": counts,
+        "verified": {"counts": counts},
+    }
+    (root / "ingest_report.json").write_text(json.dumps(report), encoding="utf-8")
+    _make_fake_remote_urllib(monkeypatch, _serving_bytes_for(mirror, root))
+    cat = ShardCatalog({"kind": "modelscope_shards", "repo_id": "luyanaa/Data"}, tmp_path / "c")
+    result = cat.poll()
+    assert {b["dataset"] for b in result["batches"]} == {"ds_intr"}
+
+
+def test_remote_poll_still_rejects_partial_report_without_consistent_verify(monkeypatch, tmp_path):
+    """Mismatched or missing verification evidence must keep the strict
+    rejection: a partial stream whose shards do not provably match metadata is
+    not admissible."""
+    mirror = tmp_path / "mirror"
+    root = _write_dataset(mirror, "ds_badpart")
+    counts = _meta_counts(root)
+    off_by_one = dict(counts)
+    off_by_one["windows"] = int(counts.get("windows", 0)) - 1
+    cases = {
+        "mismatch": {
+            "status": "fail_stream", "errors": [{"error": "boom"}],
+            "counts": counts, "verified": {"counts": off_by_one},
+        },
+        "no_verify": {
+            "status": "partial", "errors": ["download interrupted"],
+            "counts": counts,
+        },
+        "zero_windows": {
+            "status": "fail_stream", "errors": [{"error": "boom"}],
+            "counts": {"windows": 0, "recordings": 0},
+            "verified": {"counts": {"windows": 0, "recordings": 0}},
+        },
+    }
+    for name, report in cases.items():
+        # reuse same mirror; rewrite report per case below
+        (root / "ingest_report.json").write_text(json.dumps(report), encoding="utf-8")
+        _make_fake_remote_urllib(monkeypatch, _serving_bytes_for(mirror, root))
+        cat = ShardCatalog(
+            {"kind": "modelscope_shards", "repo_id": "luyanaa/Data"},
+            tmp_path / f"c_{name}",
+        )
+        result = cat.poll()
+        assert not result["batches"], f"case {name} unexpectedly admitted"
+        pending = [p for p in result["pending"] if p.get("dataset") == "ds_badpart"]
+        assert pending, f"case {name} must surface as pending"

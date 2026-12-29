@@ -381,6 +381,35 @@ def _parse_report_status(payload: Any) -> Tuple[str, Optional[str]]:
     return "ok", None
 
 
+def _report_verified_consistent(payload: Mapping) -> bool:
+    """True when the report proves the written shard corpus is exactly what its
+    sealed metadata claims, even though the ingest stream itself was partial.
+
+    Record-level errors (``prep_failed`` upstream rejects, unknown electrodes,
+    QC rejections) never enter the shards — they only reduce coverage.  What
+    would make a partial corpus dangerous is metadata/shard divergence, and
+    ``verify_shard_corpus`` equality (windows and recordings) rules that out:
+    the writer finalized cleanly and the post-hoc verifier re-counted the same
+    totals from the sealed files.  Such a corpus is admissible training data;
+    rejecting it discards verified bytes over a coverage-only caveat.
+    """
+    counts = payload.get("counts")
+    verified = payload.get("verified")
+    if not isinstance(counts, Mapping) or not isinstance(verified, Mapping):
+        return False
+    vcounts = verified.get("counts")
+    if not isinstance(vcounts, Mapping):
+        return False
+    for key in ("windows", "recordings"):
+        want = counts.get(key)
+        got = vcounts.get(key)
+        if not isinstance(want, int) or not isinstance(got, int):
+            return False
+        if want <= 0 or want != got:
+            return False
+    return True
+
+
 def _check_local_report(root: Path) -> Tuple[bool, str, Optional[str]]:
     report_path = root / "ingest_report.json"
     if report_path.is_file():
@@ -1156,7 +1185,11 @@ class ShardCatalog:
                 if (info_rev and self._looks_immutable_revision(info_rev))
                 else None
             )
-        page_size = 100
+        # Large pages collapse the recursive corpus tree (tens of thousands of
+        # shard entries) into a handful of round-trips. The API accepts at least
+        # 2000; at the default 100 the listing alone needed ~136 sequential
+        # requests per poll, which dominates a slow/flaky connection.
+        page_size = int(self.discovery.get("tree_page_size") or 2000)
         roots = (
             [f"corpus/{ds}" for ds in sorted(self.include_datasets)]
             if self.include_datasets
@@ -1449,72 +1482,116 @@ class ShardCatalog:
             dataset = parts[1]
             root_entries = files
             report = root_entries.get("ingest_report.json")
-            if report is not None:
-                try:
-                    raw = self._remote_download_bytes(
-                        self._remote_url(revision, f"{root}/ingest_report.json"),
-                        _entry_size(report), _entry_sha(report),
-                    )
-                    status, reason = _parse_report_status(json.loads(raw.decode("utf-8")))
-                except (CatalogAccessError, RedirectSecurityError):
-                    raise
-                except (CatalogError, ValueError, TypeError) as exc:
-                    status, reason = (
-                        ("retrying" if isinstance(exc, RetryableCatalogError) else "invalid"),
-                        f"cannot read ingest_report: {exc}",
-                    )
+            meta_entry = root_entries.get("build_meta.json")
+            # Content-addressed metadata cache. ``build_meta.json`` embeds the
+            # sha256 of every file it references (shard_index/recordings/splits),
+            # so a hit on the tree-published sha256 of build_meta plus
+            # ingest_report pins the entire per-dataset metadata closure. This
+            # survives the floating corpus revision: unchanged batches are not
+            # re-downloaded every poll even as upstream advances master.
+            # Previously ~176 MB of metadata (recordings.parquet dominates)
+            # was re-fetched every cycle, which starved shard admission as the
+            # corpus grew.
+            tree_meta_sha = _entry_sha(meta_entry) if meta_entry is not None else None
+            tree_report_sha = _entry_sha(report) if report is not None else "-"
+            cache_key = (
+                f"{root}|meta|{tree_meta_sha}|{tree_report_sha}"
+                if tree_meta_sha
+                else None
+            )
+            cache_hit: Optional[Dict[str, Any]] = (
+                self._remote_meta_cache.get(cache_key) if cache_key else None
+            )
+            try:
+                if cache_hit is not None:
+                    status = str(cache_hit.get("report_status") or "ok")
+                    reason = str(cache_hit.get("report_reason") or "")
+                elif report is not None:
+                    try:
+                        raw = self._remote_download_bytes(
+                            self._remote_url(revision, f"{root}/ingest_report.json"),
+                            _entry_size(report), _entry_sha(report),
+                        )
+                        report_payload = json.loads(raw.decode("utf-8"))
+                        status, reason = _parse_report_status(report_payload)
+                        if status != "ok" and _report_verified_consistent(report_payload):
+                            # Partial ingest streams whose sealed shards verify
+                            # exactly (record-level rejects never enter shards)
+                            # are admissible: coverage is reduced, integrity is
+                            # proven.  Matches the upstream accepted_partial
+                            # practice, enforced mechanically here.
+                            status, reason = "ok", ""
+                    except (CatalogAccessError, RedirectSecurityError):
+                        raise
+                    except (CatalogError, ValueError, TypeError) as exc:
+                        status, reason = (
+                            ("retrying" if isinstance(exc, RetryableCatalogError) else "invalid"),
+                            f"cannot read ingest_report: {exc}",
+                        )
+                else:
+                    status, reason = "ok", ""
                 if status != "ok":
                     pending.append({
                         "dataset": dataset, "root": root,
                         "status": status, "reason": reason,
                     })
                     continue
-            try:
-                meta_entry = root_entries.get("build_meta.json")
                 if meta_entry is None:
                     raise CatalogError("missing build_meta.json entry")
                 meta_path = f"{root}/build_meta.json"
-                meta_raw = self._remote_download_bytes(
-                    self._remote_url(revision, meta_path),
-                    _entry_size(meta_entry), _entry_sha(meta_entry),
-                )
-                meta = json.loads(meta_raw.decode("utf-8"))
-                if not isinstance(meta, Mapping):
-                    raise CatalogError("build_meta.json is not an object")
-                meta_sha = _sha256_bytes(meta_raw)
-                globals_data: Dict[str, Any] = {}
-                sizes: Dict[str, int] = {"build_meta.json": len(meta_raw)}
-                for key, file_key, sha_key, json_only in (
-                    ("splits", "splits_file", "splits_sha256", True),
-                    ("index", "shard_index_file", "shard_index_sha256", False),
-                    ("recordings", "recordings_file", "recordings_sha256", False),
-                ):
-                    name = meta.get(file_key)
-                    if not name:
-                        raise CatalogError(f"build_meta missing {file_key}")
-                    rel = _safe_rel(str(name))
-                    entry = root_entries.get(rel)
-                    if entry is None:
-                        raise IncompleteBatchError(f"missing global file entry {rel}")
-                    raw = self._remote_download_bytes(
-                        self._remote_url(revision, f"{root}/{rel}"),
-                        _entry_size(entry),
-                        meta.get(sha_key),
+                if cache_hit is not None:
+                    meta = dict(cache_hit["meta"])
+                    meta_sha = str(cache_hit["meta_sha"])
+                    meta_raw_len = int(cache_hit["meta_size"])
+                    sizes = dict(cache_hit["sizes"])
+                    index = [dict(r) for r in cache_hit["index"]]
+                    base_batch_id = str(cache_hit["base_batch_id"])
+                else:
+                    meta_raw = self._remote_download_bytes(
+                        self._remote_url(revision, meta_path),
+                        _entry_size(meta_entry), _entry_sha(meta_entry),
                     )
-                    if not raw:
-                        raise IncompleteBatchError(f"empty or 404 global file {rel}")
-                    expected = meta.get(sha_key)
-                    if expected and _sha256_bytes(raw).lower() != str(expected).lower():
-                        raise CatalogError(f"metadata sha256 mismatch for {rel}")
-                    sizes[rel] = len(raw)
-                    if json_only:
-                        payload = json.loads(raw.decode("utf-8"))
-                        if not isinstance(payload, Mapping):
-                            raise CatalogError("splits file is not an object")
-                        globals_data["splits"] = payload
-                    else:
-                        globals_data[key] = _read_table_bytes(raw, _fmt_for(rel, meta), rel)
-                index = globals_data.get("index") or []
+                    meta = json.loads(meta_raw.decode("utf-8"))
+                    if not isinstance(meta, Mapping):
+                        raise CatalogError("build_meta.json is not an object")
+                    meta_sha = _sha256_bytes(meta_raw)
+                    meta_raw_len = len(meta_raw)
+                    globals_data: Dict[str, Any] = {}
+                    sizes = {"build_meta.json": len(meta_raw)}
+                    for key, file_key, sha_key, json_only in (
+                        ("splits", "splits_file", "splits_sha256", True),
+                        ("index", "shard_index_file", "shard_index_sha256", False),
+                        ("recordings", "recordings_file", "recordings_sha256", False),
+                    ):
+                        name = meta.get(file_key)
+                        if not name:
+                            raise CatalogError(f"build_meta missing {file_key}")
+                        rel = _safe_rel(str(name))
+                        entry = root_entries.get(rel)
+                        if entry is None:
+                            raise IncompleteBatchError(f"missing global file entry {rel}")
+                        raw = self._remote_download_bytes(
+                            self._remote_url(revision, f"{root}/{rel}"),
+                            _entry_size(entry),
+                            meta.get(sha_key),
+                        )
+                        if not raw:
+                            raise IncompleteBatchError(f"empty or 404 global file {rel}")
+                        expected = meta.get(sha_key)
+                        if expected and _sha256_bytes(raw).lower() != str(expected).lower():
+                            raise CatalogError(f"metadata sha256 mismatch for {rel}")
+                        sizes[rel] = len(raw)
+                        if json_only:
+                            payload = json.loads(raw.decode("utf-8"))
+                            if not isinstance(payload, Mapping):
+                                raise CatalogError("splits file is not an object")
+                            globals_data["splits"] = payload
+                        else:
+                            globals_data[key] = _read_table_bytes(raw, _fmt_for(rel, meta), rel)
+                    index = globals_data.get("index") or []
+                    base_batch_id = str(meta.get("batch_id") or (
+                        parts[-1] if len(parts) > 2 else dataset
+                    ))
                 if not index:
                     raise CatalogError("shard index is empty")
                 for row in index:
@@ -1535,23 +1612,38 @@ class ShardCatalog:
                             )
                         if esize is not None and int(esize) <= 0:
                             raise CatalogError(f"empty referenced file {rel}")
-                base_batch_id = str(meta.get("batch_id") or (
-                    parts[-1] if len(parts) > 2 else dataset
-                ))
                 descs = self._descriptors_from_metadata(
                     dataset=dataset, root=root, meta=meta, index=index,
                     revision=revision, computed_meta_sha=meta_sha,
-                    meta_size=len(meta_raw), sizes=sizes,
+                    meta_size=meta_raw_len, sizes=sizes,
                     base_batch_id=base_batch_id,
                 )
                 meta_hashes.append(meta_sha)
                 descriptors.extend(descs)
-                self._remote_meta_cache[f"{root}|{revision}|{meta_sha}"] = {
-                    "meta": dict(meta),
-                    "splits": dict(globals_data.get("splits") or {}),
-                    "index": [dict(r) for r in (globals_data.get("index") or [])],
-                    "recordings": [dict(r) for r in (globals_data.get("recordings") or [])],
-                }
+                if cache_hit is None:
+                    cached_record = {
+                        "meta": dict(meta),
+                        "splits": dict(globals_data.get("splits") or {}),
+                        "index": [dict(r) for r in (globals_data.get("index") or [])],
+                        "recordings": [dict(r) for r in (globals_data.get("recordings") or [])],
+                        "meta_sha": meta_sha,
+                        "meta_size": meta_raw_len,
+                        "sizes": dict(sizes),
+                        "base_batch_id": base_batch_id,
+                        "report_status": status,
+                        "report_reason": reason,
+                    }
+                    self._remote_meta_cache[f"{root}|{revision}|{meta_sha}"] = cached_record
+                    # Revision-free alias: meta_sha is content-addressed (the
+                    # sha256 of build_meta.json, which the tree republishes as
+                    # the blob Sha256), so revision pinning is redundant for
+                    # correctness and harmful under a floating branch - the
+                    # admission path would otherwise miss this cache whenever
+                    # upstream advances master mid-poll.
+                    if meta_sha:
+                        self._remote_meta_cache[f"{root}|ameta|{meta_sha}"] = cached_record
+                    if cache_key:
+                        self._remote_meta_cache[cache_key] = cached_record
             except IncompleteBatchError as exc:
                 pending.append({
                     "dataset": dataset, "root": root,
@@ -1642,7 +1734,15 @@ class ShardCatalog:
         revision = str(desc.get("revision") or self._remote_revision or self.branch)
         meta_sha = str(desc.get("meta_sha256") or "")
         cache_key = f"{root}|{revision}|{meta_sha}"
-        cached = self._remote_meta_cache.get(cache_key)
+        # Revision-free content key first: meta_sha is the sha256 of
+        # build_meta.json itself, so it already pins this closure. Under the
+        # floating corpus branch the revision advances on every upstream
+        # publish, which used to invalidate this cache for every batch and
+        # force full metadata re-downloads during admission.
+        content_key = f"{root}|ameta|{meta_sha}" if meta_sha else None
+        cached = self._remote_meta_cache.get(content_key) if content_key else None
+        if cached is None:
+            cached = self._remote_meta_cache.get(cache_key)
         if cached is not None:
             return json.loads(json.dumps(cached))
         with tempfile.TemporaryDirectory(dir=str(self._ensure_cache_dir())) as tmp:
@@ -1678,6 +1778,8 @@ class ShardCatalog:
                 "recordings": [dict(r) for r in loaded["recordings"]],
             }
             self._remote_meta_cache[cache_key] = result
+            if content_key:
+                self._remote_meta_cache[content_key] = result
             return json.loads(json.dumps(result))
 
     def _ensure_cache_dir(self) -> Path:
