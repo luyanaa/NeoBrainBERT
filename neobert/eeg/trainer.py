@@ -1128,7 +1128,35 @@ class EEGTrainer:
         self._interval_draws.clear()
         self._logged_base = self._exposure.get("window_counts", ())
         self._logged_tokens = int(self._exposure.get("valid_tokens", 0))
-        self.accelerator.load_state(input_dir=str(root))
+        if self._schedule_revision_cfg:
+            # A revision checkpoint's scheduler.bin holds the flat LambdaLR
+            # saved after a previous revision rebuild — but ``prepare`` has
+            # freshly constructed a SequentialLR, and torch>=2.6's strict
+            # SequentialLR.load_state_dict requires its ``_schedulers`` key,
+            # so restoring the file crashes with KeyError before the revision
+            # can run.  The rebuild below reconstructs the exact continuous
+            # cosine from (s0, lr0, s1) deterministically, making the stale
+            # file redundant: skip loading it.  Optimizer/EMA/model states
+            # are independent of the scheduler object, so nothing else is
+            # affected.
+            import torch.optim.lr_scheduler as _lrsched
+
+            def _passthrough_sequential_load(self, state_dict):
+                # Invoke the plain LRScheduler base implementation: accepts
+                # flat keys (base_lrs/last_epoch/…) without demanding the
+                # ``_schedulers`` nesting the strict SequentialLR override
+                # requires.  The state is about to be discarded by the
+                # revision rebuild anyway — this only needs to not crash.
+                _lrsched.LRScheduler.load_state_dict(self, state_dict)
+
+            _original_seq_load = _lrsched.SequentialLR.load_state_dict
+            _lrsched.SequentialLR.load_state_dict = _passthrough_sequential_load
+            try:
+                self.accelerator.load_state(input_dir=str(root))
+            finally:
+                _lrsched.SequentialLR.load_state_dict = _original_seq_load
+        else:
+            self.accelerator.load_state(input_dir=str(root))
         rng_path = root / f"mask_rng_rank{self.accelerator.process_index}.pt"
         self.generator.set_state(torch.load(rng_path, map_location="cpu", weights_only=True))
         self.global_step = int(state.get("step", 0))
