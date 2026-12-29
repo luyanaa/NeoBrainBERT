@@ -3,7 +3,7 @@ stream:
   cache_dir: /root/autodl-tmp/NeoBERT_data/eeg_pretrain_29m/cache
   staging_dir: /root/autodl-tmp/NeoBERT_data/eeg_pretrain_29m/staging
   install_mode: auto
-  quota_bytes: 751619276800
+  quota_bytes: 912680550400
   physical_high_watermark: 0.85
   physical_low_watermark: 0.8
   eof_policy: stop
