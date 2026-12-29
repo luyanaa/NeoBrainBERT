@@ -304,6 +304,7 @@ class ShardWriter:
         generation: int = 0,
         recording_id_start: int = 0,
         window_uid_start: int = 0,
+        shard_index_start: Optional[Mapping[Tuple[int, int], int]] = None,
         on_shard_sealed: Optional[Any] = None,
         id_allocator: Optional[IdAllocator] = None,
         compression: str = "none",
@@ -368,6 +369,14 @@ class ShardWriter:
         # Keyed by (split_id, bucket): open shard state.
         self._shard_handles: Dict[Tuple[int, int], Any] = {}
         self._shard_indices: Dict[Tuple[int, int], int] = defaultdict(int)
+        if shard_index_start:
+            for raw_key, start in shard_index_start.items():
+                split_id, bucket = raw_key
+                if int(split_id) not in ID_TO_SPLIT or not 0 <= int(bucket) <= 3:
+                    raise ValueError(f"invalid shard index key: {raw_key!r}")
+                if int(start) < 0:
+                    raise ValueError("shard_index_start values must be >= 0")
+                self._shard_indices[(int(split_id), int(bucket))] = int(start)
         self._shard_offsets: Dict[Tuple[int, int], int] = defaultdict(int)
         self._shard_relpaths: Dict[Tuple[int, int], str] = {}
         self._pending_rows: Dict[Tuple[int, int], List[Dict[str, Any]]] = defaultdict(list)
@@ -846,6 +855,11 @@ class ShardWriter:
     def shard_index_rows(self) -> List[Dict[str, Any]]:
         """Sealed shard index rows so far (copy)."""
         return list(self._shard_index_rows)
+
+    @property
+    def next_shard_indices(self) -> Dict[Tuple[int, int], int]:
+        """Next per-(split, bucket) shard sequence numbers."""
+        return dict(self._shard_indices)
 
     @property
     def recordings_rows(self) -> List[Dict[str, Any]]:
