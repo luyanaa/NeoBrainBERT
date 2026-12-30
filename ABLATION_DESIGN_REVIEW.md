@@ -1,6 +1,18 @@
 # 消融实验设计评审与决策建议
-**评审日期**：2026-12-27 · **状态**：⏸ 已登记为 TODO，暂缓执行（2026-12-27 用户决定）；重启时先裁决 D1–D4
+**评审日期**：2026-12-27 · **归档日期**：2026-12-30 · **状态**：`ARCHIVED_UNEXECUTED`（NeoBrainBERT-29M v0.1）
 **范围**：时空拓扑 [f]×12 / 并行 Criss-Cross [p]×12 / Hydra 瘦身 三臂消融方案
+
+| 历史项 | 保留的实验定义 | 状态 |
+|---|---|---|
+| D1 | 独立算力或分时调度的取舍 | `ARCHIVED_UNEXECUTED` |
+| D2 | F0、Conv-T、Joint、Parallel、LUNA；Hydra 候补 | `ARCHIVED_UNEXECUTED` |
+| D3 | 卷积替代的参数匹配与披露口径 | `ARCHIVED_UNEXECUTED` |
+| D4 | 每臂每种子 1B 有效 token 的可行性 | `ARCHIVED_UNEXECUTED` |
+| Stage 0 | 冻结语料、划分、功效与实验预注册 | `ARCHIVED_UNEXECUTED` |
+| Stage 1 | 算力预检与等预算学习率筛选 | `ARCHIVED_UNEXECUTED` |
+| Stage 2 | 五臂三种子训练、随机初始化对照与锁定评估 | `ARCHIVED_UNEXECUTED` |
+
+以下为历史评审，不代表实测结果、当前排期或执行授权。原始提案、评审与配置保存在收官包 `local_only/ablations/`。后续实验需要另立版本。
 
 ---
 
@@ -92,4 +104,4 @@
 你的方案**方法论扎实、可执行**，真正的拦路虎不是统计或代码，而是**排期算术**：蹭 29M pause 窗口在数学上装不下 22.5 独占小时，**必须先裁决算力路径（D1）**——我的明确建议是另开独立实例，把 29M 的 4 卡完全留给正式训练。其余只需按第四节三处修正收紧，即可进 Stage 0。
 
 ---
-*本文档为评审稿，未执行任何实验。待你裁决 D1–D4 后，我再出 Stage 0 的落地清单。*
+*本次归档不裁决 D1–D4，不启动 Stage 0–2。*

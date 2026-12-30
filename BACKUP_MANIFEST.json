@@ -1,0 +1,304 @@
+{
+  "C5_and_final_manifest_entries_each": 19,
+  "C5_step": 19872,
+  "cap": 4,
+  "created": "2026-12-30T02:12:47.577663+00:00",
+  "disposition": "CLOSED_NO_TRAINING",
+  "final_L1": "payload/final_L1",
+  "fresh_valid_tokens": 2006024220,
+  "generation": 2499,
+  "historical_L1": {
+    "T29F_000010M": {
+      "fresh_valid_tokens": 10267410,
+      "generation": 16,
+      "git_commit": "da4493f309ae8063d15ee8bb5988118da9abb3f3",
+      "source_sums_sha256": "7693a9cc50d9fe1dc3d814e0148f6d1778843d40768930f49037f9de4d474f3a",
+      "step": 180,
+      "timestamp_utc": "2026-12-24T12:27:49Z",
+      "valid_tokens": 28907940
+    },
+    "T29F_000030M": {
+      "fresh_valid_tokens": 30570210,
+      "generation": 37,
+      "git_commit": "da4493f309ae8063d15ee8bb5988118da9abb3f3",
+      "source_sums_sha256": "9c345001183288b8d6b34b176e5c07addb90bed94d5fd77d48c845f8cf4a8609",
+      "step": 580,
+      "timestamp_utc": "2026-12-24T12:41:54Z",
+      "valid_tokens": 93012000
+    },
+    "T29F_000100M": {
+      "fresh_valid_tokens": 100856160,
+      "generation": 88,
+      "git_commit": "da4493f309ae8063d15ee8bb5988118da9abb3f3",
+      "source_sums_sha256": "e8dfb5ebca3e8fb7fb883a6e9f0c900b2c48434f71465446c9a013dea13fcd3c",
+      "step": 1880,
+      "timestamp_utc": "2026-12-24T13:33:21Z",
+      "valid_tokens": 335625690
+    },
+    "T29F_000300M": {
+      "fresh_valid_tokens": 300950640,
+      "generation": 254,
+      "git_commit": "457d28c32731009474f3c0a22446a85711deacd4",
+      "source_sums_sha256": "efea1ad44620c6dfa5d3a5b26ebc02dc6bfc6c8d5be6879f3fabdd92f801ccee",
+      "step": 5900,
+      "timestamp_utc": "2026-12-24T16:20:20Z",
+      "valid_tokens": 1067552100
+    },
+    "T29F_000500M": {
+      "fresh_valid_tokens": 501054420,
+      "generation": 413,
+      "git_commit": "457d28c32731009474f3c0a22446a85711deacd4",
+      "source_sums_sha256": "5b96d740e37732b3801d66e246b9712c69a3477dd9cbb242c4985f35c5117640",
+      "step": 9700,
+      "timestamp_utc": "2026-12-24T19:06:48Z",
+      "valid_tokens": 1752569880
+    },
+    "T29F_001000M": {
+      "fresh_valid_tokens": 1000704060,
+      "generation": 952,
+      "git_commit": "457d28c32731009474f3c0a22446a85711deacd4",
+      "source_sums_sha256": "45cc1c604010e4fb5a3811fdd071eae799ecbdb70bfaba6fcfb112f994b46570",
+      "step": 17880,
+      "timestamp_utc": "2026-12-25T08:07:09Z",
+      "valid_tokens": 3441552150
+    },
+    "T29F_002000M": {
+      "fresh_valid_tokens": 2000353170,
+      "generation": 2485,
+      "git_commit": "457d28c32731009474f3c0a22446a85711deacd4",
+      "source_sums_sha256": "5c1146ac09c818033557690b8c78f114af0d19bcbc3fcf1ad0d876a0c92d7f9c",
+      "step": 38740,
+      "timestamp_utc": "2026-12-29T14:14:53Z",
+      "valid_tokens": 7730717010
+    },
+    "T29_000000M": {
+      "fresh_valid_tokens": 0,
+      "generation": 0,
+      "git_commit": "da4493f309ae8063d15ee8bb5988118da9abb3f3",
+      "source_sums_sha256": "8f929c03564d3c586ba3d95708f2e7bd76d225a96bdf26d7b944d00a5fd8f8cc",
+      "step": 0,
+      "timestamp_utc": "2026-12-24T12:21:33Z",
+      "valid_tokens": 0
+    },
+    "T29_000010M": {
+      "fresh_valid_tokens": 4859370,
+      "generation": 9,
+      "git_commit": "da4493f309ae8063d15ee8bb5988118da9abb3f3",
+      "source_sums_sha256": "43a0ff6767585eb33844cfd1b39e70f19446b37fee2e9f933df40225b7559330",
+      "step": 80,
+      "timestamp_utc": "2026-12-24T12:24:27Z",
+      "valid_tokens": 12439530
+    },
+    "T29_000030M": {
+      "fresh_valid_tokens": 11176440,
+      "generation": 17,
+      "git_commit": "da4493f309ae8063d15ee8bb5988118da9abb3f3",
+      "source_sums_sha256": "9b9edd8c0c0a784a3a42dbe1df80f12982542482ee04e9e8b08fc96ffa89df0c",
+      "step": 200,
+      "timestamp_utc": "2026-12-24T12:28:27Z",
+      "valid_tokens": 31830900
+    },
+    "T29_000100M": {
+      "fresh_valid_tokens": 33032460,
+      "generation": 39,
+      "git_commit": "da4493f309ae8063d15ee8bb5988118da9abb3f3",
+      "source_sums_sha256": "579603cd551d47c8de168685a3c832f95acfc3d07df8af0fd31b8bdef2d10f3a",
+      "step": 640,
+      "timestamp_utc": "2026-12-24T12:43:45Z",
+      "valid_tokens": 101311560
+    },
+    "T29_000300M": {
+      "fresh_valid_tokens": 89863050,
+      "generation": 78,
+      "git_commit": "da4493f309ae8063d15ee8bb5988118da9abb3f3",
+      "source_sums_sha256": "043e8cd1f0275881c1b380e65965a885432968bfb5ea26d52f78a27e9852829b",
+      "step": 1700,
+      "timestamp_utc": "2026-12-24T13:25:47Z",
+      "valid_tokens": 300606510
+    },
+    "T29_000500M": {
+      "fresh_valid_tokens": 143115210,
+      "generation": 125,
+      "git_commit": "457d28c32731009474f3c0a22446a85711deacd4",
+      "source_sums_sha256": "4568a5bc4bb60732914da3e89df96387a9c8f3004a94c99b9f97240b39f476e8",
+      "step": 2820,
+      "timestamp_utc": "2026-12-24T14:10:03Z",
+      "valid_tokens": 500491770
+    },
+    "T29_001000M": {
+      "fresh_valid_tokens": 282670740,
+      "generation": 244,
+      "git_commit": "457d28c32731009474f3c0a22446a85711deacd4",
+      "source_sums_sha256": "104bc14ee106f7296139ea9d03bba29a3a28d6a37c71d004b354d522b718d251",
+      "step": 5580,
+      "timestamp_utc": "2026-12-24T16:05:59Z",
+      "valid_tokens": 1001349060
+    },
+    "T29_002000M": {
+      "fresh_valid_tokens": 588694230,
+      "generation": 459,
+      "git_commit": "457d28c32731009474f3c0a22446a85711deacd4",
+      "source_sums_sha256": "5843903836e2f96ebc304c5fe19844dba06f896a6eb46de4cb7c8590f23b6b4f",
+      "step": 10900,
+      "timestamp_utc": "2026-12-24T20:06:37Z",
+      "valid_tokens": 2002172820
+    },
+    "T29_003000M": {
+      "fresh_valid_tokens": 876188910,
+      "generation": 757,
+      "git_commit": "457d28c32731009474f3c0a22446a85711deacd4",
+      "source_sums_sha256": "1537365da2fe92cbd77b09c7fdd5b30144fb049036c7baae8449093ef0eb7efc",
+      "step": 15720,
+      "timestamp_utc": "2026-12-25T00:44:23Z",
+      "valid_tokens": 3003795000
+    },
+    "T29_005000M": {
+      "fresh_valid_tokens": 1394118630,
+      "generation": 1636,
+      "git_commit": "457d28c32731009474f3c0a22446a85711deacd4",
+      "source_sums_sha256": "022c8d4e507677af4f10f0f8f6014396c7688b1d7fbe166e2fe9215f4f6a2bc9",
+      "step": 25500,
+      "timestamp_utc": "2026-12-26T22:10:51Z",
+      "valid_tokens": 5003471790
+    }
+  },
+  "integrity": "inventory.json covers all files except itself and sibling SHA256SUMS. SHA256SUMS also covers inventory.json. Per-file remote digests in proof/readback.json. Root SHA256SUMS includes this manifest.",
+  "local_path": "checkpoints/NeoBrainBERT-29M-v0.1",
+  "name": "NeoBrainBERT-29M v0.1",
+  "operator_policy": {
+    "deletion": false,
+    "exposure_cap_raised": false,
+    "instance_release": false,
+    "training": false
+  },
+  "pin_id": "checkpoint_00038837_k4secrot",
+  "pin_sha256": "c232e2475f8593f0847b2d058346123739f0bcd0258f83d1ca960830e86a53d3",
+  "private_remote": {
+    "anonymous": {
+      "metadata": 404,
+      "tree": 404
+    },
+    "bytes": 5873204476,
+    "count": 378,
+    "mismatches": 0,
+    "prefix": "v0.1/step_00038837",
+    "repo": "luyanaa/NeoBrainBERT-29M-v0-1-private",
+    "revision": "8eec24b51e2d26663c95fefa56caf8cbcfd10d87",
+    "sha256sums_hash": "f59492e91f6adcd328dbe2c3ed314753614718e44d2cd64b284b437fa41fefec",
+    "utc_finish": "2026-12-30T02:08:49.363066+00:00"
+  },
+  "release_scope": "payload only. Each remote file SHA verified on an independent pinned download. Access-controlled EEG payload and original identity mapping excluded; authorized external dependencies required for exact data recovery. Not a 4-device replay.",
+  "reports": {
+    "CORPUS_RECONCILIATION.md": "569c7d069e2c843c07068d8e2d2e8f4e9461142e1e0b224498647330daf886eb",
+    "FINAL_TRAINING_REPORT.md": "5ea82212bc2ba7f9362b60f507feb028edbb5b56ef5b62b2a889f65ad37378cc",
+    "RESTORE_REPORT.md": "2ff05877326ae0a57ed1e57715457a6ebfe6731d43483f53d9f1d81a1b7b56a6"
+  },
+  "schema": "neobrainbert-closeout/1",
+  "sections": {
+    "local_only": {
+      "bytes_excluding_indices": 1129488455,
+      "files_excluding_indices": 118,
+      "inventory_sha256": "976e33989a0d8ad8920d4853c8a52b6a18b7869f2a7267fa79a8c790ae1178db",
+      "sums_sha256": "1f84f39785e7bc729dd63cdcb8432100262077a9836ad6550e91ca009ba2dcf8"
+    },
+    "payload": {
+      "bytes_excluding_indices": 5873105154,
+      "files_excluding_indices": 376,
+      "inventory_sha256": "eb488eca1d9a19699400b565b3b044d718988ac83336dc52e2e22ef0cca0a497",
+      "sums_sha256": "f59492e91f6adcd328dbe2c3ed314753614718e44d2cd64b284b437fa41fefec"
+    },
+    "proof": {
+      "bytes_excluding_indices": 471299,
+      "files_excluding_indices": 15,
+      "inventory_sha256": "5bb899a6db19b497a9c250973775b629549f83a72823b74594890ae809b9aa5f",
+      "sums_sha256": "71f80e768e6c01e382d477b4cdc79e10c14e8ef66c1db6c9dded8e4148255840"
+    },
+    "work": {
+      "bytes_excluding_indices": 482411,
+      "files_excluding_indices": 23,
+      "inventory_sha256": "54d1bfe5fa5758829f2389edc692c07fa49f1f22f54bcbb94f55b4ed471ed87a",
+      "sums_sha256": "2913513bb247b67b80802c51f41431c68d762183348ef5d4788343fa5c0a8a92"
+    }
+  },
+  "source": {
+    "base": "457d28c32731009474f3c0a22446a85711deacd4",
+    "changed": [
+      "conf/eeg_pretraining_29m_musa.yaml",
+      "conf/eeg_stream_modelscope_29m_full.yaml",
+      "neobert/eeg/pipeline.py",
+      "neobert/eeg/shard_catalog.py",
+      "neobert/eeg/trainer.py",
+      "scripts/rcist/growing_supervisor.py"
+    ],
+    "git_describes_base_not_runtime": true,
+    "machine": "x86_64",
+    "patch_sha256": "5c3dae27126249164167b298f18354ab80601da221bae9d0e0d424c461f98436",
+    "platform": "Linux",
+    "python": "3.10.12",
+    "untracked_included": [
+      "neobert/eeg/schedule_revision.py",
+      "scripts/rcist/freeze_training_cache.py",
+      "scripts/rcist/priority_supervisor.py"
+    ]
+  },
+  "step": 38837,
+  "suspended_ablations": [
+    {
+      "authorized": false,
+      "id": "D1",
+      "previous_status": "SUSPENDED",
+      "results": null,
+      "scope": "compute path",
+      "status": "ARCHIVED_UNEXECUTED"
+    },
+    {
+      "authorized": false,
+      "id": "D2",
+      "previous_status": "SUSPENDED",
+      "results": null,
+      "scope": "five arms, Hydra optional",
+      "status": "ARCHIVED_UNEXECUTED"
+    },
+    {
+      "authorized": false,
+      "id": "D3",
+      "previous_status": "SUSPENDED",
+      "results": null,
+      "scope": "convolution matching",
+      "status": "ARCHIVED_UNEXECUTED"
+    },
+    {
+      "authorized": false,
+      "id": "D4",
+      "previous_status": "SUSPENDED",
+      "results": null,
+      "scope": "token budget",
+      "status": "ARCHIVED_UNEXECUTED"
+    },
+    {
+      "authorized": false,
+      "id": "Stage 0",
+      "previous_status": "SUSPENDED",
+      "results": null,
+      "scope": "freeze/audit/preregister",
+      "status": "ARCHIVED_UNEXECUTED"
+    },
+    {
+      "authorized": false,
+      "id": "Stage 1",
+      "previous_status": "SUSPENDED",
+      "results": null,
+      "scope": "throughput and symmetric learning-rate scouts",
+      "status": "ARCHIVED_UNEXECUTED"
+    },
+    {
+      "authorized": false,
+      "id": "Stage 2",
+      "previous_status": "SUSPENDED",
+      "results": null,
+      "scope": "three matched seeds and locked evaluation",
+      "status": "ARCHIVED_UNEXECUTED"
+    }
+  ],
+  "valid_tokens": 7750486350
+}
