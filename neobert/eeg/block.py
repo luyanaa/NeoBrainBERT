@@ -27,6 +27,8 @@ __all__ = [
     "SpatialAttention",
     "TemporalAttention",
     "FullAttention",
+    "TemporalConvMixer",
+    "ParallelCrissCrossAttention",
     "QueryUnification",
     "HydraTemporalSSM",
     "OscillatoryTemporalSSM",
@@ -558,6 +560,269 @@ class FullAttention(nn.Module):
         return self.wo(out).reshape(batch, times, channels, hidden)
 
 
+class TemporalConvMixer(nn.Module):
+    """Pure depthwise-separable temporal convolution mixer (``kind='c'``).
+
+    Strictly replaces :class:`TemporalAttention` with an inverted-bottleneck
+    depthwise Conv1d along the time axis (``pw_in -> dw_conv -> SiLU -> pw_out``),
+    all bias-free so masked/padded positions stay exact zero before mixing and
+    the residual rescaling in ``_fix_init_weight`` applies to ``self.wo``.
+    Masked/padded keys are zeroed prior to ``in_proj`` so hidden tokens never
+    leak into visible neighbors, while masked queries still receive local
+    context from visible neighbors within the receptive field.
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        kernel_size: int = 7,
+        inner_dim: Optional[int] = None,
+        dropout: float = 0.0,
+    ):
+        super().__init__()
+        if kernel_size < 1 or kernel_size % 2 == 0:
+            raise ValueError("kernel_size must be a positive odd integer")
+        width = int(2 * hidden_size if inner_dim is None else inner_dim)
+        if width < 1:
+            raise ValueError("inner_dim must be >= 1")
+        self.hidden_size = int(hidden_size)
+        self.kernel_size = int(kernel_size)
+        self.inner_dim = width
+        self.in_proj = nn.Linear(hidden_size, self.inner_dim, bias=False)
+        self.dw_conv = nn.Conv1d(
+            self.inner_dim,
+            self.inner_dim,
+            kernel_size=self.kernel_size,
+            padding=self.kernel_size // 2,
+            groups=self.inner_dim,
+            bias=False,
+        )
+        self.wo = nn.Linear(self.inner_dim, hidden_size, bias=False)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        coords: torch.Tensor,
+        key_valid: torch.Tensor,
+    ) -> torch.Tensor:
+        del coords
+        batch, times, channels, _ = x.shape
+        # Zero masked/padded tokens before pointwise projection so hidden
+        # values cannot leak through the depthwise temporal convolution.
+        y = x.masked_fill(~key_valid.unsqueeze(-1), 0.0)
+        y = self.in_proj(y)
+        y = y.permute(0, 2, 3, 1).reshape(
+            batch * channels, self.inner_dim, times
+        )
+        y = F.silu(self.dw_conv(y))
+        y = y.reshape(batch, channels, self.inner_dim, times).permute(
+            0, 3, 1, 2
+        )
+        return self.wo(self.dropout(y))
+
+
+class ParallelCrissCrossAttention(nn.Module):
+    """Parallel Criss-Cross attention (``kind='p'``): half spatial, half temporal.
+
+    Shares one ``qkv`` and ``wo`` projection with :class:`SpatialAttention` /
+    :class:`TemporalAttention`, splits heads evenly between spatial attention
+    (3D xyz ``AxisRoPE``) and temporal attention (1D t ``AxisRoPE``) without
+    channel-index ACPE convolutions, concatenates the resulting heads, and
+    projects out through ``wo``.
+    """
+
+    def __init__(
+        self,
+        hidden_size: int,
+        num_heads: int,
+        dropout: float = 0.0,
+        coord_scale: Sequence[float] = (0.09, 0.09, 0.09, 1.0),
+        min_wavelength: float = 0.125,
+        max_wavelength: float = 8.0,
+        qk_norm: bool = False,
+        sparse_spatial_frames: bool = True,
+        sparse_temporal_frames: bool = True,
+    ):
+        super().__init__()
+        if hidden_size % num_heads != 0:
+            raise ValueError("hidden_size must be divisible by num_heads")
+        if num_heads % 2 != 0:
+            raise ValueError(
+                "ParallelCrissCrossAttention requires an even num_heads"
+            )
+        self.num_heads = int(num_heads)
+        self.half_heads = self.num_heads // 2
+        self.head_dim = hidden_size // self.num_heads
+        self.sparse_spatial_frames = bool(sparse_spatial_frames)
+        self.sparse_temporal_frames = bool(sparse_temporal_frames)
+        self.qkv = nn.Linear(hidden_size, 3 * hidden_size, bias=False)
+        self.wo = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.q_norm = nn.LayerNorm(self.head_dim) if qk_norm else None
+        self.k_norm = nn.LayerNorm(self.head_dim) if qk_norm else None
+        self.spatial_rope = AxisRoPE(
+            self.head_dim,
+            axes=(0, 1, 2),
+            coord_scale=coord_scale,
+            min_wavelength=min_wavelength,
+            max_wavelength=max_wavelength,
+        )
+        self.temporal_rope = AxisRoPE(
+            self.head_dim,
+            axes=(3,),
+            coord_scale=coord_scale,
+            min_wavelength=min_wavelength,
+            max_wavelength=max_wavelength,
+        )
+        self.attn_dropout = float(dropout)
+
+    def _run_spatial(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        coords: torch.Tensor,
+        raw_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        cos, sin = self.spatial_rope(coords)
+        cos = cos[:, None, :, :]
+        sin = sin[:, None, :, :]
+        query = apply_rotary(query, cos, sin)
+        key = apply_rotary(key, cos, sin)
+        key = key.to(query.dtype)
+        value = value.to(query.dtype)
+        has_valid = raw_mask.any(dim=-1)
+        mask = _safe_key_mask(raw_mask)
+        out = _sdpa(
+            query,
+            key,
+            value,
+            attn_mask=mask[:, None, None, :],
+            dropout_p=self.attn_dropout,
+            training=self.training,
+        )
+        return out * has_valid[:, None, None, None].to(out.dtype)
+
+    def _run_temporal(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        coords: torch.Tensor,
+        raw_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        cos, sin = self.temporal_rope(coords)
+        cos = cos[:, None, :, :]
+        sin = sin[:, None, :, :]
+        query = apply_rotary(query, cos, sin)
+        key = apply_rotary(key, cos, sin)
+        key = key.to(query.dtype)
+        value = value.to(query.dtype)
+        has_valid = raw_mask.any(dim=-1)
+        mask = _safe_key_mask(raw_mask)
+        out = _sdpa(
+            query,
+            key,
+            value,
+            attn_mask=mask[:, None, None, :],
+            dropout_p=self.attn_dropout,
+            training=self.training,
+        )
+        return out * has_valid[:, None, None, None].to(out.dtype)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        coords: torch.Tensor,
+        key_valid: torch.Tensor,
+    ) -> torch.Tensor:
+        batch, times, channels, hidden = x.shape
+        qkv = self.qkv(x).reshape(
+            batch, times, channels, 3, self.num_heads, self.head_dim
+        )
+        query, key, value = qkv.unbind(dim=3)
+        if self.q_norm is not None:
+            # Cast back to value.dtype so LayerNorm never upcasts bf16 SDPA.
+            query = self.q_norm(query).to(value.dtype)
+            key = self.k_norm(key).to(value.dtype)
+
+        h = self.half_heads
+        # Spatial half: (B*T, h, C, head_dim)
+        frames = batch * times
+        qs = query[:, :, :, :h, :].permute(0, 1, 3, 2, 4).reshape(
+            frames, h, channels, self.head_dim
+        )
+        ks = key[:, :, :, :h, :].permute(0, 1, 3, 2, 4).reshape(
+            frames, h, channels, self.head_dim
+        )
+        vs = value[:, :, :, :h, :].permute(0, 1, 3, 2, 4).reshape(
+            frames, h, channels, self.head_dim
+        )
+        coords_s = coords.reshape(frames, channels, 4)
+        mask_s = key_valid.reshape(frames, channels)
+        if self.sparse_spatial_frames and self.attn_dropout == 0.0:
+            frame_valid = mask_s.any(dim=-1)
+            indices = torch.nonzero(frame_valid, as_tuple=False).squeeze(1)
+            n_valid = int(indices.numel())
+            if 0 < n_valid < frames:
+                selected = self._run_spatial(
+                    qs.index_select(0, indices),
+                    ks.index_select(0, indices),
+                    vs.index_select(0, indices),
+                    coords_s.index_select(0, indices),
+                    mask_s.index_select(0, indices),
+                )
+                out_s = selected.new_zeros(frames, h, channels, self.head_dim)
+                out_s.index_copy_(0, indices, selected)
+            else:
+                out_s = self._run_spatial(qs, ks, vs, coords_s, mask_s)
+        else:
+            out_s = self._run_spatial(qs, ks, vs, coords_s, mask_s)
+        out_s = out_s.reshape(batch, times, h, channels, self.head_dim).permute(
+            0, 1, 3, 2, 4
+        )
+
+        # Temporal half: (B*C, h, T, head_dim)
+        rows = batch * channels
+        qt = query[:, :, :, h:, :].permute(0, 2, 3, 1, 4).reshape(
+            rows, h, times, self.head_dim
+        )
+        kt = key[:, :, :, h:, :].permute(0, 2, 3, 1, 4).reshape(
+            rows, h, times, self.head_dim
+        )
+        vt = value[:, :, :, h:, :].permute(0, 2, 3, 1, 4).reshape(
+            rows, h, times, self.head_dim
+        )
+        coords_t = coords.permute(0, 2, 1, 3).reshape(rows, times, 4)
+        mask_t = key_valid.permute(0, 2, 1).reshape(rows, times)
+        if self.sparse_temporal_frames and self.attn_dropout == 0.0:
+            row_valid = mask_t.any(dim=-1)
+            indices = torch.nonzero(row_valid, as_tuple=False).squeeze(1)
+            n_valid = int(indices.numel())
+            if 0 < n_valid < rows:
+                selected = self._run_temporal(
+                    qt.index_select(0, indices),
+                    kt.index_select(0, indices),
+                    vt.index_select(0, indices),
+                    coords_t.index_select(0, indices),
+                    mask_t.index_select(0, indices),
+                )
+                out_t = selected.new_zeros(rows, h, times, self.head_dim)
+                out_t.index_copy_(0, indices, selected)
+            else:
+                out_t = self._run_temporal(qt, kt, vt, coords_t, mask_t)
+        else:
+            out_t = self._run_temporal(qt, kt, vt, coords_t, mask_t)
+        out_t = out_t.reshape(batch, channels, h, times, self.head_dim).permute(
+            0, 3, 1, 2, 4
+        )
+
+        out = torch.cat((out_s, out_t), dim=3).reshape(
+            batch, times, channels, hidden
+        )
+        return self.wo(out)
+
+
 class QueryUnification(nn.Module):
     """LUNA-style learned-query channel unification.
 
@@ -924,6 +1189,8 @@ class TransformerBlock(nn.Module):
         layer_scale_init: float = 0.0,
         drop_path_rate: float = 0.0,
         conv_kernel: int = 0,
+        temporal_conv_kernel: int = 7,
+        temporal_conv_width: Optional[int] = None,
         window: int = 0,
         dilation: int = 1,
         shift: int = 0,
@@ -937,10 +1204,11 @@ class TransformerBlock(nn.Module):
         native_rmsnorm: bool = True,
     ):
         super().__init__()
-        if kind not in ("s", "t", "f", "h", "o"):
+        if kind not in ("s", "t", "f", "h", "o", "c", "p"):
             raise ValueError(
                 "block kind must be 's' (spatial), 't' (temporal), "
-                "'f' (full), 'h' (hydra SSM) or 'o' (oscillatory SSM)"
+                "'f' (full), 'h' (hydra SSM), 'o' (oscillatory SSM), "
+                "'c' (temporal conv) or 'p' (parallel criss-cross)"
             )
         if conv_kernel and kind != "t":
             raise ValueError("depthwise temporal conv is only valid for 't' blocks")
@@ -957,6 +1225,8 @@ class TransformerBlock(nn.Module):
                 "f": FullAttention,
                 "h": HydraTemporalSSM,
                 "o": OscillatoryTemporalSSM,
+                "c": TemporalConvMixer,
+                "p": ParallelCrissCrossAttention,
             }[kind]
         self.kind = kind
         attention_kwargs = dict(
@@ -1006,6 +1276,18 @@ class TransformerBlock(nn.Module):
                 coord_scale=coord_scale,
                 min_wavelength=min_wavelength,
                 max_wavelength=max_wavelength,
+            )
+        elif kind == "c":
+            attention_kwargs = dict(
+                hidden_size=hidden_size,
+                kernel_size=temporal_conv_kernel,
+                inner_dim=temporal_conv_width,
+                dropout=dropout,
+            )
+        elif kind == "p":
+            attention_kwargs.update(
+                sparse_spatial_frames=sparse_spatial_attention,
+                sparse_temporal_frames=sparse_temporal_attention,
             )
         self.attn = attention(**attention_kwargs)
         self.norm_attn = RMSNorm(
@@ -1113,6 +1395,8 @@ class HybridStack(nn.Module):
         layer_scale_init: float = 0.0,
         drop_path_rate: float = 0.0,
         conv_kernel: int = 0,
+        temporal_conv_kernel: int = 7,
+        temporal_conv_width: Optional[int] = None,
         temporal_window: int = 0,
         temporal_dilations: Sequence[int] = (1, 2, 4),
         temporal_shifts: Sequence[int] = (0, 1, -1),
@@ -1166,6 +1450,8 @@ class HybridStack(nn.Module):
                     layer_scale_init=layer_scale_init,
                     drop_path_rate=drop_path_rate,
                     conv_kernel=conv_kernel if kind == "t" else 0,
+                    temporal_conv_kernel=temporal_conv_kernel,
+                    temporal_conv_width=temporal_conv_width,
                     window=temporal_window if kind == "t" else 0,
                     dilation=dilation,
                     shift=shift,

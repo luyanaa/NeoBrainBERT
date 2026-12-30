@@ -99,6 +99,9 @@ class EEGDataConfig:
     # invariant across worker count and resume.  Streaming pretraining
     # should always set it; run_pretraining defaults it to trainer.seed.
     augment_seed: Optional[int] = None
+    # Optional sampling seed decoupling data order from trainer.seed (used
+    # by controlled multi-seed ablations).  None falls back to trainer.seed.
+    data_seed: Optional[int] = None
 
     def __post_init__(self) -> None:
         if not self.corpus_dir:
@@ -348,6 +351,7 @@ def run_pretraining(
         )
 
     seed = int(trainer_cfg.get("seed", 0))
+    sampling_seed = seed if data_cfg.data_seed is None else int(data_cfg.data_seed)
     if data_cfg.augment_seed is None:
         data_cfg.augment_seed = seed
 
@@ -399,7 +403,7 @@ def run_pretraining(
             ledger_path=os.path.join(output_dir, "stream_ledger.jsonl"),
             world_size=accelerator.num_processes,
             rank=accelerator.process_index,
-            seed=seed,
+            seed=sampling_seed,
             strict_determinism=bool(stream_cfg.get("strict_determinism", False)),
             manages_cache=accelerator.is_main_process,
             startup_timeout=float(stream_cfg.get("startup_timeout_seconds", 600.0)),
@@ -426,7 +430,7 @@ def run_pretraining(
             stream_consumer.dataset.root_dir,
             world_size=accelerator.num_processes,
             rank=accelerator.process_index,
-            seed=seed,
+            seed=sampling_seed,
         )
         if val_loader is not None:
             # Validation payloads are pinned in the store. Do not pin the
@@ -437,7 +441,7 @@ def run_pretraining(
             data_cfg,
             world_size=accelerator.num_processes,
             rank=accelerator.process_index,
-            seed=seed,
+            seed=sampling_seed,
         )
     accelerator.wait_for_everyone()
 

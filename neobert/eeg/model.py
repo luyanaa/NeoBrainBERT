@@ -71,6 +71,9 @@ class EEGModelConfig:
     # Depthwise temporal conv (brain2qwerty Conformer) and register tokens
     # (TSPulse / DINOv2).  Both are opt-in.
     conv_kernel: int = 0
+    # Pure temporal conv mixer parameters used only by kind='c' blocks.
+    temporal_conv_kernel: int = 7
+    temporal_conv_width: Optional[int] = None
     num_register_tokens: int = 0
     # S-CEReBrO-style windowed/dilated temporal attention.  0 keeps full
     # temporal attention; a positive value restricts each query to a local
@@ -113,10 +116,18 @@ class EEGModelConfig:
             self.layer_types = tuple(str(kind) for kind in self.layer_types)
         if len(self.layer_types) != self.num_hidden_layers:
             raise ValueError("layer_types must match num_hidden_layers")
-        if any(kind not in ("s", "t", "f", "h", "o") for kind in self.layer_types):
+        if any(kind not in ("s", "t", "f", "h", "o", "c", "p") for kind in self.layer_types):
             raise ValueError(
-                "layer_types entries must be 's', 't', 'f', 'h' or 'o'"
+                "layer_types entries must be 's', 't', 'f', 'h', 'o', 'c' or 'p'"
             )
+        if "p" in self.layer_types and self.num_attention_heads % 2 != 0:
+            raise ValueError(
+                "parallel criss-cross ('p') layers require an even num_attention_heads"
+            )
+        if self.temporal_conv_kernel < 1 or self.temporal_conv_kernel % 2 == 0:
+            raise ValueError("temporal_conv_kernel must be a positive odd integer")
+        if self.temporal_conv_width is not None and self.temporal_conv_width < 1:
+            raise ValueError("temporal_conv_width must be >= 1")
         if self.temporal_window < 0:
             raise ValueError("temporal_window must be >= 0")
         if not self.temporal_dilations or any(
@@ -226,6 +237,8 @@ class EEGNeoBERT(nn.Module):
             layer_scale_init=config.layer_scale_init,
             drop_path_rate=config.drop_path_rate,
             conv_kernel=config.conv_kernel,
+            temporal_conv_kernel=config.temporal_conv_kernel,
+            temporal_conv_width=config.temporal_conv_width,
             temporal_window=config.temporal_window,
             temporal_dilations=config.temporal_dilations,
             temporal_shifts=config.temporal_shifts,
@@ -496,8 +509,9 @@ class _CrossAttention(nn.Module):
         )
         k, v = kv.permute(2, 0, 3, 1, 4).unbind(dim=0)
         if self.q_norm is not None:
-            q = self.q_norm(q)
-            k = self.k_norm(k)
+            # Cast back to v.dtype so LayerNorm never upcasts bf16 SDPA.
+            q = self.q_norm(q).to(v.dtype)
+            k = self.k_norm(k).to(v.dtype)
         k = k.to(q.dtype)
         v = v.to(q.dtype)
 
@@ -594,6 +608,8 @@ class LUNAEGNeoBERT(nn.Module):
             layer_scale_init=config.layer_scale_init,
             drop_path_rate=config.drop_path_rate,
             conv_kernel=config.conv_kernel,
+            temporal_conv_kernel=config.temporal_conv_kernel,
+            temporal_conv_width=config.temporal_conv_width,
             temporal_window=config.temporal_window,
             temporal_dilations=config.temporal_dilations,
             temporal_shifts=config.temporal_shifts,

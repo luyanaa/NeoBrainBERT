@@ -1,0 +1,175 @@
+{
+  "arms": [
+    {
+      "config": "conf/ablation_5m/arm_a0_ts_baseline.yaml",
+      "encoder_params": 5376962,
+      "family": "baseline",
+      "id": "A0_TS",
+      "layout": "[t, s] x 6",
+      "model_type": "neobert",
+      "notes": "Locked F0 5M baseline (H=192, L=12, heads=4, intermediate=768, hybrid stem).",
+      "param_delta_pct": 0.0,
+      "param_delta_vs_base": 0,
+      "prefix": "CN5_A0_TS"
+    },
+    {
+      "config": "conf/ablation_5m/arm_a1_conv_t.yaml",
+      "encoder_params": 5391938,
+      "family": "A_temporal_mixer",
+      "id": "A1_CONV",
+      "layout": "[c, s] x 6",
+      "model_type": "neobert",
+      "notes": "Pure depthwise-separable temporal conv (pw-dw(k=7)-SiLU-pw, M=384) strictly replacing TemporalAttention; disclosed +0.279%.",
+      "param_delta_pct": 0.2785,
+      "param_delta_vs_base": 14976,
+      "prefix": "CN5_A1_CONV"
+    },
+    {
+      "config": "conf/ablation_5m/arm_b1_full_joint.yaml",
+      "encoder_params": 5376962,
+      "family": "B_spatiotemporal_topology",
+      "id": "B1_FULL",
+      "layout": "[f] x 12",
+      "model_type": "neobert",
+      "notes": "Joint full attention topology (4D AxisRoPE, exact iso-param). Report tok/s, peak VRAM & Pareto GPU-hours.",
+      "param_delta_pct": 0.0,
+      "param_delta_vs_base": 0,
+      "prefix": "CN5_B1_FULL"
+    },
+    {
+      "config": "conf/ablation_5m/arm_b2_parallel_cc.yaml",
+      "encoder_params": 5376962,
+      "family": "B_spatiotemporal_topology",
+      "id": "B2_PAR",
+      "layout": "[p] x 12",
+      "model_type": "neobert",
+      "notes": "Parallel Criss-Cross (2 xyz-RoPE spatial heads + 2 t-RoPE temporal heads, shared qkv/wo, no ACPE; exact iso-param).",
+      "param_delta_pct": 0.0,
+      "param_delta_vs_base": 0,
+      "prefix": "CN5_B2_PAR"
+    },
+    {
+      "config": "conf/ablation_5m/arm_c1_luna_q16.yaml",
+      "encoder_params": 5716802,
+      "family": "C_spatial_bottleneck",
+      "id": "C1_LUNA",
+      "layout": "LUNA Q=16, [t, s] x 6",
+      "model_type": "luna",
+      "notes": "LUNAEGNeoBERT(Q=16) native intermediate_size=768 (+6.320% params disclosed). Uses output_layers=depths (3/13 decoder taps).",
+      "param_delta_pct": 6.3203,
+      "param_delta_vs_base": 339840,
+      "prefix": "CN5_C1_LUNA"
+    }
+  ],
+  "artifact_sha256": {
+    "corpus_capacity_audit.json": "6708f9e26573e43949b15c21d00712c33a9890547c0efd9a574d50a993e8c4fb",
+    "eegmmidb_splits_v1.json": "8e7b302807756759dbc633a6a61b708de7c1d4c520b029d29ecc4f815ee7846c",
+    "power_simulation.json": "63b999031739ac7fbee19fd054678a9a29d5440cc10261ec6efce857b4537c12",
+    "source_overlap_audit.json": "a293885ce999cf6ecb0e949a6a4401a2668201b85765bd96062e9f4588e7000b"
+  },
+  "authorization_state": {
+    "archived_v01_d1_d4_status": "SUPERSEDED_BY_V1_STUDY (29M v0.1 records remain ARCHIVED_UNEXECUTED)",
+    "stage0_local_cpu": "COMPLETED",
+    "stage1_remote_gpu": "PENDING_PLANNER_AND_USER_GO",
+    "stage2_remote_gpu": "PENDING_STAGE1_LOCK"
+  },
+  "compute_and_lease": {
+    "host": "seeta-neobert (4x MTT S4000, 48 GiB each)",
+    "isolation_paths": {
+      "frozen_cache_root": "/root/autodl-tmp/NeoBERT_data/eeg_ablation_5m_g2499",
+      "l1_archive_root": "/root/autodl-tmp/NeoBERT_archive/ablation_5m_v1",
+      "logs_root": "/root/autodl-tmp/NeoBERT_logs/ablation_5m_v1",
+      "rule": "Never write into 29M v0.1 cache/logs/archive or modify 29M store/DB."
+    },
+    "lease_deadline_utc8": "2027-01-05 19:30:41 UTC+8"
+  },
+  "config_sha256": {
+    "arm_a0_ts_baseline.yaml": "c8a2cb695e6385240d756ab35449d2bbb3d74f99024b6efe2f263a7e597e177e",
+    "arm_a1_conv_t.yaml": "3a17b3a3cd9566ee4274e54f55ebf04a26b8e199f9aa9226c33134ad407709ad",
+    "arm_b1_full_joint.yaml": "3d10cf01ef6744bb497293506c64f431efb996342b9e8206b724dd8b87b5818a",
+    "arm_b2_parallel_cc.yaml": "f0be2e1ab86916132aacab90b6fb94a2a3ad1a59ef429d17b8a960313ebaeb55",
+    "arm_c1_luna_q16.yaml": "bae003ec60f002bcd87464c90f34f5942523f00c040e7fe7a989348b6bda7eb1",
+    "stream_frozen_g2499.yaml": "b436152b295f5617e6a7ed49b98a36c80499013bc930de8a4f61fb681a24fa11"
+  },
+  "donor_corpus": {
+    "checkpoint": "checkpoint_00038837_k4secrot",
+    "est_single_pass_post_dropout_tokens": 2021236443,
+    "generation": 2499,
+    "max_window_exposure": 4,
+    "overlap_status": "unresolved",
+    "pre_dropout_valid_tokens_train": 2245818270,
+    "train_windows": 1389450,
+    "val_windows_fixed_panel": 2747
+  },
+  "evaluation_contract": {
+    "component_primary": "student",
+    "component_secondary": "teacher_ema",
+    "dataset": "PhysioNet EEGMMIDB v1.0.0",
+    "decision_rules": {
+      "bootstrap": "10,000 paired subject bootstraps, seed 20261225",
+      "equivalent": "Bonferroni simultaneous 95% CI fully contained in [-0.01, +0.01]",
+      "inconclusive": "All other intervals (never equate p > 0.05 with equivalence)",
+      "inferior": "Bonferroni simultaneous 95% CI upper bound < -0.01 (and Holm p < 0.05)",
+      "practical_margin_delta": 0.01,
+      "superior": "Bonferroni simultaneous 95% CI lower bound > +0.01 (and Holm p < 0.05)",
+      "unit_of_inference": "canonical subject (N=84); never windows, folds, or seeds"
+    },
+    "dev_subjects": 21,
+    "locked_eval_cv": "5-fold subject-grouped (17, 17, 17, 17, 16)",
+    "locked_eval_subjects": 84,
+    "matched_random_init_control": "Per-arm freshly instantiated random encoder (seeds 42/43/44) reporting both BA_PT and net gain (BA_PT - BA_random).",
+    "primary_endpoint": "MI (runs 4,8,12; T1 vs T2) subject-macro Balanced Accuracy on N=84 locked pool, 4 contrasts vs A0_TS, Holm-Bonferroni alpha=0.05 (k=4).",
+    "primary_readout": "depth 12 / final_norm (tap 12), valid_mean pooling, L2 logistic regression (train-only StandardScaler, C selected via inner subject-grouped CV), readout seeds {42, 43, 44}",
+    "secondary_families": [
+      "EC/EO (runs 1 vs 2) subject-macro BA (separate Holm k=4 family)",
+      "Cross-montage ladder [64, 32, 19 (STANDARD_19), 8] (both re-referenced sensor drop and valid=False token drop; zero-adaptation primary readout)",
+      "Counterfactuals: temporal shuffle, temporal reversal, phase randomization, paired channel perm, signal-only perm, coord-only perm, zero-signal geometry baseline",
+      "Pareto efficiency frontier: BA & net gain vs measured wall-clock GPU-hours, tok/s, and peak VRAM",
+      "Fixed offline val panel J1-J4 & Panel B layer health (never live val/jepa_loss across arms)",
+      "Contingency: BNCI2014_001 Left/Right MI transfer benchmark (pending alias & access audit)"
+    ],
+    "secondary_readouts": [
+      "depth 6 / pre_final_norm (tap 5) valid_mean",
+      "lateralized V1/V4 (exploratory/secondary)"
+    ],
+    "split_sha256": "6cc3ab35b548ef52321fc8c859efa6ca38d9465ca368392984420b2fc9732e9e"
+  },
+  "schema": "neobrainbert-5m-ablation-preregistration/1",
+  "stage1_remote_commands": {
+    "freeze_g2499": "python3 scripts/rcist/freeze_training_cache.py --primary-cache-dir /root/autodl-tmp/NeoBERT_data/eeg_pretrain_29m/cache --primary-output-dir /root/autodl-tmp/NeoBERT_logs/pretrain_29m/run --target-root /root/autodl-tmp/NeoBERT_data/eeg_ablation_5m_g2499 --disk-reserve-bytes 161061273600",
+    "lr_scout_template": "MUSA_VISIBLE_DEVICES=0,1,2,3 OMP_NUM_THREADS=4 accelerate launch --config_file conf/accelerate_eeg_musa_4gpu_auto.yaml scripts/train_musa.py --config <ARM_YAML> --stream-config conf/ablation_5m/stream_frozen_g2499.yaml --set optimizer.lr=<LR> --set trainer.max_steps=<SCOUT_STEPS> --set scheduler.decay_steps=<SCOUT_STEPS> --set scheduler.warmup_steps=<SCOUT_WARMUP> --set trainer.seed=42 --set trainer.output_dir=<SCOUT_DIR>",
+    "microbench_template": "MUSA_VISIBLE_DEVICES=0,1,2,3 OMP_NUM_THREADS=4 accelerate launch --config_file conf/accelerate_eeg_musa_4gpu_auto.yaml scripts/train_musa.py --config <ARM_YAML> --stream-config conf/ablation_5m/stream_frozen_g2499.yaml --set trainer.max_steps=400 --set scheduler.decay_steps=400 --set trainer.milestones.enabled=false --set trainer.output_dir=<BENCH_DIR>"
+  },
+  "stage_completed": "Stage 0 (local CPU preparation, locked before any Stage 1/2 GPU execution)",
+  "study_id": "NeoBrainBERT-5M-Ablation-v1",
+  "training_contract": {
+    "augment_seed_fixed": 42,
+    "bucket_batch_sizes": {
+      "0": 32,
+      "1": 24,
+      "2": 16,
+      "3": 8
+    },
+    "data_seed_fixed": 42,
+    "degradation_rule": "If Stage 1 wall-clock projection exceeds lease headroom, lower B_target proportionally for ALL 5 arms simultaneously, recompute max_steps/decay_steps, and re-run LR scout if B shifts by >=2x. Never starve slow arms individually.",
+    "gradient_accumulation_steps": 2,
+    "lr_scout_budget_tokens": 100000000,
+    "lr_scout_grid": [
+      0.00015,
+      0.0003,
+      0.0005,
+      0.001
+    ],
+    "lr_scout_seed": 42,
+    "lr_scout_selection_rule": "Within each arm independently: lowest fixed offline J1-J4 validation JEPA loss passing Panel B health gates (finite grads, skipped_steps ~= 0, no collapse).",
+    "mixed_precision": "bf16",
+    "schedule_rule": "max_steps = round(B_target / measured_tokens_per_step); scheduler.decay_steps = max_steps; warmup_steps = round(0.05 * max_steps); complete cosine (NO exposure hard stop).",
+    "seeds_model_and_mask": [
+      42,
+      43,
+      44
+    ],
+    "stage2_execution_order": "Seed-interleaved: seed 42 (A0->A1->B1->B2->C1) -> seed 43 (all 5) -> seed 44 (all 5).",
+    "target_budget_B_valid_tokens": 1000000000
+  }
+}

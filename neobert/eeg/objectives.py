@@ -35,6 +35,7 @@ from .capacity import (
     sadl_excitation_loss,
 )
 from .ema import EMATarget
+from .model import LUNAEGNeoBERT
 from .heads import (
     CFMHead,
     DiCTTransform,
@@ -1106,10 +1107,25 @@ class EEGPretrainObjective(nn.Module):
             target_raw_tokens = tokens
 
         online_tokens = self._augment_online(tokens, valid, grid)
+        online_kwargs = (
+            {"output_layers": self.depths}
+            if isinstance(self.trunk, LUNAEGNeoBERT)
+            else {}
+        )
         online_states = _as_states(
             self.trunk(
-                online_tokens, coords=coords, mask=mask, valid=valid, grid=grid
+                online_tokens,
+                coords=coords,
+                mask=mask,
+                valid=valid,
+                grid=grid,
+                **online_kwargs,
             )
+        )
+        target_kwargs = (
+            {"output_layers": self.depths}
+            if isinstance(self.target.module, LUNAEGNeoBERT)
+            else {}
         )
         with torch.no_grad(), torch.autocast(
             device_type=tokens.device.type,
@@ -1126,6 +1142,7 @@ class EEGPretrainObjective(nn.Module):
                     mask=None,
                     valid=valid,
                     grid=grid,
+                    **target_kwargs,
                 )
             )
 
@@ -1323,6 +1340,7 @@ class EEGPretrainObjective(nn.Module):
                             mask=mask,
                             valid=view_valid,
                             grid=grid,
+                            **online_kwargs,
                         )
                     )
                     self._check_taps(
@@ -1500,6 +1518,7 @@ class EEGPretrainObjective(nn.Module):
                         mask=None,
                         valid=valid,
                         grid=grid,
+                        **target_kwargs,
                     )
                 )
                 self._check_taps(

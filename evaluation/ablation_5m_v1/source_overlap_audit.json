@@ -1,0 +1,423 @@
+{
+  "claim_policy": "Report downstream EEGMMIDB (and BNCI2014_001 if added) strictly as 'cross-subject/cross-dataset transfer'. Do NOT claim 'OOD-Unseen' until alias and signal-level deduplication closes.",
+  "downstream_targets_exact_name_matches": {
+    "bnci2014_001": [],
+    "eegmmidb": []
+  },
+  "heldout_datasets_declared": [
+    "bcic_2a",
+    "bnci2014_001",
+    "chb_mit",
+    "faced",
+    "isruc_sleep",
+    "seed",
+    "siena",
+    "sleep_edf",
+    "tuab",
+    "tuev"
+  ],
+  "heldout_exact_intersection_with_pretrain": [],
+  "mi_adjacent_pretrain_datasets": [
+    {
+      "actual_consumed_valid_tokens": 44796450,
+      "dataset": "bnci2015_009",
+      "pre_tokens_total": 12440160,
+      "recordings": 208,
+      "splits": [
+        "train"
+      ],
+      "windows": 7162
+    },
+    {
+      "actual_consumed_valid_tokens": 26167170,
+      "dataset": "bnci2015_010",
+      "pre_tokens_total": 7270380,
+      "recordings": 112,
+      "splits": [
+        "train"
+      ],
+      "windows": 3862
+    },
+    {
+      "actual_consumed_valid_tokens": 51426630,
+      "dataset": "bnci2016_002",
+      "pre_tokens_total": 14286450,
+      "recordings": 223,
+      "splits": [
+        "train"
+      ],
+      "windows": 8077
+    },
+    {
+      "actual_consumed_valid_tokens": 37314000,
+      "dataset": "bnci2020_001",
+      "pre_tokens_total": 10365900,
+      "recordings": 166,
+      "splits": [
+        "train"
+      ],
+      "windows": 5693
+    },
+    {
+      "actual_consumed_valid_tokens": 8713380,
+      "dataset": "bnci2020_002",
+      "pre_tokens_total": 2420880,
+      "recordings": 86,
+      "splits": [
+        "train"
+      ],
+      "windows": 2992
+    },
+    {
+      "actual_consumed_valid_tokens": 49887990,
+      "dataset": "bnci2024_001",
+      "pre_tokens_total": 13861200,
+      "recordings": 233,
+      "splits": [
+        "train"
+      ],
+      "windows": 8001
+    },
+    {
+      "actual_consumed_valid_tokens": 64816740,
+      "dataset": "bnci2025_001",
+      "pre_tokens_total": 18004380,
+      "recordings": 281,
+      "splits": [
+        "train"
+      ],
+      "windows": 10020
+    },
+    {
+      "actual_consumed_valid_tokens": 30555930,
+      "dataset": "brandl2020",
+      "pre_tokens_total": 8489310,
+      "recordings": 171,
+      "splits": [
+        "train"
+      ],
+      "windows": 4649
+    },
+    {
+      "actual_consumed_valid_tokens": 39653010,
+      "dataset": "dreyer2023a_b_c",
+      "pre_tokens_total": 11015130,
+      "recordings": 499,
+      "splits": [
+        "train"
+      ],
+      "windows": 13623
+    },
+    {
+      "actual_consumed_valid_tokens": 27760500,
+      "dataset": "grossewentrup2009",
+      "pre_tokens_total": 7712910,
+      "recordings": 60,
+      "splits": [
+        "train"
+      ],
+      "windows": 2009
+    },
+    {
+      "actual_consumed_valid_tokens": 20296350,
+      "dataset": "guttmann_mi",
+      "pre_tokens_total": 5629170,
+      "recordings": 125,
+      "splits": [
+        "train"
+      ],
+      "windows": 3140
+    },
+    {
+      "actual_consumed_valid_tokens": 24376590,
+      "dataset": "hefmiich2025",
+      "pre_tokens_total": 6768870,
+      "recordings": 194,
+      "splits": [
+        "train"
+      ],
+      "windows": 7122
+    },
+    {
+      "actual_consumed_valid_tokens": 88915830,
+      "dataset": "highgamma",
+      "pre_tokens_total": 25980900,
+      "recordings": 220,
+      "splits": [
+        "train"
+      ],
+      "windows": 6875
+    },
+    {
+      "actual_consumed_valid_tokens": 346506480,
+      "dataset": "jeong2020",
+      "pre_tokens_total": 100064130,
+      "recordings": 1513,
+      "splits": [
+        "train"
+      ],
+      "windows": 54792
+    },
+    {
+      "actual_consumed_valid_tokens": 22904220,
+      "dataset": "kaya",
+      "pre_tokens_total": 6361050,
+      "recordings": 298,
+      "splits": [
+        "train"
+      ],
+      "windows": 11204
+    },
+    {
+      "actual_consumed_valid_tokens": 11929260,
+      "dataset": "kumar2024",
+      "pre_tokens_total": 3312540,
+      "recordings": 362,
+      "splits": [
+        "train"
+      ],
+      "windows": 5034
+    },
+    {
+      "actual_consumed_valid_tokens": 6427740,
+      "dataset": "lee2024",
+      "pre_tokens_total": 1784040,
+      "recordings": 716,
+      "splits": [
+        "train"
+      ],
+      "windows": 2105
+    },
+    {
+      "actual_consumed_valid_tokens": 39860940,
+      "dataset": "ofner2017",
+      "pre_tokens_total": 11075460,
+      "recordings": 309,
+      "splits": [
+        "train"
+      ],
+      "windows": 6098
+    },
+    {
+      "actual_consumed_valid_tokens": 19599780,
+      "dataset": "ofner_upperlimb",
+      "pre_tokens_total": 5445930,
+      "recordings": 290,
+      "splits": [
+        "train"
+      ],
+      "windows": 5905
+    },
+    {
+      "actual_consumed_valid_tokens": 343589070,
+      "dataset": "openbmi",
+      "pre_tokens_total": 95450250,
+      "recordings": 1778,
+      "splits": [
+        "train"
+      ],
+      "windows": 52562
+    },
+    {
+      "actual_consumed_valid_tokens": 18157740,
+      "dataset": "weibo2014",
+      "pre_tokens_total": 5045910,
+      "recordings": 76,
+      "splits": [
+        "train"
+      ],
+      "windows": 2819
+    },
+    {
+      "actual_consumed_valid_tokens": 133794240,
+      "dataset": "zhou2020",
+      "pre_tokens_total": 37174920,
+      "recordings": 839,
+      "splits": [
+        "train"
+      ],
+      "windows": 20470
+    }
+  ],
+  "overlap_status": "unresolved",
+  "pretrain_dataset_count": 116,
+  "pretrain_datasets": [
+    "aguilera",
+    "ahphy_sleep",
+    "bi2014b",
+    "bnci2015_009",
+    "bnci2015_010",
+    "bnci2016_002",
+    "bnci2020_001",
+    "bnci2020_002",
+    "bnci2024_001",
+    "bnci2025_001",
+    "brandl2020",
+    "castilloscvep",
+    "chang2025",
+    "chen2017singleflicker",
+    "chineseeeg2",
+    "dreyer2023a_b_c",
+    "ds002721",
+    "ds002778",
+    "ds003061",
+    "ds003490",
+    "ds003626",
+    "ds003751",
+    "ds003774",
+    "ds003825",
+    "ds004504",
+    "ds004621",
+    "ds004718",
+    "ds004952",
+    "ds005170",
+    "ds005280",
+    "ds005286",
+    "ds005289",
+    "ds005291",
+    "ds005292",
+    "ds005293",
+    "ds005385",
+    "ds005505",
+    "ds005506",
+    "ds005507",
+    "ds005508",
+    "ds005509",
+    "ds005510",
+    "ds005511",
+    "ds005512",
+    "ds005514",
+    "ds005515",
+    "ds005540",
+    "ds006036",
+    "ds006465",
+    "ds007012",
+    "ds007020",
+    "ds007052",
+    "ds007056",
+    "ds007069",
+    "ds007096",
+    "ds007137",
+    "ds007139",
+    "ds007221",
+    "ds007526",
+    "ds008730",
+    "ds008809",
+    "ds008875",
+    "ds009198",
+    "epflp300",
+    "erpcore",
+    "gao2026",
+    "grossewentrup2009",
+    "guttmann_mi",
+    "guttmann_p300_4l",
+    "guttmann_p300_5l",
+    "guttmann_ssvep",
+    "hefmiich2025",
+    "helsinki",
+    "highgamma",
+    "hinss2021",
+    "jeong2020",
+    "kaneshiro2015",
+    "karaone",
+    "kaya",
+    "kojima2024b",
+    "kumar2024",
+    "lee2021mobile_erp",
+    "lee2024",
+    "lemon",
+    "liu2020beta",
+    "liu2022",
+    "liu2024",
+    "liu2025",
+    "ma2020",
+    "mainsah2025",
+    "mamem",
+    "meditation",
+    "mipdb",
+    "nmed_t",
+    "nmt",
+    "ofner2017",
+    "ofner_upperlimb",
+    "openbmi",
+    "openmiir",
+    "rozado2015",
+    "sadt_driving",
+    "sosulski2019",
+    "speier2017",
+    "tdbrain",
+    "thielen2015",
+    "things2",
+    "wairagkar2018",
+    "wang2016",
+    "wang2021",
+    "weibo2014",
+    "yang2025",
+    "yi2025",
+    "zhou2020",
+    "zuco1",
+    "zuco2",
+    "zuo2025"
+  ],
+  "rest_or_val_adjacent_pretrain_datasets": [
+    {
+      "actual_consumed_valid_tokens": 93697050,
+      "dataset": "lemon",
+      "pre_tokens_total": 27174720,
+      "recordings": 432,
+      "splits": [
+        "train",
+        "val"
+      ],
+      "windows": 14860
+    },
+    {
+      "actual_consumed_valid_tokens": 41514300,
+      "dataset": "meditation",
+      "pre_tokens_total": 11531100,
+      "recordings": 170,
+      "splits": [
+        "train"
+      ],
+      "windows": 6008
+    },
+    {
+      "actual_consumed_valid_tokens": 130284330,
+      "dataset": "mipdb",
+      "pre_tokens_total": 36192420,
+      "recordings": 1203,
+      "splits": [
+        "train"
+      ],
+      "windows": 20428
+    },
+    {
+      "actual_consumed_valid_tokens": 59212230,
+      "dataset": "nmt",
+      "pre_tokens_total": 18211920,
+      "recordings": 2643,
+      "splits": [
+        "train",
+        "val"
+      ],
+      "windows": 40848
+    },
+    {
+      "actual_consumed_valid_tokens": 56753310,
+      "dataset": "tdbrain",
+      "pre_tokens_total": 17346600,
+      "recordings": 2789,
+      "splits": [
+        "train"
+      ],
+      "windows": 22384
+    }
+  ],
+  "schema": "neobrainbert-5m-ablation-source-overlap/1",
+  "source_balance_datasets_sha256": "a1361284c52d276b04bef8e47af001d0a6ee46950df9a9c26ce615d96b3f4ccd",
+  "source_recovery_splits_sha256": "dc2fb4f2dd50eaba937dbb61391966973e8258d85222d44feaea11631a06f0ca",
+  "unresolved_reasons": [
+    "Name-level absence of eegmmidb/physionetmi/bnci2014_001/bcic_2a does not rule out repackaged releases, dataset aliases, or duplicate source recordings inside the 116 pretraining datasets (e.g. OpenNeuro ds* IDs or composite benchmarks).",
+    "Raw EEG signal-hash and interval-level cross-dataset deduplication has not been executed."
+  ]
+}
