@@ -294,22 +294,101 @@ def _select_c_binary(x_tr: np.ndarray, y_tr: np.ndarray, s_tr: np.ndarray, c_gri
     return best_c
 
 
-def _eval_linear_loso(feats: np.ndarray, ds: EvalEpochDataset, splits, *, background_subsampled: bool) -> Dict[str, Any]:
+def _sync_outer_fold_ids(splits, n: int) -> np.ndarray:
+    fold_ids = np.full(int(n), -1, dtype=np.int64)
+    for fi, sp in enumerate(splits):
+        fold_ids[np.asarray(sp.test_idx, dtype=np.int64)] = int(fi)
+    return fold_ids
+
+
+def _eval_linear_loso_detail(
+    feats: np.ndarray,
+    ds: EvalEpochDataset,
+    splits,
+    *,
+    background_subsampled: bool,
+    fixed_c: Optional[float] = None,
+) -> Dict[str, Any]:
+    """LOSO linear probe with optional fixed C and inner-OOF logits saved for calibration.
+
+    ``test_logits`` are outer-fold test predictions (one fold per patient).
+    ``inner_folds[fi]`` stores inner patient-grouped OOF logits for the outer training fold
+    so thresholds / Platt parameters can be selected without touching the test patient.
+    """
     x = np.asarray(feats, dtype=np.float64)
     y = np.asarray(ds.labels, dtype=np.int64)
     subjs = np.asarray(ds.subject_ids)
-    probs = np.zeros((len(y), 2), dtype=np.float64)
-    logits = np.zeros(len(y), dtype=np.float64)
-    for sp in splits:
-        tr, te = sp.train_idx, sp.test_idx
-        c_best = _select_c_binary(x[tr], y[tr], subjs[tr])
+    n = int(len(y))
+    probs = np.zeros((n, 2), dtype=np.float64)
+    logits = np.zeros(n, dtype=np.float64)
+    fold_ids = _sync_outer_fold_ids(splits, n)
+    c_bests: List[float] = []
+    inner_folds: List[Dict[str, Any]] = []
+
+    for fi, sp in enumerate(splits):
+        tr = np.asarray(sp.train_idx, dtype=np.int64)
+        te = np.asarray(sp.test_idx, dtype=np.int64)
+        c_best = float(fixed_c) if fixed_c is not None else float(_select_c_binary(x[tr], y[tr], subjs[tr]))
+        c_bests.append(c_best)
         pr, lg = _fit_logreg_binary_logits(x[tr], y[tr], x[te], c_val=c_best)
         probs[te] = pr
         logits[te] = lg
-    return compute_seizure_diagnostics(y, probs, logits, ds.subject_ids, ds=ds, background_subsampled=background_subsampled)
+
+        inner_logits = np.full(tr.size, np.nan, dtype=np.float64)
+        inner_valid = np.zeros(tr.size, dtype=bool)
+        uniq_s = np.unique(subjs[tr])
+        if uniq_s.size >= 2:
+            n_sp = min(3, int(uniq_s.size))
+            for ti, vi in GroupKFold(n_splits=n_sp).split(x[tr], y[tr], subjs[tr]):
+                if np.unique(y[tr][ti]).size < 2 or np.unique(y[tr][vi]).size < 2:
+                    continue
+                _pr_i, lg_i = _fit_logreg_binary_logits(
+                    x[tr][ti], y[tr][ti], x[tr][vi], c_val=c_best
+                )
+                inner_logits[vi] = lg_i
+                inner_valid[vi] = True
+        inner_folds.append(
+            {
+                "fold_index": int(fi),
+                "train_idx": tr,
+                "inner_logits": inner_logits,
+                "inner_valid": inner_valid,
+            }
+        )
+
+    diag = compute_seizure_diagnostics(
+        y, probs, logits, ds.subject_ids, ds=ds, background_subsampled=background_subsampled
+    )
+    return {
+        "diagnostics": diag,
+        "test_logits": logits,
+        "test_probs": probs,
+        "outer_fold_ids": fold_ids,
+        "c_bests": c_bests,
+        "inner_folds": inner_folds,
+    }
 
 
-def _eval_late_fusion_loso(
+def _eval_linear_loso(feats: np.ndarray, ds: EvalEpochDataset, splits, *, background_subsampled: bool) -> Dict[str, Any]:
+    return _eval_linear_loso_detail(
+        feats, ds, splits, background_subsampled=background_subsampled
+    )["diagnostics"]
+
+
+def _eval_linear_loso_fixed_c(
+    feats: np.ndarray,
+    ds: EvalEpochDataset,
+    splits,
+    *,
+    background_subsampled: bool,
+    c_val: float = 1.0,
+) -> Dict[str, Any]:
+    return _eval_linear_loso_detail(
+        feats, ds, splits, background_subsampled=background_subsampled, fixed_c=float(c_val)
+    )
+
+
+def _eval_late_fusion_loso_detail(
     feats_r0: np.ndarray,
     feats_rms: np.ndarray,
     ds: EvalEpochDataset,
@@ -317,15 +396,24 @@ def _eval_late_fusion_loso(
     *,
     background_subsampled: bool,
 ) -> Dict[str, Any]:
-    """Leak-free outer-train inner-OOF logit stacking of R0 + raw_rms_only."""
+    """Leak-free outer-train inner-OOF logit stacking of R0 + raw_rms_only.
+
+    Also produces inner-OOF fusion logits on each outer training fold (by cross-validating
+    the second-level stacker over the outer-train base OOF logits) for threshold/Platt calibration.
+    """
     xa = np.asarray(feats_r0, dtype=np.float64)
     xb = np.asarray(feats_rms, dtype=np.float64)
     y = np.asarray(ds.labels, dtype=np.int64)
     subjs = np.asarray(ds.subject_ids)
-    probs = np.zeros((len(y), 2), dtype=np.float64)
-    logits = np.zeros(len(y), dtype=np.float64)
-    for sp in splits:
-        tr, te = sp.train_idx, sp.test_idx
+    n = int(len(y))
+    probs = np.zeros((n, 2), dtype=np.float64)
+    logits = np.zeros(n, dtype=np.float64)
+    fold_ids = _sync_outer_fold_ids(splits, n)
+    inner_folds: List[Dict[str, Any]] = []
+
+    for fi, sp in enumerate(splits):
+        tr = np.asarray(sp.train_idx, dtype=np.int64)
+        te = np.asarray(sp.test_idx, dtype=np.int64)
         s_tr = subjs[tr]
         uniq_s = np.unique(s_tr)
         if uniq_s.size >= 2:
@@ -343,6 +431,7 @@ def _eval_late_fusion_loso(
         else:
             z_tr = np.zeros((0, 2), dtype=np.float64)
             y_z = np.zeros(0, dtype=np.int64)
+            valid_oof = np.zeros(tr.size, dtype=bool)
         _, te_a = _fit_logreg_binary_logits(xa[tr], y[tr], xa[te], c_val=1.0)
         _, te_b = _fit_logreg_binary_logits(xb[tr], y[tr], xb[te], c_val=1.0)
         z_te = np.stack([te_a, te_b], axis=1)
@@ -354,22 +443,119 @@ def _eval_late_fusion_loso(
             pr = np.stack([1.0 - p1, p1], axis=1)
         probs[te] = pr
         logits[te] = lg
-    return compute_seizure_diagnostics(y, probs, logits, ds.subject_ids, ds=ds, background_subsampled=background_subsampled)
+
+        inner_logits = np.full(tr.size, np.nan, dtype=np.float64)
+        inner_valid = np.zeros(tr.size, dtype=bool)
+        if valid_oof.any():
+            s_z = s_tr[valid_oof]
+            uniq_z = np.unique(s_z)
+            if uniq_z.size >= 2 and y_z.size >= 4 and np.unique(y_z).size >= 2:
+                pos_valid = np.nonzero(valid_oof)[0]
+                for zi, zv in GroupKFold(n_splits=min(3, int(uniq_z.size))).split(z_tr, y_z, s_z):
+                    if np.unique(y_z[zi]).size < 2 or np.unique(y_z[zv]).size < 2:
+                        continue
+                    _pr_z, lg_z = _fit_logreg_binary_logits(z_tr[zi], y_z[zi], z_tr[zv], c_val=1.0)
+                    pos = pos_valid[zv]
+                    inner_logits[pos] = lg_z
+                    inner_valid[pos] = True
+        inner_folds.append(
+            {
+                "fold_index": int(fi),
+                "train_idx": tr,
+                "inner_logits": inner_logits,
+                "inner_valid": inner_valid,
+            }
+        )
+
+    diag = compute_seizure_diagnostics(
+        y, probs, logits, ds.subject_ids, ds=ds, background_subsampled=background_subsampled
+    )
+    return {
+        "diagnostics": diag,
+        "test_logits": logits,
+        "test_probs": probs,
+        "outer_fold_ids": fold_ids,
+        "c_bests": [1.0] * len(splits),
+        "inner_folds": inner_folds,
+    }
 
 
-def _eval_latent_csp_loso(g_tc: np.ndarray, ds: EvalEpochDataset, splits, *, background_subsampled: bool) -> Dict[str, Any]:
+def _eval_late_fusion_loso(
+    feats_r0: np.ndarray,
+    feats_rms: np.ndarray,
+    ds: EvalEpochDataset,
+    splits,
+    *,
+    background_subsampled: bool,
+) -> Dict[str, Any]:
+    return _eval_late_fusion_loso_detail(
+        feats_r0, feats_rms, ds, splits, background_subsampled=background_subsampled
+    )["diagnostics"]
+
+
+def _eval_latent_csp_loso_detail(
+    g_tc: np.ndarray,
+    ds: EvalEpochDataset,
+    splits,
+    *,
+    background_subsampled: bool,
+) -> Dict[str, Any]:
     gm = np.asarray(g_tc, dtype=np.float64)
     trs = np.maximum(np.trace(gm, axis1=1, axis2=2), 1e-12)
     g_tn = gm / trs[:, None, None]
     y = np.asarray(ds.labels, dtype=np.int64)
-    probs = np.zeros((len(y), 2), dtype=np.float64)
-    logits = np.zeros(len(y), dtype=np.float64)
-    for sp in splits:
-        tr, te = sp.train_idx, sp.test_idx
+    subjs = np.asarray(ds.subject_ids)
+    n = int(len(y))
+    probs = np.zeros((n, 2), dtype=np.float64)
+    logits = np.zeros(n, dtype=np.float64)
+    fold_ids = _sync_outer_fold_ids(splits, n)
+    inner_folds: List[Dict[str, Any]] = []
+
+    for fi, sp in enumerate(splits):
+        tr = np.asarray(sp.train_idx, dtype=np.int64)
+        te = np.asarray(sp.test_idx, dtype=np.int64)
         _preds, lg_2, pr_2 = _fit_predict_csp_scores(gm[tr], g_tn[tr], y[tr], gm[te], n_cls=2)
         probs[te] = pr_2
         logits[te] = (lg_2[:, 1] - lg_2[:, 0]).astype(np.float64)
-    return compute_seizure_diagnostics(y, probs, logits, ds.subject_ids, ds=ds, background_subsampled=background_subsampled)
+
+        inner_logits = np.full(tr.size, np.nan, dtype=np.float64)
+        inner_valid = np.zeros(tr.size, dtype=bool)
+        uniq_s = np.unique(subjs[tr])
+        if uniq_s.size >= 2:
+            for ti, vi in GroupKFold(n_splits=min(3, int(uniq_s.size))).split(gm[tr], y[tr], subjs[tr]):
+                if np.unique(y[tr][ti]).size < 2:
+                    continue
+                _p, lg_i, _pr_i = _fit_predict_csp_scores(
+                    gm[tr][ti], g_tn[tr][ti], y[tr][ti], gm[tr][vi], n_cls=2
+                )
+                inner_logits[vi] = (lg_i[:, 1] - lg_i[:, 0]).astype(np.float64)
+                inner_valid[vi] = True
+        inner_folds.append(
+            {
+                "fold_index": int(fi),
+                "train_idx": tr,
+                "inner_logits": inner_logits,
+                "inner_valid": inner_valid,
+            }
+        )
+
+    diag = compute_seizure_diagnostics(
+        y, probs, logits, ds.subject_ids, ds=ds, background_subsampled=background_subsampled
+    )
+    return {
+        "diagnostics": diag,
+        "test_logits": logits,
+        "test_probs": probs,
+        "outer_fold_ids": fold_ids,
+        "c_bests": [float("nan")] * len(splits),
+        "inner_folds": inner_folds,
+    }
+
+
+def _eval_latent_csp_loso(g_tc: np.ndarray, ds: EvalEpochDataset, splits, *, background_subsampled: bool) -> Dict[str, Any]:
+    return _eval_latent_csp_loso_detail(
+        g_tc, ds, splits, background_subsampled=background_subsampled
+    )["diagnostics"]
 
 
 def _extract_model_seizure_feats(
@@ -397,6 +583,66 @@ def _extract_model_seizure_feats(
     return {"vm": vm_d, "sd": sd_d, "gram": g_d, "rms2": rms2}
 
 
+def _save_cohort_logits_arrays(
+    logits_dir: Path,
+    cid: str,
+    ds: EvalEpochDataset,
+    splits,
+    *,
+    background_subsampled: bool,
+    max_bg_windows: Optional[int],
+) -> None:
+    """Persist per-window cohort arrays + event metadata for CPU calibration post-processing."""
+    logits_dir.mkdir(parents=True, exist_ok=True)
+    fold_ids = _sync_outer_fold_ids(splits, len(ds))
+    np.savez_compressed(
+        str(logits_dir / f"cohort_{cid}.npz"),
+        labels=np.asarray(ds.labels, dtype=np.int64),
+        subject_ids=np.asarray(ds.subject_ids, dtype=str),
+        recording_ids=np.asarray(ds.recording_ids, dtype=str),
+        starts_sec=np.asarray(ds.starts_sec, dtype=np.float64),
+        ends_sec=np.asarray(ds.ends_sec, dtype=np.float64),
+        fold_ids=fold_ids,
+    )
+    ev_map = ds.metadata.get("events_by_recording", {}) or {}
+    dur_map = ds.metadata.get("duration_hours_by_recording", {}) or {}
+    meta = {
+        "cohort": cid,
+        "n_samples": int(len(ds)),
+        "n_positive": int((np.asarray(ds.labels) == 1).sum()),
+        "subjects": sorted(set(str(x) for x in ds.subject_ids)),
+        "n_outer_folds": int(len(splits)),
+        "background_subsampled": bool(background_subsampled),
+        "max_bg_windows_per_file": max_bg_windows,
+        "events_by_recording": {
+            str(k): [[float(a), float(b)] for a, b in v] for k, v in ev_map.items()
+        },
+        "duration_hours_by_recording": {str(k): float(v) for k, v in dur_map.items()},
+    }
+    (logits_dir / f"cohort_{cid}_meta.json").write_text(
+        json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
+def _save_logits_bundle(path: Path, detail_map: Dict[str, Dict[str, Any]]) -> None:
+    """Persist OOF test logits and inner-OOF train-fold logits for all readouts of one model/cohort."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    arrays: Dict[str, np.ndarray] = {}
+    for rname, det in detail_map.items():
+        arrays[f"{rname}__test_logits"] = np.asarray(det["test_logits"], dtype=np.float64)
+        c_bests = det.get("c_bests") or []
+        arrays[f"{rname}__c_bests"] = np.asarray(c_bests, dtype=np.float64)
+        for fi, inner in enumerate(det.get("inner_folds") or []):
+            arrays[f"{rname}__fold{fi}__train_idx"] = np.asarray(inner["train_idx"], dtype=np.int64)
+            arrays[f"{rname}__fold{fi}__inner_logits"] = np.asarray(
+                inner["inner_logits"], dtype=np.float64
+            )
+            arrays[f"{rname}__fold{fi}__inner_valid"] = np.asarray(
+                inner["inner_valid"], dtype=bool
+            )
+    np.savez_compressed(str(path), **arrays)
+
+
 def _render_md(payload: Dict[str, Any]) -> str:
     lines: List[str] = [
         "# Seizure AP Decomposition & Readout Audit (`CHB-MIT`, `Siena` Confirmation Pilots)",
@@ -406,6 +652,8 @@ def _render_md(payload: Dict[str, Any]) -> str:
         "> - `overlap_status = unresolved`.",
         "> - `within_fold_zscore_pooled_ap` is **transductive scale diagnostic only** (`transductive_scale_diagnostic_only = True`).",
         f"> - `background_subsampled = {payload.get('background_subsampled')}` (when `True`, treat `FA/24h` as subsampled estimate only; rerun with `--full-continuous-fa` for true continuous `FA/24h`).",
+        "> - Readouts suffixed `_c1` are fixed-`C=1` linear controls (single-model R0 and raw-signal baselines); they isolate the fusion benefit from inner-fold AP hyperparameter selection.",
+        f"> - Per-window outer-test and inner-train-OOF logits are saved under `{payload.get('logits_dir')}` for the CPU `Seizure Calibration Audit` (`C0-C5`).",
         "",
     ]
     for cid in ("chb_mit", "siena"):
@@ -447,6 +695,12 @@ def main() -> int:
     parser.add_argument("--full-continuous-fa", action="store_true")
     parser.add_argument("--device", choices=["auto", "mps", "cpu"], default="auto")
     parser.add_argument("--out-prefix", type=Path, default=REPO_ROOT / "evaluation" / "v0_2_29m" / "diagnostics" / "seizure_ap_audit")
+    parser.add_argument(
+        "--logits-dir",
+        type=Path,
+        default=REPO_ROOT / "evaluation" / "v0_2_29m" / "diagnostics" / "seizure_ap_logits",
+        help="Directory for per-window OOF and inner-train-OOF logits (CPU calibration input).",
+    )
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
 
@@ -469,6 +723,8 @@ def main() -> int:
             "cohorts": {},
         }
     )
+    payload["logits_dir"] = str(args.logits_dir)
+    payload["logits_schema"] = "per-window outer-test logits + inner-train-OOF logits v1"
 
     ref_trunk, _, _ = load_l1_trunk(model_specs[0][1], component="student", device=torch.device("cpu"))
     cohort_loaders = [
@@ -513,21 +769,46 @@ def main() -> int:
                     "n_positive": int((ds_nat.labels == 1).sum()),
                     "n_subjects": int(len(ds_nat.unique_subjects)),
                     "signal_baselines": {},
+                    "signal_baselines_c1": {},
                     "models": {},
                 },
             )
+            c_entry.setdefault("signal_baselines_c1", {})
+            _save_cohort_logits_arrays(
+                args.logits_dir,
+                cid,
+                ds_nat,
+                sps,
+                background_subsampled=bg_sub,
+                max_bg_windows=max_bg,
+            )
+            sig_details: Dict[str, Dict[str, Any]] = {}
             for bname, bf in sig_feats.items():
+                det = _eval_linear_loso_detail(bf, ds_nat, sps, background_subsampled=bg_sub)
+                sig_details[bname] = det
                 if not (args.resume and bname in c_entry["signal_baselines"]):
-                    c_entry["signal_baselines"][bname] = _eval_linear_loso(bf, ds_nat, sps, background_subsampled=bg_sub)
+                    c_entry["signal_baselines"][bname] = det["diagnostics"]
+                det_c1 = _eval_linear_loso_fixed_c(
+                    bf, ds_nat, sps, background_subsampled=bg_sub, c_val=1.0
+                )
+                sig_details[f"{bname}_c1"] = det_c1
+                c_entry["signal_baselines_c1"][f"{bname}_c1"] = det_c1["diagnostics"]
+            _save_logits_bundle(args.logits_dir / f"signal_baselines_{cid}.npz", sig_details)
             _write_json_atomic(out_json, payload)
             caches[cid] = {"ds": ds_nat, "splits": sps, "precomp": precomp, "raw_rms_only": sig_feats["raw_rms_only"]}
     finally:
         _free_model(ref_trunk, torch.device("cpu"))
 
     for mname, bdir, comp, gamma in model_specs:
-        need = any(mname not in payload["cohorts"][cid]["models"] for cid in caches)
+        need = any(
+            (
+                mname not in payload["cohorts"][cid]["models"]
+                or not (args.logits_dir / f"{mname}_{cid}.npz").is_file()
+            )
+            for cid in caches
+        )
         if args.resume and not need:
-            print(f"[skip] {mname}: already complete", flush=True)
+            print(f"[skip] {mname}: already complete (including logits)", flush=True)
             continue
         print(f"[load] {mname}: {bdir} ({comp}, gamma={gamma}) on {dev}", flush=True)
         model, _, _ = load_l1_trunk(bdir, component=comp, device=dev)
@@ -537,7 +818,16 @@ def main() -> int:
         try:
             with apply_spectral_gamma(model, gamma):
                 for cid, cc in caches.items():
-                    if args.resume and mname in payload["cohorts"][cid]["models"]:
+                    logits_path = args.logits_dir / f"{mname}_{cid}.npz"
+                    if (
+                        args.resume
+                        and mname in payload["cohorts"][cid]["models"]
+                        and logits_path.is_file()
+                    ):
+                        print(
+                            f"  [resume-skip] {mname}/{cid} (metrics + logits present)",
+                            flush=True,
+                        )
                         continue
                     t0 = time.perf_counter()
                     ext = _extract_model_seizure_feats(model, cc["precomp"], cc["ds"].channel_names, dev)
@@ -547,23 +837,44 @@ def main() -> int:
                     r2_l = np.concatenate([vm_l, ext["sd"]["last"]], axis=1)
                     r2_ml = np.concatenate([vm_ml, ext["sd"]["mid"], ext["sd"]["last"]], axis=1)
                     ds, sps = cc["ds"], cc["splits"]
-                    readouts = {
-                        "R0_mid": _eval_linear_loso(vm_m, ds, sps, background_subsampled=bg_sub),
-                        "R0_last": _eval_linear_loso(vm_l, ds, sps, background_subsampled=bg_sub),
-                        "R0_mid_last": _eval_linear_loso(vm_ml, ds, sps, background_subsampled=bg_sub),
-                        "R0_plus_rms2": _eval_linear_loso(np.concatenate([vm_ml, ext["rms2"]], axis=1), ds, sps, background_subsampled=bg_sub),
-                        "R0_plus_ch_rms_latefusion": _eval_late_fusion_loso(vm_ml, cc["raw_rms_only"], ds, sps, background_subsampled=bg_sub),
-                        "R2_mid": _eval_linear_loso(r2_m, ds, sps, background_subsampled=bg_sub),
-                        "R2_last": _eval_linear_loso(r2_l, ds, sps, background_subsampled=bg_sub),
-                        "R2_mid_last": _eval_linear_loso(r2_ml, ds, sps, background_subsampled=bg_sub),
-                        "R6_mid_csp_lda": _eval_latent_csp_loso(ext["gram"]["mid"], ds, sps, background_subsampled=bg_sub),
-                        "R6_last_csp_lda": _eval_latent_csp_loso(ext["gram"]["last"], ds, sps, background_subsampled=bg_sub),
+                    details = {
+                        "R0_mid": _eval_linear_loso_detail(vm_m, ds, sps, background_subsampled=bg_sub),
+                        "R0_mid_c1": _eval_linear_loso_fixed_c(
+                            vm_m, ds, sps, background_subsampled=bg_sub, c_val=1.0
+                        ),
+                        "R0_last": _eval_linear_loso_detail(vm_l, ds, sps, background_subsampled=bg_sub),
+                        "R0_last_c1": _eval_linear_loso_fixed_c(
+                            vm_l, ds, sps, background_subsampled=bg_sub, c_val=1.0
+                        ),
+                        "R0_mid_last": _eval_linear_loso_detail(vm_ml, ds, sps, background_subsampled=bg_sub),
+                        "R0_mid_last_c1": _eval_linear_loso_fixed_c(
+                            vm_ml, ds, sps, background_subsampled=bg_sub, c_val=1.0
+                        ),
+                        "R0_plus_rms2": _eval_linear_loso_detail(
+                            np.concatenate([vm_ml, ext["rms2"]], axis=1),
+                            ds, sps, background_subsampled=bg_sub,
+                        ),
+                        "R0_plus_ch_rms_latefusion": _eval_late_fusion_loso_detail(
+                            vm_ml, cc["raw_rms_only"], ds, sps, background_subsampled=bg_sub
+                        ),
+                        "R2_mid": _eval_linear_loso_detail(r2_m, ds, sps, background_subsampled=bg_sub),
+                        "R2_last": _eval_linear_loso_detail(r2_l, ds, sps, background_subsampled=bg_sub),
+                        "R2_mid_last": _eval_linear_loso_detail(r2_ml, ds, sps, background_subsampled=bg_sub),
+                        "R6_mid_csp_lda": _eval_latent_csp_loso_detail(
+                            ext["gram"]["mid"], ds, sps, background_subsampled=bg_sub
+                        ),
+                        "R6_last_csp_lda": _eval_latent_csp_loso_detail(
+                            ext["gram"]["last"], ds, sps, background_subsampled=bg_sub
+                        ),
                     }
+                    _save_logits_bundle(logits_path, details)
+                    readouts = {k: v["diagnostics"] for k, v in details.items()}
                     payload["cohorts"][cid]["models"][mname] = {
                         "bundle_dir": str(bdir),
                         "component": comp,
                         "gamma": float(gamma),
                         "posthoc_counterfactual_intervention": abs(gamma - 1.0) > 1e-12,
+                        "logits_file": str(logits_path),
                         "readouts": readouts,
                     }
                     payload["updated_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()

@@ -1,7 +1,8 @@
 # `W1 / W2` Adjacent-Milestone Updates & `W4` Singular-Direction Activation Audit
 
 > Pure Parseval-exact SVD analysis comparing matched-token **`v0.1`** vs **`v0.2-Safe`** (`0M → 500M → 1B`).
-> `E_edge,act = sum_k A_k ||P_edge v_k||^2 / sum_k A_k` where `A_k = sigma_k^2 * E[(v_k^T x)^2]` over 288 stratified BNCI trials.
+> `E_edge,act = sum_k A_k ||P_edge v_k||^2 / sum_k A_k` where `A_k = sigma_k^2 * E[(v_k^T x)^2]` over stratified BNCI trials.
+> **Input caliber (unified with downstream BNCI/W5)**: `B0_native` bandpass [0.5, 45.0] with line notches 50/60 Hz; `B3_mi_8_30` bandpass [8.0, 30.0], no notch; `drop_sec=0.0`, `eog_regress=False`, `max_trials=288`, `seed=42` (same stratified subset and valid-token mask as W5 and milestone-suite BNCI).
 
 ## 1. `W1` Snapshot Comparison (`0M / 500M / 1B`)
 

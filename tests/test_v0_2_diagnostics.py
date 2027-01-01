@@ -18,6 +18,12 @@ from scripts.v0_2_29m.audit_seizure_ap_and_readouts import (
     compute_raw_signal_baselines,
     compute_seizure_diagnostics,
 )
+from scripts.v0_2_29m.audit_seizure_calibration import (
+    evaluate_event_threshold,
+    select_threshold_fa_budget,
+    select_threshold_max_f1,
+    select_threshold_target_sensitivity,
+)
 from scripts.v0_2_29m.eval_edge_mechanism_e0_e5 import (
     apply_patch_shuffle,
     apply_taper_intervention,
@@ -82,6 +88,49 @@ class TestSeizureApDiagnostics(unittest.TestCase):
         self.assertEqual(feats["raw_line_length"].shape, (8, 6))
         for arr in feats.values():
             self.assertTrue(np.all(np.isfinite(arr)))
+
+
+class TestSeizureCalibrationPrimitives(unittest.TestCase):
+    def test_train_oof_threshold_selectors(self) -> None:
+        rows = [
+            {"threshold": 2.0, "event_sensitivity_micro": 0.0, "event_f1_micro": 0.0, "fa_per_24h_micro": 0.0},
+            {"threshold": 1.0, "event_sensitivity_micro": 0.5, "event_f1_micro": 0.6, "fa_per_24h_micro": 1.0},
+            {"threshold": 0.0, "event_sensitivity_micro": 0.8, "event_f1_micro": 0.75, "fa_per_24h_micro": 3.0},
+            {"threshold": -1.0, "event_sensitivity_micro": 0.9, "event_f1_micro": 0.70, "fa_per_24h_micro": 8.0},
+        ]
+        self.assertEqual(select_threshold_target_sensitivity(rows, 0.8), 0.0)
+        self.assertIsNone(select_threshold_target_sensitivity(rows, 0.95))
+        self.assertEqual(select_threshold_fa_budget(rows, 5.0), 0.0)
+        self.assertEqual(select_threshold_fa_budget(rows, 0.5), 2.0)
+        self.assertEqual(select_threshold_max_f1(rows), 0.0)
+
+    def test_event_metrics_micro_fa_and_latency(self) -> None:
+        # r1 (3 h) detects the true event at 10..30 s with merged alarm [4,16] (12 s >= min_duration);
+        # r2 (1 h) has no true overlap and emits one merged false alarm [104,116] (12 s).
+        n = 8
+        starts = np.array([0.0, 4.0, 8.0, 12.0, 100.0, 104.0, 108.0, 112.0])
+        ends = starts + 4.0
+        labels = np.array([0, 0, 1, 1, 0, 0, 0, 0], dtype=np.int64)
+        subj = np.array(["P1"] * 4 + ["P2"] * 4)
+        rec = np.array(["r1"] * 4 + ["r2"] * 4)
+        cohort = {
+            "labels": labels,
+            "subject_ids": subj,
+            "recording_ids": rec,
+            "starts_sec": starts,
+            "ends_sec": ends,
+            "events_by_recording": {"r1": [(10.0, 30.0)], "r2": [(10.0, 30.0)]},
+            "duration_hours_by_recording": {"r1": 3.0, "r2": 1.0},
+            "rec_to_subj": {"r1": "P1", "r2": "P2"},
+        }
+        scores = np.array([0.0, 2.0, 2.0, 2.0, 0.0, 2.0, 2.0, 2.0])
+        m = evaluate_event_threshold(scores, np.arange(n), cohort, 1.0, compute_latency=True)
+        self.assertAlmostEqual(m["event_sensitivity_micro"], 0.5, places=6)
+        self.assertAlmostEqual(m["fa_per_24h_micro"], 6.0, places=6)  # 1 FA / 4 h * 24
+        self.assertAlmostEqual(m["fa_per_24h_recording_macro"], 12.0, places=6)  # (0 + 24)/2
+        self.assertEqual(m["fa_count_total"], 1)
+        self.assertEqual(m["detection_latency"]["n_detected_events"], 1)
+        self.assertAlmostEqual(m["detection_latency"]["median_sec"], 0.0, places=6)
 
 
 class TestEdgeMechanismPrimitives(unittest.TestCase):
@@ -465,6 +514,69 @@ class TestS0S8SvdSubspaceIntervention(unittest.TestCase):
         rms_new = float(np.sqrt(np.mean(np.sum((cal_p @ w1_rms.T) ** 2, axis=1))))
         self.assertAlmostEqual(rms_new, rms_orig, places=6)
         self.assertGreater(m1_rms["rms_scale_factor"], 1.0)
+
+    def test_s4_strong_pair_diagnostics_and_s6_energy_targets(self) -> None:
+        rng = np.random.default_rng(31)
+        p = 128
+
+        def _orthonormal(rows):
+            out = []
+            for r in rows:
+                v = np.asarray(r, dtype=np.float64).copy()
+                for b in out:
+                    v -= np.dot(v, b) * b
+                out.append(v / np.linalg.norm(v))
+            return np.stack(out, axis=0)
+
+        def _interior_rand():
+            v = np.zeros(p)
+            v[16:-16] = rng.normal(size=p - 32)
+            return v
+
+        v_ep_alt = np.zeros(p)
+        v_ep_alt[0], v_ep_alt[-1] = 1.0 / np.sqrt(2.0), -1.0 / np.sqrt(2.0)
+        v_ep_sym = np.zeros(p)
+        v_ep_sym[0], v_ep_sym[-1] = 1.0 / np.sqrt(2.0), 1.0 / np.sqrt(2.0)
+        inputs = [_interior_rand(), _interior_rand(), v_ep_alt, v_ep_sym]
+        inputs += [_interior_rand() for _ in range(12)]
+        vt = _orthonormal(inputs)
+        u_q, _ = np.linalg.qr(rng.normal(size=(16, 16)))
+        s = np.linspace(10.0, 0.5, 16)
+        w = (u_q * s[None, :]) @ vt
+        cal_p = rng.normal(size=(64, p)).astype(np.float64)
+
+        sel = identify_secondary_edge_sv_indices(w)
+        self.assertEqual(sel["indices_0idx"], [2, 3])
+        self.assertTrue(sel["is_strong_secondary_edge_pair"])
+        self.assertEqual(sel["selector_label"], "strong_secondary_edge_pair")
+
+        w4, m4 = build_intervened_weight(
+            w, "S4_rm_edge2", cal_patches=cal_p, scale_mode="raw",
+            edge2_reference_vt=vt, edge2_reference_indices_0idx=[2, 3],
+        )
+        self.assertAlmostEqual(m4["removed_frob_sq_raw"], s[2] ** 2 + s[3] ** 2, places=6)
+        self.assertAlmostEqual(m4["overlap_with_v01_second_pair"]["mean_cos2"], 1.0, places=6)
+        self.assertGreater(m4["removed_activation_energy_share_raw_cal"], 0.0)
+        self.assertEqual(len(m4["selected_indices_1idx"]), 2)
+
+        w_s3, m_s3 = build_intervened_weight(w, "S3_rm_slow", cal_patches=cal_p, scale_mode="raw")
+        s3_k = identify_slow_sv_index(w)["k_0idx"]
+        w6_s3, m6_s3 = build_intervened_weight(
+            w, "S6_rand_energy_matched_s3", cal_patches=cal_p, scale_mode="raw", rand_seed=43
+        )
+        self.assertAlmostEqual(m6_s3["target_delta_energy"], s[s3_k] ** 2, places=8)
+        self.assertAlmostEqual(m6_s3["actual_delta_energy"], s[s3_k] ** 2, places=6)
+        self.assertAlmostEqual(m_s3["removed_frob_sq_raw"], s[s3_k] ** 2, places=6)
+        self.assertGreaterEqual(m6_s3["effective_removed_dimensions"], 1)
+        self.assertEqual(m6_s3["energy_target_ref"], "S3_rm_slow")
+
+        w6_s4, m6_s4 = build_intervened_weight(
+            w, "S6_rand_energy_matched_s4", cal_patches=cal_p, scale_mode="raw", rand_seed=44
+        )
+        self.assertAlmostEqual(m6_s4["target_delta_energy"], s[2] ** 2 + s[3] ** 2, places=8)
+        self.assertAlmostEqual(m6_s4["actual_delta_energy"], s[2] ** 2 + s[3] ** 2, places=6)
+        self.assertEqual(m6_s4["energy_target_ref"], "S4_rm_edge2")
+        self.assertFalse(np.allclose(w6_s4, w6_s3))
 
     def test_s0_s8_context_manager_bit_exact_restore(self) -> None:
         model = self._tiny_model()

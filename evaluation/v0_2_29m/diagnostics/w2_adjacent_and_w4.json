@@ -1,6 +1,31 @@
 {
   "benchmark_role": "development",
-  "generated_utc": "2027-01-01T08:14:48.510305+00:00",
+  "generated_utc": "2027-01-01T14:49:58.655481+00:00",
+  "input_caliber": {
+    "drop_sec": 0.0,
+    "eog_regress": false,
+    "seed": 42,
+    "tracks": {
+      "B0_native": {
+        "bandpass_hz": [
+          0.5,
+          45.0
+        ],
+        "notches_hz": [
+          50.0,
+          60.0
+        ]
+      },
+      "B3_mi_8_30": {
+        "bandpass_hz": [
+          8.0,
+          30.0
+        ],
+        "notches_hz": []
+      }
+    },
+    "valid_token_mask": true
+  },
   "max_trials": 288,
   "overlap_status": "unresolved",
   "schema": "neobrainbert-29m-v0-2-w2-adjacent-and-w4/1",

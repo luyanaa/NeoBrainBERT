@@ -191,7 +191,15 @@ def _render_md(payload: Dict[str, Any]) -> str:
         "# `W1 / W2` Adjacent-Milestone Updates & `W4` Singular-Direction Activation Audit",
         "",
         "> Pure Parseval-exact SVD analysis comparing matched-token **`v0.1`** vs **`v0.2-Safe`** (`0M → 500M → 1B`).",
-        "> `E_edge,act = sum_k A_k ||P_edge v_k||^2 / sum_k A_k` where `A_k = sigma_k^2 * E[(v_k^T x)^2]` over 288 stratified BNCI trials.",
+        "> `E_edge,act = sum_k A_k ||P_edge v_k||^2 / sum_k A_k` where `A_k = sigma_k^2 * E[(v_k^T x)^2]` over stratified BNCI trials.",
+        (
+            "> **Input caliber (unified with downstream BNCI/W5)**: "
+            f"`B0_native` bandpass {payload.get('input_caliber', {}).get('tracks', {}).get('B0_native', {}).get('bandpass_hz')} "
+            "with line notches 50/60 Hz; "
+            f"`B3_mi_8_30` bandpass {payload.get('input_caliber', {}).get('tracks', {}).get('B3_mi_8_30', {}).get('bandpass_hz')}, no notch; "
+            f"`drop_sec=0.0`, `eog_regress=False`, `max_trials={payload.get('max_trials')}`, "
+            f"`seed={payload.get('input_caliber', {}).get('seed')}` (same stratified subset and valid-token mask as W5 and milestone-suite BNCI)."
+        ),
         "",
         "## 1. `W1` Snapshot Comparison (`0M / 500M / 1B`)",
         "",
@@ -243,6 +251,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-prefix", type=Path, default=DEFAULT_OUT_PREFIX)
     parser.add_argument("--max-trials", type=int, default=288)
+    parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
     safe_root = REPO_ROOT / "checkpoints" / "NeoBrainBERT-29M-v0.2" / "safe"
@@ -282,7 +291,7 @@ def main() -> int:
         p, _c, v, y, s, _ss, _ch, _ = _build_bnci_track_inputs(
             sess_records, bandpass=bp, notches=notches, drop_sec=0.0, eog_regress=False
         )
-        idx = _select_stratified_indices(s, y, max_n=args.max_trials, seed=42)
+        idx = _select_stratified_indices(s, y, max_n=args.max_trials, seed=args.seed)
         track_data[trk] = (p[idx], v[idx])
 
     w4_out: Dict[str, Dict[str, Any]] = {}
@@ -298,6 +307,22 @@ def main() -> int:
         "overlap_status": "unresolved",
         "benchmark_role": "development",
         "max_trials": int(args.max_trials),
+        "input_caliber": {
+            "seed": int(args.seed),
+            "drop_sec": 0.0,
+            "eog_regress": False,
+            "valid_token_mask": True,
+            "tracks": {
+                "B0_native": {
+                    "bandpass_hz": [0.5, 45.0],
+                    "notches_hz": [50.0, 60.0],
+                },
+                "B3_mi_8_30": {
+                    "bandpass_hz": [8.0, 30.0],
+                    "notches_hz": [],
+                },
+            },
+        },
         "w1": w1_out,
         "w2_intervals": w2_out,
         "w4": w4_out,
