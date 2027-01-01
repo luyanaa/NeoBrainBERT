@@ -497,15 +497,29 @@ def _plot_diagonal_trajectory(diag_by_model: Mapping[str, Sequence[float]], out_
         "v01_C5": ("#a63603", "-"),
         "v01_final_stu": ("#67000d", "-"),
         "safe_500M_stu": ("#6baed6", "-"),
-        "safe_1B_stu": ("#08519c", "-"),
-        "safe_1B_ema": ("#08306b", ":"),
+        "safe_1B_stu": ("#2171b5", "-"),
+        "safe_1500M_stu": ("#08519c", "--"),
+        "safe_2000M_stu": ("#084594", "-."),
+        "safe_final_stu": ("#08306b", "-"),
+        "guard_200M_stu": ("#74c476", "--"),
+        "guard_500M_stu": ("#238b45", "-"),
+        "guard_1B_stu": ("#005a32", "-"),
     }
     p = len(next(iter(diag_by_model.values())))
     t = np.arange(p)
-    for mname, (col, ls) in palette.items():
-        if mname not in diag_by_model:
+    extra_cols = ["#41ab5d", "#238b45", "#006d2c", "#6a51a3", "#88419d"]
+    ei = 0
+    for mname, dn_vals in diag_by_model.items():
+        if mname in palette:
+            col, ls = palette[mname]
+        elif mname.startswith("guard_") and mname.endswith("_stu"):
+            col, ls = extra_cols[ei % len(extra_cols)], "-"
+            ei += 1
+        elif mname.startswith("safe_") and mname.endswith("_stu"):
+            col, ls = "#08306b", "-"
+        else:
             continue
-        dn = np.asarray(diag_by_model[mname], dtype=np.float64)
+        dn = np.asarray(dn_vals, dtype=np.float64)
         axes[0].plot(t, dn, color=col, linestyle=ls, linewidth=1.3, label=mname)
         axes[1].plot(np.arange(16), dn[:16], color=col, linestyle=ls, linewidth=1.5, marker="o", markersize=2.5, label=mname)
         axes[2].plot(np.arange(p - 16, p), dn[-16:], color=col, linestyle=ls, linewidth=1.5, marker="o", markersize=2.5, label=mname)
@@ -575,7 +589,14 @@ def _render_md(payload: Dict[str, Any]) -> str:
             f"{c['PR_E']:.2f} ({c['PR_E_fill']*100:.0f}%) | {c['PR_I']:.2f} ({c['PR_I_fill']*100:.0f}%) | "
             f"{c['PR_edge_non_endpoint']:.2f} | {c['edge_interior_cross_fro_energy_share']*100:.2f}% |"
         )
+    present_names = {m["name"] for m in payload["models"]}
     for ph in PENDING_PLACEHOLDERS:
+        if ph == "Safe FINAL" and "safe_final_stu" in present_names:
+            continue
+        if ph == "Guard 1B" and "guard_1B_stu" in present_names:
+            continue
+        if ph == "Unscaled 1B" and "unscaled_1B_stu" in present_names:
+            continue
         lines.append(f"| *{ph} (pending)* | — | — | — | — | — | — | — | — | — |")
 
     lines += [
@@ -712,7 +733,11 @@ def main() -> int:
         w6b_out[mname] = compute_w6b_boundary_audit(w, top_k=args.top_k, edge_n=args.edge_n)
         w6c_out[mname] = compute_w6c_edge_subspace_pr(w, edge_n=args.edge_n)
         diag_by_model[mname] = w6a_out[mname]["W"]["diag_norm"]
-        if not args.skip_figures and mname in PLOT_MODELS:
+        if not args.skip_figures and (
+            mname in PLOT_MODELS
+            or mname.endswith("_final_stu")
+            or (mname not in {x[0] for x in DEFAULT_MODELS} and mname.endswith("_stu"))
+        ):
             fig_path = args.fig_dir / f"w6a_kernel_{mname}.png"
             _plot_w6a_kernel_figure(mname, w, w6a_out[mname]["W"]["rho_LR"], fig_path, edge_n=args.edge_n)
             figures_written.append(str(fig_path))
