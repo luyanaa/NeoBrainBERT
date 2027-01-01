@@ -1,0 +1,1193 @@
+{
+  "schema": "neobrainbert-5m-c1-spatial-sanity/1",
+  "seed": 20261230,
+  "n_windows": 16,
+  "n_patches": 8,
+  "n_channels": 64,
+  "cz_ref_channel": "Cz",
+  "c1_matched_random_check": {
+    "param_count_match": 5717194,
+    "use_spatial_bias": true,
+    "spatial_log_beta_init": 4.0,
+    "latent_in_norm_ones": true,
+    "decode_norm_ones": true,
+    "weights_distinct_from_pretrained": true
+  },
+  "arms": {
+    "C1_LUNA_400step_student": {
+      "arm_name": "C1_LUNA_400step_student",
+      "params": 5717194,
+      "is_luna": true,
+      "ratios": {
+        "R_pos": 2e-05,
+        "R_bcast": 1.3e-05,
+        "R_dyn": 0.708034,
+        "R_uniform_coord": 0.0,
+        "V_T_zero_ratio": 0.0
+      },
+      "conditions": {
+        "normal": {
+          "channel_wise_variance": 0.788161,
+          "temporal_variance": 0.777169,
+          "dynamic_channel_variance": 0.558045,
+          "repr_eff_rank": 70.2891,
+          "global_repr_eff_rank": 68.6825,
+          "feature_norm": 14.1798,
+          "repr_std_mean": 0.977663,
+          "mean_pairwise_cosine": 0.055149,
+          "emb_l2_vs_normal": 0.0,
+          "emb_rel_l2_vs_normal": 0.0,
+          "emb_cos_vs_normal": 1.0,
+          "jacobian": {
+            "grad_eeg_rms": 16.903575,
+            "grad_xyz_rms": 34.945083,
+            "grad_eeg_to_xyz_ratio": 0.4837
+          },
+          "single_ch_perturbation": {
+            "single_ch_self_delta_l2": 0.39252,
+            "single_ch_other_delta_l2": 0.099572,
+            "single_ch_self_to_other_ratio": 3.9421
+          },
+          "luna_queries": {
+            "latent_query_mean_cos": 0.508986,
+            "latent_query_eff_rank_per_frame": 9.6677,
+            "decoder_query_usage": [
+              0.0774,
+              0.085,
+              0.0931,
+              0.0962,
+              0.0973,
+              0.0907,
+              0.0878,
+              0.0968,
+              0.0863,
+              0.0741,
+              0.0583,
+              0.0263,
+              0.0177,
+              0.01,
+              0.0012,
+              0.0016
+            ],
+            "decoder_query_eff_count": 12.6738,
+            "decoder_query_entropy_norm": 0.9159,
+            "decoder_query_min": 0.0012,
+            "decoder_query_max": 0.0973,
+            "decoder_active_queries_gt_half_unif": 11,
+            "unify_attn_eff_channels": 7.3542,
+            "beta_unify": [
+              6.0143,
+              6.0151,
+              6.0101,
+              6.0102
+            ],
+            "beta_decoder": [
+              5.964,
+              5.9663,
+              5.972,
+              5.9701
+            ]
+          }
+        },
+        "zero_eeg": {
+          "channel_wise_variance": 1.6e-05,
+          "temporal_variance": 0.0,
+          "dynamic_channel_variance": 0.0,
+          "repr_eff_rank": 3.2343,
+          "global_repr_eff_rank": 3.2504,
+          "feature_norm": 14.1476,
+          "repr_std_mean": 0.003612,
+          "mean_pairwise_cosine": 0.999985,
+          "emb_l2_vs_normal": 19.697895,
+          "emb_rel_l2_vs_normal": 1.395082,
+          "emb_cos_vs_normal": 0.024677,
+          "jacobian": {
+            "grad_eeg_rms": 53.661044,
+            "grad_xyz_rms": 0.107308,
+            "grad_eeg_to_xyz_ratio": 500.0665
+          },
+          "luna_queries": {
+            "latent_query_mean_cos": 0.999976,
+            "latent_query_eff_rank_per_frame": 3.2056,
+            "decoder_query_usage": [
+              0.0583,
+              0.0775,
+              0.1096,
+              0.099,
+              0.0954,
+              0.1062,
+              0.0975,
+              0.1021,
+              0.0845,
+              0.0695,
+              0.0532,
+              0.0227,
+              0.0158,
+              0.0078,
+              0.0007,
+              0.0002
+            ],
+            "decoder_query_eff_count": 12.2282,
+            "decoder_query_entropy_norm": 0.903,
+            "decoder_query_min": 0.0002,
+            "decoder_query_max": 0.1096,
+            "decoder_active_queries_gt_half_unif": 11,
+            "unify_attn_eff_channels": 8.2789,
+            "beta_unify": [
+              6.0143,
+              6.0151,
+              6.0101,
+              6.0102
+            ],
+            "beta_decoder": [
+              5.964,
+              5.9663,
+              5.972,
+              5.9701
+            ]
+          }
+        },
+        "broadcast_eeg": {
+          "channel_wise_variance": 1e-05,
+          "temporal_variance": 0.985168,
+          "dynamic_channel_variance": 1e-06,
+          "repr_eff_rank": 28.808,
+          "global_repr_eff_rank": 25.4289,
+          "feature_norm": 14.1881,
+          "repr_std_mean": 0.977944,
+          "mean_pairwise_cosine": 0.045934,
+          "emb_l2_vs_normal": 17.492636,
+          "emb_rel_l2_vs_normal": 1.264156,
+          "emb_cos_vs_normal": 0.201412,
+          "jacobian": {
+            "grad_eeg_rms": 10.584186,
+            "grad_xyz_rms": 0.086914,
+            "grad_eeg_to_xyz_ratio": 121.7783
+          },
+          "luna_queries": {
+            "latent_query_mean_cos": 0.999991,
+            "latent_query_eff_rank_per_frame": 3.2109,
+            "decoder_query_usage": [
+              0.0583,
+              0.0775,
+              0.1097,
+              0.099,
+              0.0954,
+              0.1061,
+              0.0975,
+              0.1022,
+              0.0845,
+              0.0694,
+              0.0532,
+              0.0227,
+              0.0158,
+              0.0078,
+              0.0007,
+              0.0002
+            ],
+            "decoder_query_eff_count": 12.2282,
+            "decoder_query_entropy_norm": 0.903,
+            "decoder_query_min": 0.0002,
+            "decoder_query_max": 0.1097,
+            "decoder_active_queries_gt_half_unif": 11,
+            "unify_attn_eff_channels": 8.279,
+            "beta_unify": [
+              6.0143,
+              6.0151,
+              6.0101,
+              6.0102
+            ],
+            "beta_decoder": [
+              5.964,
+              5.9663,
+              5.972,
+              5.9701
+            ]
+          }
+        },
+        "perm_eeg_only": {
+          "channel_wise_variance": 0.601326,
+          "temporal_variance": 0.448494,
+          "dynamic_channel_variance": 0.22798,
+          "repr_eff_rank": 75.9267,
+          "global_repr_eff_rank": 72.1898,
+          "feature_norm": 14.1739,
+          "repr_std_mean": 0.907267,
+          "mean_pairwise_cosine": 0.174582,
+          "emb_l2_vs_normal": 14.5126,
+          "emb_rel_l2_vs_normal": 1.046863,
+          "emb_cos_vs_normal": 0.451798,
+          "luna_queries": {
+            "latent_query_mean_cos": 0.636483,
+            "latent_query_eff_rank_per_frame": 10.6001,
+            "decoder_query_usage": [
+              0.0939,
+              0.0827,
+              0.0893,
+              0.0939,
+              0.0953,
+              0.0812,
+              0.0888,
+              0.0894,
+              0.0912,
+              0.0782,
+              0.0519,
+              0.0265,
+              0.0173,
+              0.012,
+              0.0016,
+              0.0069
+            ],
+            "decoder_query_eff_count": 12.935,
+            "decoder_query_entropy_norm": 0.9233,
+            "decoder_query_min": 0.0016,
+            "decoder_query_max": 0.0953,
+            "decoder_active_queries_gt_half_unif": 11,
+            "unify_attn_eff_channels": 6.213,
+            "beta_unify": [
+              6.0143,
+              6.0151,
+              6.0101,
+              6.0102
+            ],
+            "beta_decoder": [
+              5.964,
+              5.9663,
+              5.972,
+              5.9701
+            ]
+          }
+        },
+        "perm_joint": {
+          "channel_wise_variance": 0.788161,
+          "temporal_variance": 0.777169,
+          "dynamic_channel_variance": 0.558045,
+          "repr_eff_rank": 70.1931,
+          "global_repr_eff_rank": 68.68,
+          "feature_norm": 14.1799,
+          "repr_std_mean": 0.977717,
+          "mean_pairwise_cosine": 0.058623,
+          "equivariance_max_abs": 3.0994415283203125e-06,
+          "equivariance_mean_l2": 5.75e-06,
+          "equivariance_cos": 1.0,
+          "emb_l2_vs_normal": 5.75e-06,
+          "emb_rel_l2_vs_normal": 4.1e-07,
+          "emb_cos_vs_normal": 1.0
+        },
+        "uniform_coords": {
+          "channel_wise_variance": 0.0,
+          "temporal_variance": 0.218586,
+          "dynamic_channel_variance": 0.0,
+          "repr_eff_rank": 52.8203,
+          "global_repr_eff_rank": 37.2975,
+          "feature_norm": 14.187,
+          "repr_std_mean": 0.523798,
+          "mean_pairwise_cosine": 0.721174,
+          "emb_l2_vs_normal": 16.756407,
+          "emb_rel_l2_vs_normal": 1.199095,
+          "emb_cos_vs_normal": 0.281496,
+          "luna_queries": {
+            "latent_query_mean_cos": 0.6978,
+            "latent_query_eff_rank_per_frame": 6.0626,
+            "decoder_query_usage": [
+              0.2748,
+              0.1628,
+              0.3143,
+              0.0427,
+              0.086,
+              0.051,
+              0.0163,
+              0.0356,
+              0.0041,
+              0.0037,
+              0.0041,
+              0.0013,
+              0.0026,
+              0.0003,
+              0.0001,
+              0.0004
+            ],
+            "decoder_query_eff_count": 6.0112,
+            "decoder_query_entropy_norm": 0.6469,
+            "decoder_query_min": 0.0001,
+            "decoder_query_max": 0.3143,
+            "decoder_active_queries_gt_half_unif": 7,
+            "unify_attn_eff_channels": 39.336,
+            "beta_unify": [
+              6.0143,
+              6.0151,
+              6.0101,
+              6.0102
+            ],
+            "beta_decoder": [
+              5.964,
+              5.9663,
+              5.972,
+              5.9701
+            ]
+          }
+        }
+      }
+    },
+    "C1_LUNA_400step_ema": {
+      "arm_name": "C1_LUNA_400step_ema",
+      "params": 5717194,
+      "is_luna": true,
+      "ratios": {
+        "R_pos": 5e-06,
+        "R_bcast": 4e-06,
+        "R_dyn": 0.766102,
+        "R_uniform_coord": 0.0,
+        "V_T_zero_ratio": 0.0
+      },
+      "conditions": {
+        "normal": {
+          "channel_wise_variance": 0.751324,
+          "temporal_variance": 0.77686,
+          "dynamic_channel_variance": 0.575591,
+          "repr_eff_rank": 71.6334,
+          "global_repr_eff_rank": 70.0461,
+          "feature_norm": 13.9348,
+          "repr_std_mean": 0.936977,
+          "mean_pairwise_cosine": 0.098193,
+          "emb_l2_vs_normal": 0.0,
+          "emb_rel_l2_vs_normal": 0.0,
+          "emb_cos_vs_normal": 1.0,
+          "jacobian": {
+            "grad_eeg_rms": 23.700592,
+            "grad_xyz_rms": 32.091099,
+            "grad_eeg_to_xyz_ratio": 0.7385
+          },
+          "single_ch_perturbation": {
+            "single_ch_self_delta_l2": 0.47167,
+            "single_ch_other_delta_l2": 0.079453,
+            "single_ch_self_to_other_ratio": 5.9365
+          },
+          "luna_queries": {
+            "latent_query_mean_cos": 0.49945,
+            "latent_query_eff_rank_per_frame": 10.5072,
+            "decoder_query_usage": [
+              0.0642,
+              0.0779,
+              0.1034,
+              0.0985,
+              0.0975,
+              0.1009,
+              0.0952,
+              0.104,
+              0.0855,
+              0.0713,
+              0.0523,
+              0.0238,
+              0.0161,
+              0.0084,
+              0.0008,
+              0.0003
+            ],
+            "decoder_query_eff_count": 12.3293,
+            "decoder_query_entropy_norm": 0.906,
+            "decoder_query_min": 0.0003,
+            "decoder_query_max": 0.104,
+            "decoder_active_queries_gt_half_unif": 11,
+            "unify_attn_eff_channels": 7.07,
+            "beta_unify": [
+              6.0189,
+              6.0195,
+              6.0185,
+              6.0179
+            ],
+            "beta_decoder": [
+              6.008,
+              6.0084,
+              6.0112,
+              6.0096
+            ]
+          }
+        },
+        "zero_eeg": {
+          "channel_wise_variance": 4e-06,
+          "temporal_variance": 0.0,
+          "dynamic_channel_variance": 0.0,
+          "repr_eff_rank": 3.0728,
+          "global_repr_eff_rank": 3.0804,
+          "feature_norm": 13.9262,
+          "repr_std_mean": 0.001723,
+          "mean_pairwise_cosine": 0.999996,
+          "emb_l2_vs_normal": 18.842749,
+          "emb_rel_l2_vs_normal": 1.358324,
+          "emb_cos_vs_normal": 0.076916,
+          "jacobian": {
+            "grad_eeg_rms": 42.423173,
+            "grad_xyz_rms": 0.051937,
+            "grad_eeg_to_xyz_ratio": 816.8191
+          },
+          "luna_queries": {
+            "latent_query_mean_cos": 0.999993,
+            "latent_query_eff_rank_per_frame": 3.1353,
+            "decoder_query_usage": [
+              0.0582,
+              0.0775,
+              0.1097,
+              0.099,
+              0.0954,
+              0.1062,
+              0.0975,
+              0.1022,
+              0.0845,
+              0.0695,
+              0.0532,
+              0.0227,
+              0.0158,
+              0.0077,
+              0.0007,
+              0.0002
+            ],
+            "decoder_query_eff_count": 12.2209,
+            "decoder_query_entropy_norm": 0.9028,
+            "decoder_query_min": 0.0002,
+            "decoder_query_max": 0.1097,
+            "decoder_active_queries_gt_half_unif": 11,
+            "unify_attn_eff_channels": 8.2704,
+            "beta_unify": [
+              6.0189,
+              6.0195,
+              6.0185,
+              6.0179
+            ],
+            "beta_decoder": [
+              6.008,
+              6.0084,
+              6.0112,
+              6.0096
+            ]
+          }
+        },
+        "broadcast_eeg": {
+          "channel_wise_variance": 3e-06,
+          "temporal_variance": 0.965767,
+          "dynamic_channel_variance": 0.0,
+          "repr_eff_rank": 32.8727,
+          "global_repr_eff_rank": 28.2146,
+          "feature_norm": 13.9415,
+          "repr_std_mean": 0.955418,
+          "mean_pairwise_cosine": 0.055603,
+          "emb_l2_vs_normal": 16.635403,
+          "emb_rel_l2_vs_normal": 1.231255,
+          "emb_cos_vs_normal": 0.242366,
+          "jacobian": {
+            "grad_eeg_rms": 12.760973,
+            "grad_xyz_rms": 0.049093,
+            "grad_eeg_to_xyz_ratio": 259.9373
+          },
+          "luna_queries": {
+            "latent_query_mean_cos": 0.999995,
+            "latent_query_eff_rank_per_frame": 3.1211,
+            "decoder_query_usage": [
+              0.0582,
+              0.0774,
+              0.1097,
+              0.099,
+              0.0954,
+              0.1062,
+              0.0975,
+              0.1023,
+              0.0845,
+              0.0695,
+              0.0532,
+              0.0227,
+              0.0158,
+              0.0077,
+              0.0007,
+              0.0002
+            ],
+            "decoder_query_eff_count": 12.221,
+            "decoder_query_entropy_norm": 0.9028,
+            "decoder_query_min": 0.0002,
+            "decoder_query_max": 0.1097,
+            "decoder_active_queries_gt_half_unif": 11,
+            "unify_attn_eff_channels": 8.2705,
+            "beta_unify": [
+              6.0189,
+              6.0195,
+              6.0185,
+              6.0179
+            ],
+            "beta_decoder": [
+              6.008,
+              6.0084,
+              6.0112,
+              6.0096
+            ]
+          }
+        },
+        "perm_eeg_only": {
+          "channel_wise_variance": 0.614657,
+          "temporal_variance": 0.516584,
+          "dynamic_channel_variance": 0.295982,
+          "repr_eff_rank": 84.0264,
+          "global_repr_eff_rank": 80.8112,
+          "feature_norm": 13.9273,
+          "repr_std_mean": 0.897676,
+          "mean_pairwise_cosine": 0.174644,
+          "emb_l2_vs_normal": 14.310252,
+          "emb_rel_l2_vs_normal": 1.050898,
+          "emb_cos_vs_normal": 0.447493,
+          "luna_queries": {
+            "latent_query_mean_cos": 0.626435,
+            "latent_query_eff_rank_per_frame": 11.8898,
+            "decoder_query_usage": [
+              0.068,
+              0.077,
+              0.0998,
+              0.0982,
+              0.0905,
+              0.0965,
+              0.1019,
+              0.1078,
+              0.0845,
+              0.0735,
+              0.0511,
+              0.0244,
+              0.0161,
+              0.0093,
+              0.0009,
+              0.0005
+            ],
+            "decoder_query_eff_count": 12.3923,
+            "decoder_query_entropy_norm": 0.9078,
+            "decoder_query_min": 0.0005,
+            "decoder_query_max": 0.1078,
+            "decoder_active_queries_gt_half_unif": 11,
+            "unify_attn_eff_channels": 5.7579,
+            "beta_unify": [
+              6.0189,
+              6.0195,
+              6.0185,
+              6.0179
+            ],
+            "beta_decoder": [
+              6.008,
+              6.0084,
+              6.0112,
+              6.0096
+            ]
+          }
+        },
+        "perm_joint": {
+          "channel_wise_variance": 0.751324,
+          "temporal_variance": 0.77686,
+          "dynamic_channel_variance": 0.575591,
+          "repr_eff_rank": 71.5586,
+          "global_repr_eff_rank": 70.052,
+          "feature_norm": 13.9348,
+          "repr_std_mean": 0.936215,
+          "mean_pairwise_cosine": 0.108932,
+          "equivariance_max_abs": 3.0994415283203125e-06,
+          "equivariance_mean_l2": 5.64e-06,
+          "equivariance_cos": 1.0,
+          "emb_l2_vs_normal": 5.64e-06,
+          "emb_rel_l2_vs_normal": 4.1e-07,
+          "emb_cos_vs_normal": 1.0
+        },
+        "uniform_coords": {
+          "channel_wise_variance": 0.0,
+          "temporal_variance": 0.424508,
+          "dynamic_channel_variance": 0.0,
+          "repr_eff_rank": 63.1118,
+          "global_repr_eff_rank": 42.6298,
+          "feature_norm": 13.9199,
+          "repr_std_mean": 0.698411,
+          "mean_pairwise_cosine": 0.490224,
+          "emb_l2_vs_normal": 16.16641,
+          "emb_rel_l2_vs_normal": 1.176721,
+          "emb_cos_vs_normal": 0.306927,
+          "luna_queries": {
+            "latent_query_mean_cos": 0.707424,
+            "latent_query_eff_rank_per_frame": 9.0738,
+            "decoder_query_usage": [
+              0.3076,
+              0.1808,
+              0.3229,
+              0.0407,
+              0.0557,
+              0.0358,
+              0.0162,
+              0.0234,
+              0.0036,
+              0.0044,
+              0.0046,
+              0.0014,
+              0.0015,
+              0.0006,
+              0.0003,
+              0.0006
+            ],
+            "decoder_query_eff_count": 5.4782,
+            "decoder_query_entropy_norm": 0.6134,
+            "decoder_query_min": 0.0003,
+            "decoder_query_max": 0.3229,
+            "decoder_active_queries_gt_half_unif": 6,
+            "unify_attn_eff_channels": 34.4596,
+            "beta_unify": [
+              6.0189,
+              6.0195,
+              6.0185,
+              6.0179
+            ],
+            "beta_decoder": [
+              6.008,
+              6.0084,
+              6.0112,
+              6.0096
+            ]
+          }
+        }
+      }
+    },
+    "C1_LUNA_matched_random": {
+      "arm_name": "C1_LUNA_matched_random",
+      "params": 5717194,
+      "is_luna": true,
+      "ratios": {
+        "R_pos": 0.030067,
+        "R_bcast": 0.027212,
+        "R_dyn": 0.828157,
+        "R_uniform_coord": 0.0,
+        "V_T_zero_ratio": 0.0
+      },
+      "conditions": {
+        "normal": {
+          "channel_wise_variance": 0.24765,
+          "temporal_variance": 0.28588,
+          "dynamic_channel_variance": 0.205093,
+          "repr_eff_rank": 70.1942,
+          "global_repr_eff_rank": 68.0175,
+          "feature_norm": 13.8558,
+          "repr_std_mean": 0.546031,
+          "mean_pairwise_cosine": 0.697731,
+          "emb_l2_vs_normal": 0.0,
+          "emb_rel_l2_vs_normal": 0.0,
+          "emb_cos_vs_normal": 1.0,
+          "jacobian": {
+            "grad_eeg_rms": 22.437531,
+            "grad_xyz_rms": 17.694388,
+            "grad_eeg_to_xyz_ratio": 1.2681
+          },
+          "single_ch_perturbation": {
+            "single_ch_self_delta_l2": 0.569756,
+            "single_ch_other_delta_l2": 0.065282,
+            "single_ch_self_to_other_ratio": 8.7276
+          },
+          "luna_queries": {
+            "latent_query_mean_cos": 0.650686,
+            "latent_query_eff_rank_per_frame": 10.4467,
+            "decoder_query_usage": [
+              0.059,
+              0.0795,
+              0.1079,
+              0.1001,
+              0.0966,
+              0.1057,
+              0.0968,
+              0.1026,
+              0.0825,
+              0.0684,
+              0.0525,
+              0.0229,
+              0.0163,
+              0.0082,
+              0.0007,
+              0.0002
+            ],
+            "decoder_query_eff_count": 12.2557,
+            "decoder_query_entropy_norm": 0.9038,
+            "decoder_query_min": 0.0002,
+            "decoder_query_max": 0.1079,
+            "decoder_active_queries_gt_half_unif": 11,
+            "unify_attn_eff_channels": 7.9735,
+            "beta_unify": [
+              6.0181,
+              6.0181,
+              6.0181,
+              6.0181
+            ],
+            "beta_decoder": [
+              6.0181,
+              6.0181,
+              6.0181,
+              6.0181
+            ]
+          }
+        },
+        "zero_eeg": {
+          "channel_wise_variance": 0.007446,
+          "temporal_variance": 0.0,
+          "dynamic_channel_variance": 0.0,
+          "repr_eff_rank": 4.7281,
+          "global_repr_eff_rank": 4.7474,
+          "feature_norm": 13.8557,
+          "repr_std_mean": 0.077362,
+          "mean_pairwise_cosine": 0.992828,
+          "emb_l2_vs_normal": 19.369125,
+          "emb_rel_l2_vs_normal": 1.398975,
+          "emb_cos_vs_normal": 0.021438,
+          "jacobian": {
+            "grad_eeg_rms": 30.831273,
+            "grad_xyz_rms": 2.256434,
+            "grad_eeg_to_xyz_ratio": 13.6637
+          },
+          "luna_queries": {
+            "latent_query_mean_cos": 0.991253,
+            "latent_query_eff_rank_per_frame": 5.1492,
+            "decoder_query_usage": [
+              0.058,
+              0.0777,
+              0.1088,
+              0.0993,
+              0.0959,
+              0.1058,
+              0.0975,
+              0.1024,
+              0.0849,
+              0.0691,
+              0.0531,
+              0.0231,
+              0.0157,
+              0.0078,
+              0.0007,
+              0.0002
+            ],
+            "decoder_query_eff_count": 12.227,
+            "decoder_query_entropy_norm": 0.903,
+            "decoder_query_min": 0.0002,
+            "decoder_query_max": 0.1088,
+            "decoder_active_queries_gt_half_unif": 11,
+            "unify_attn_eff_channels": 8.2641,
+            "beta_unify": [
+              6.0181,
+              6.0181,
+              6.0181,
+              6.0181
+            ],
+            "beta_decoder": [
+              6.0181,
+              6.0181,
+              6.0181,
+              6.0181
+            ]
+          }
+        },
+        "broadcast_eeg": {
+          "channel_wise_variance": 0.006739,
+          "temporal_variance": 0.485869,
+          "dynamic_channel_variance": 0.000149,
+          "repr_eff_rank": 47.5724,
+          "global_repr_eff_rank": 39.2902,
+          "feature_norm": 13.8558,
+          "repr_std_mean": 0.683065,
+          "mean_pairwise_cosine": 0.516161,
+          "emb_l2_vs_normal": 10.574246,
+          "emb_rel_l2_vs_normal": 0.793376,
+          "emb_cos_vs_normal": 0.68528,
+          "jacobian": {
+            "grad_eeg_rms": 17.422639,
+            "grad_xyz_rms": 2.089801,
+            "grad_eeg_to_xyz_ratio": 8.337
+          },
+          "luna_queries": {
+            "latent_query_mean_cos": 0.990552,
+            "latent_query_eff_rank_per_frame": 5.1227,
+            "decoder_query_usage": [
+              0.058,
+              0.0777,
+              0.1088,
+              0.0992,
+              0.0959,
+              0.1059,
+              0.0976,
+              0.1023,
+              0.0848,
+              0.0692,
+              0.0532,
+              0.0231,
+              0.0157,
+              0.0078,
+              0.0007,
+              0.0002
+            ],
+            "decoder_query_eff_count": 12.2283,
+            "decoder_query_entropy_norm": 0.903,
+            "decoder_query_min": 0.0002,
+            "decoder_query_max": 0.1088,
+            "decoder_active_queries_gt_half_unif": 11,
+            "unify_attn_eff_channels": 8.27,
+            "beta_unify": [
+              6.0181,
+              6.0181,
+              6.0181,
+              6.0181
+            ],
+            "beta_decoder": [
+              6.0181,
+              6.0181,
+              6.0181,
+              6.0181
+            ]
+          }
+        },
+        "perm_eeg_only": {
+          "channel_wise_variance": 0.089941,
+          "temporal_variance": 0.13557,
+          "dynamic_channel_variance": 0.062788,
+          "repr_eff_rank": 81.3711,
+          "global_repr_eff_rank": 77.1836,
+          "feature_norm": 13.8558,
+          "repr_std_mean": 0.40214,
+          "mean_pairwise_cosine": 0.840913,
+          "emb_l2_vs_normal": 7.62049,
+          "emb_rel_l2_vs_normal": 0.570231,
+          "emb_cos_vs_normal": 0.83742,
+          "luna_queries": {
+            "latent_query_mean_cos": 0.820549,
+            "latent_query_eff_rank_per_frame": 12.6755,
+            "decoder_query_usage": [
+              0.0558,
+              0.0798,
+              0.1047,
+              0.1037,
+              0.0912,
+              0.1072,
+              0.1035,
+              0.1015,
+              0.0824,
+              0.069,
+              0.0515,
+              0.0243,
+              0.0166,
+              0.0078,
+              0.0009,
+              0.0002
+            ],
+            "decoder_query_eff_count": 12.2511,
+            "decoder_query_entropy_norm": 0.9037,
+            "decoder_query_min": 0.0002,
+            "decoder_query_max": 0.1072,
+            "decoder_active_queries_gt_half_unif": 11,
+            "unify_attn_eff_channels": 7.4807,
+            "beta_unify": [
+              6.0181,
+              6.0181,
+              6.0181,
+              6.0181
+            ],
+            "beta_decoder": [
+              6.0181,
+              6.0181,
+              6.0181,
+              6.0181
+            ]
+          }
+        },
+        "perm_joint": {
+          "channel_wise_variance": 0.24765,
+          "temporal_variance": 0.28588,
+          "dynamic_channel_variance": 0.205093,
+          "repr_eff_rank": 70.0653,
+          "global_repr_eff_rank": 68.0218,
+          "feature_norm": 13.8558,
+          "repr_std_mean": 0.54502,
+          "mean_pairwise_cosine": 0.700128,
+          "equivariance_max_abs": 3.0994415283203125e-06,
+          "equivariance_mean_l2": 5.73e-06,
+          "equivariance_cos": 1.0,
+          "emb_l2_vs_normal": 5.73e-06,
+          "emb_rel_l2_vs_normal": 4.2e-07,
+          "emb_cos_vs_normal": 1.0
+        },
+        "uniform_coords": {
+          "channel_wise_variance": 0.0,
+          "temporal_variance": 0.077723,
+          "dynamic_channel_variance": 0.0,
+          "repr_eff_rank": 50.4786,
+          "global_repr_eff_rank": 35.4436,
+          "feature_norm": 13.8558,
+          "repr_std_mean": 0.295095,
+          "mean_pairwise_cosine": 0.907708,
+          "emb_l2_vs_normal": 6.998756,
+          "emb_rel_l2_vs_normal": 0.524936,
+          "emb_cos_vs_normal": 0.862221,
+          "luna_queries": {
+            "latent_query_mean_cos": 0.936877,
+            "latent_query_eff_rank_per_frame": 11.1791,
+            "decoder_query_usage": [
+              0.3283,
+              0.2228,
+              0.1953,
+              0.0849,
+              0.0609,
+              0.0439,
+              0.0167,
+              0.0235,
+              0.0073,
+              0.0055,
+              0.0055,
+              0.0018,
+              0.0018,
+              0.0009,
+              0.0006,
+              0.0004
+            ],
+            "decoder_query_eff_count": 6.1851,
+            "decoder_query_entropy_norm": 0.6572,
+            "decoder_query_min": 0.0004,
+            "decoder_query_max": 0.3283,
+            "decoder_active_queries_gt_half_unif": 6,
+            "unify_attn_eff_channels": 52.2262,
+            "beta_unify": [
+              6.0181,
+              6.0181,
+              6.0181,
+              6.0181
+            ],
+            "beta_decoder": [
+              6.0181,
+              6.0181,
+              6.0181,
+              6.0181
+            ]
+          }
+        }
+      }
+    },
+    "A0_TS_400step_student": {
+      "arm_name": "A0_TS_400step_student",
+      "params": 5376962,
+      "is_luna": false,
+      "ratios": {
+        "R_pos": 0.0,
+        "R_bcast": 0.0,
+        "R_dyn": 0.85507,
+        "R_uniform_coord": 0.995908,
+        "V_T_zero_ratio": 0.0
+      },
+      "conditions": {
+        "normal": {
+          "channel_wise_variance": 0.966636,
+          "temporal_variance": 1.016972,
+          "dynamic_channel_variance": 0.826541,
+          "repr_eff_rank": 74.6081,
+          "global_repr_eff_rank": 73.4789,
+          "feature_norm": 14.5229,
+          "repr_std_mean": 1.019606,
+          "mean_pairwise_cosine": 0.029926,
+          "emb_l2_vs_normal": 0.0,
+          "emb_rel_l2_vs_normal": 0.0,
+          "emb_cos_vs_normal": 1.0,
+          "jacobian": {
+            "grad_eeg_rms": 63.331252,
+            "grad_xyz_rms": 5.43497,
+            "grad_eeg_to_xyz_ratio": 11.6525
+          },
+          "single_ch_perturbation": {
+            "single_ch_self_delta_l2": 3.99801,
+            "single_ch_other_delta_l2": 0.010052,
+            "single_ch_self_to_other_ratio": 397.7287
+          }
+        },
+        "zero_eeg": {
+          "channel_wise_variance": 0.0,
+          "temporal_variance": 0.0,
+          "dynamic_channel_variance": 0.0,
+          "repr_eff_rank": 72.4572,
+          "global_repr_eff_rank": 67.6942,
+          "feature_norm": 14.4958,
+          "repr_std_mean": 0.0,
+          "mean_pairwise_cosine": 1.0,
+          "emb_l2_vs_normal": 20.292015,
+          "emb_rel_l2_vs_normal": 1.399233,
+          "emb_cos_vs_normal": 0.019267,
+          "jacobian": {
+            "grad_eeg_rms": 165.276528,
+            "grad_xyz_rms": 1e-06,
+            "grad_eeg_to_xyz_ratio": 284505714.0253
+          }
+        },
+        "broadcast_eeg": {
+          "channel_wise_variance": 0.0,
+          "temporal_variance": 1.053859,
+          "dynamic_channel_variance": 0.0,
+          "repr_eff_rank": 57.7527,
+          "global_repr_eff_rank": 43.2647,
+          "feature_norm": 14.5258,
+          "repr_std_mean": 1.013673,
+          "mean_pairwise_cosine": 0.037696,
+          "emb_l2_vs_normal": 18.345833,
+          "emb_rel_l2_vs_normal": 1.303582,
+          "emb_cos_vs_normal": 0.150545,
+          "jacobian": {
+            "grad_eeg_rms": 66.146479,
+            "grad_xyz_rms": 1e-06,
+            "grad_eeg_to_xyz_ratio": 58413800.9169
+          }
+        },
+        "perm_eeg_only": {
+          "channel_wise_variance": 0.964288,
+          "temporal_variance": 1.015454,
+          "dynamic_channel_variance": 0.824835,
+          "repr_eff_rank": 74.3043,
+          "global_repr_eff_rank": 73.3328,
+          "feature_norm": 14.5221,
+          "repr_std_mean": 1.018587,
+          "mean_pairwise_cosine": 0.035233,
+          "emb_l2_vs_normal": 19.047527,
+          "emb_rel_l2_vs_normal": 1.350907,
+          "emb_cos_vs_normal": 0.087477
+        },
+        "perm_joint": {
+          "channel_wise_variance": 0.966636,
+          "temporal_variance": 1.016972,
+          "dynamic_channel_variance": 0.826541,
+          "repr_eff_rank": 74.5571,
+          "global_repr_eff_rank": 73.4871,
+          "feature_norm": 14.5228,
+          "repr_std_mean": 1.019527,
+          "mean_pairwise_cosine": 0.033808,
+          "equivariance_max_abs": 1.9073486328125e-06,
+          "equivariance_mean_l2": 1.54e-06,
+          "equivariance_cos": 1.0,
+          "emb_l2_vs_normal": 1.54e-06,
+          "emb_rel_l2_vs_normal": 1.1e-07,
+          "emb_cos_vs_normal": 1.0
+        },
+        "uniform_coords": {
+          "channel_wise_variance": 0.962681,
+          "temporal_variance": 1.023546,
+          "dynamic_channel_variance": 0.831165,
+          "repr_eff_rank": 74.2851,
+          "global_repr_eff_rank": 73.2333,
+          "feature_norm": 14.5221,
+          "repr_std_mean": 1.018369,
+          "mean_pairwise_cosine": 0.031976,
+          "emb_l2_vs_normal": 1.595277,
+          "emb_rel_l2_vs_normal": 0.147325,
+          "emb_cos_vs_normal": 0.989143
+        }
+      }
+    },
+    "A0_TS_matched_random": {
+      "arm_name": "A0_TS_matched_random",
+      "params": 5376962,
+      "is_luna": false,
+      "ratios": {
+        "R_pos": 0.0,
+        "R_bcast": 0.0,
+        "R_dyn": 0.869452,
+        "R_uniform_coord": 0.999771,
+        "V_T_zero_ratio": 0.0
+      },
+      "conditions": {
+        "normal": {
+          "channel_wise_variance": 0.410767,
+          "temporal_variance": 0.444636,
+          "dynamic_channel_variance": 0.357142,
+          "repr_eff_rank": 76.4321,
+          "global_repr_eff_rank": 74.8684,
+          "feature_norm": 13.8563,
+          "repr_std_mean": 0.667837,
+          "mean_pairwise_cosine": 0.543706,
+          "emb_l2_vs_normal": 0.0,
+          "emb_rel_l2_vs_normal": 0.0,
+          "emb_cos_vs_normal": 1.0,
+          "jacobian": {
+            "grad_eeg_rms": 54.242611,
+            "grad_xyz_rms": 0.535203,
+            "grad_eeg_to_xyz_ratio": 101.3495
+          },
+          "single_ch_perturbation": {
+            "single_ch_self_delta_l2": 3.238636,
+            "single_ch_other_delta_l2": 0.002186,
+            "single_ch_self_to_other_ratio": 1481.4548
+          }
+        },
+        "zero_eeg": {
+          "channel_wise_variance": 0.0,
+          "temporal_variance": 0.0,
+          "dynamic_channel_variance": 0.0,
+          "repr_eff_rank": 50.1272,
+          "global_repr_eff_rank": 46.593,
+          "feature_norm": 13.8563,
+          "repr_std_mean": 0.0,
+          "mean_pairwise_cosine": 1.0,
+          "emb_l2_vs_normal": 18.79838,
+          "emb_rel_l2_vs_normal": 1.357203,
+          "emb_cos_vs_normal": 0.079006,
+          "jacobian": {
+            "grad_eeg_rms": 92.617895,
+            "grad_xyz_rms": 0.0,
+            "grad_eeg_to_xyz_ratio": 474208125.6433
+          }
+        },
+        "broadcast_eeg": {
+          "channel_wise_variance": 0.0,
+          "temporal_variance": 0.448118,
+          "dynamic_channel_variance": 0.0,
+          "repr_eff_rank": 60.3383,
+          "global_repr_eff_rank": 44.5063,
+          "feature_norm": 13.8563,
+          "repr_std_mean": 0.657356,
+          "mean_pairwise_cosine": 0.552372,
+          "emb_l2_vs_normal": 11.587502,
+          "emb_rel_l2_vs_normal": 0.875303,
+          "emb_cos_vs_normal": 0.61692,
+          "jacobian": {
+            "grad_eeg_rms": 55.965865,
+            "grad_xyz_rms": 0.0,
+            "grad_eeg_to_xyz_ratio": 261007324.7817
+          }
+        },
+        "perm_eeg_only": {
+          "channel_wise_variance": 0.410766,
+          "temporal_variance": 0.444639,
+          "dynamic_channel_variance": 0.357146,
+          "repr_eff_rank": 76.3372,
+          "global_repr_eff_rank": 74.8237,
+          "feature_norm": 13.8563,
+          "repr_std_mean": 0.666192,
+          "mean_pairwise_cosine": 0.550988,
+          "emb_l2_vs_normal": 12.524376,
+          "emb_rel_l2_vs_normal": 0.937211,
+          "emb_cos_vs_normal": 0.560814
+        },
+        "perm_joint": {
+          "channel_wise_variance": 0.410767,
+          "temporal_variance": 0.444636,
+          "dynamic_channel_variance": 0.357142,
+          "repr_eff_rank": 76.3881,
+          "global_repr_eff_rank": 74.8733,
+          "feature_norm": 13.8563,
+          "repr_std_mean": 0.666194,
+          "mean_pairwise_cosine": 0.550998,
+          "equivariance_max_abs": 7.152557373046875e-07,
+          "equivariance_mean_l2": 6.6e-07,
+          "equivariance_cos": 1.0,
+          "emb_l2_vs_normal": 6.6e-07,
+          "emb_rel_l2_vs_normal": 5e-08,
+          "emb_cos_vs_normal": 1.0
+        },
+        "uniform_coords": {
+          "channel_wise_variance": 0.410673,
+          "temporal_variance": 0.444546,
+          "dynamic_channel_variance": 0.357061,
+          "repr_eff_rank": 76.4075,
+          "global_repr_eff_rank": 74.8331,
+          "feature_norm": 13.8563,
+          "repr_std_mean": 0.667772,
+          "mean_pairwise_cosine": 0.543757,
+          "emb_l2_vs_normal": 0.057578,
+          "emb_rel_l2_vs_normal": 0.004319,
+          "emb_cos_vs_normal": 0.999991
+        }
+      }
+    }
+  }
+}

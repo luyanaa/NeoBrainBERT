@@ -27,6 +27,7 @@ __all__ = [
     "HEAD_RADIUS_M",
     "CHANNEL_3D_POSITIONS",
     "EEGRecord",
+    "is_bipolar_montage",
     "coords_from_names",
     "canonicalize_coords",
     "fft_filter",
@@ -449,6 +450,46 @@ def _canonical_name(name: str) -> Optional[str]:
     return None
 
 
+def _bipolar_pair(name: str) -> Optional[Tuple[str, str]]:
+    """Parse a bipolar derivation (e.g. ``FPz-Cz``, ``EEG FP1-F7``, ``T8-P8-0``).
+
+    Returns ``(anode_key, cathode_key)`` resolved in ``_TABLE_LOWER`` or ``None``.
+    """
+    import re
+
+    text = str(name).strip()
+    upper = text.upper()
+    for prefix in ("EEG ", "EEG-"):
+        if upper.startswith(prefix):
+            text = text[len(prefix) :].strip()
+            break
+    # Strip trailing duplicate-pair suffix used by CHB-MIT (e.g. "T8-P8-0").
+    text = re.sub(r"-\d+$", "", text)
+    if "-" not in text:
+        return None
+    parts = [p.strip() for p in text.split("-")]
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        return None
+    a = _canonical_name(parts[0])
+    b = _canonical_name(parts[1])
+    if a is None or b is None:
+        return None
+    return a, b
+
+
+def is_bipolar_montage(channel_names: Sequence[str]) -> bool:
+    """Return ``True`` when a majority of resolvable channels are bipolar pairs."""
+    n_mono = 0
+    n_bipo = 0
+    for name in channel_names:
+        if _canonical_name(name) is not None:
+            n_mono += 1
+        elif _bipolar_pair(name) is not None:
+            n_bipo += 1
+    total = n_mono + n_bipo
+    return total > 0 and n_bipo > total / 2.0
+
+
 def canonicalize_coords(
     coords: torch.Tensor,
     head_radius: float = HEAD_RADIUS_M,
@@ -479,13 +520,16 @@ def coords_from_names(
     strict: bool = True,
     head_radius: float = HEAD_RADIUS_M,
     normalize: bool = False,
+    allow_bipolar: bool = True,
 ) -> torch.Tensor:
-    """Resolve 10-20/10-10/10-05 names to fixed ``(channels, 4)`` metre coords.
+    """Resolve 10-20/10-10/10-05 names (and bipolar pairs) to ``(channels, 4)`` coords.
 
     By default (``normalize=False``), template coordinates are scaled by the
     fixed global template radius rather than re-centred per montage, so a given
     physical electrode (e.g. ``C3``) keeps the exact same 3D coordinate across
-    1-channel, 19-channel, and 64-channel montages.
+    1-channel, 19-channel, and 64-channel montages.  When ``allow_bipolar=True``,
+    derivations such as ``FPz-Cz``, ``EEG FP1-F7``, ``C3-A2``, or ``T8-P8-0``
+    are placed at the spherical midpoint of their anode and cathode.
     """
     if not channel_names:
         return torch.zeros(0, 4, dtype=torch.float32)
@@ -493,11 +537,22 @@ def coords_from_names(
     unknown = []
     for name in channel_names:
         key = _canonical_name(name)
-        if key is None:
-            unknown.append(str(name))
-            xyz.append((0.0, 0.0, 0.0))
-        else:
+        if key is not None:
             xyz.append(_TABLE_LOWER[key])
+            continue
+        pair = _bipolar_pair(name) if allow_bipolar else None
+        if pair is not None:
+            pa = torch.tensor(_TABLE_LOWER[pair[0]], dtype=torch.float64)
+            pb = torch.tensor(_TABLE_LOWER[pair[1]], dtype=torch.float64)
+            mid = 0.5 * (pa + pb)
+            mid_norm = float(mid.norm().item())
+            if mid_norm > 1e-6:
+                target_r = 0.5 * (float(pa.norm().item()) + float(pb.norm().item()))
+                mid = mid * (target_r / mid_norm)
+            xyz.append((float(mid[0]), float(mid[1]), float(mid[2])))
+            continue
+        unknown.append(str(name))
+        xyz.append((0.0, 0.0, 0.0))
     if unknown and strict:
         raise ValueError(
             "unknown electrode names: "

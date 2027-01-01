@@ -1,0 +1,83 @@
+{
+  "arms": {
+    "C1_LUNA": {
+      "actual_steps": 400,
+      "arm_id": "C1_LUNA",
+      "arm_yaml": "conf/ablation_5m/arm_c1_luna_q16.yaml",
+      "eff_tok_s_wall": 180678.94,
+      "eval_exit_code": 0,
+      "eval_wall_seconds": 192.97,
+      "exit_code": 0,
+      "final_l1_dir": "/root/autodl-tmp/NeoBERT_logs/ablation_5m_v1/stage1_microbench_c1fix/c1_luna/l1/CN5_C1_LUNA_FINAL",
+      "fixed_jepa_val": {
+        "health_gate_passed": true,
+        "mean_j1_j4_smooth_l1": 0.38667376,
+        "panel_b_health": {
+          "all_finite": true,
+          "batches_evaluated": 345,
+          "channel_wise_variance": 0.63963521,
+          "global_mean_pairwise_cosine": 0.177763,
+          "global_repr_eff_rank": 64.745117,
+          "global_subsample_tokens": 4096,
+          "mean_pairwise_cosine": 0.18616586,
+          "online_target_cos": 0.76833413,
+          "repr_eff_rank": 63.694727,
+          "repr_std_mean": 0.90540021,
+          "repr_std_min": 0.57430792,
+          "student_feature_norm": 14.18789852,
+          "teacher_feature_norm": 13.93659052,
+          "teacher_std_mean": 0.91510992,
+          "teacher_std_min": 0.54158949,
+          "temporal_centered_std": 0.85455444,
+          "temporal_variance": 0.78502183
+        },
+        "strict_load_ok": true
+      },
+      "fresh_valid_tokens": 78532500,
+      "last_log": {
+        "eff_rank": 60.9,
+        "loss": 0.3524,
+        "max_steps": 400,
+        "skip": 0,
+        "step": 400,
+        "tok_s": 63836.0
+      },
+      "main_steps_1B": 5045,
+      "peak_vram_max_mib": 6226,
+      "peak_vram_per_gpu_mib": [
+        5917,
+        6090,
+        6226,
+        5853
+      ],
+      "prefix": "CN5_C1_LUNA",
+      "proj_100M_wall_h_steady": 0.472,
+      "proj_1B_wall_h_steady": 4.724,
+      "proj_stage1b_4lr_wall_h": 2.29,
+      "proj_stage2_3seed_wall_h": 14.623,
+      "scout_steps_100M": 504,
+      "sdpa_fp32_warnings": 0,
+      "sec_per_step_wall": 1.0971,
+      "skipped_steps": 0,
+      "status": "ok",
+      "steady_state_tok_s": 58797.53,
+      "steps_requested": 400,
+      "valid_tokens": 79291770,
+      "valid_tokens_per_step": 198229.42,
+      "wall_seconds": 438.85
+    }
+  },
+  "corpus_dir": "/root/autodl-tmp/NeoBERT_data/eeg_ablation_5m_g2499/corpus",
+  "finished_utc": "2026-12-30T04:19:59.957474+00:00",
+  "schema": "neobrainbert-5m-stage1-microbench/1",
+  "started_utc": "2026-12-30T04:09:28.082980+00:00",
+  "steps_requested": 400,
+  "stream_config": "conf/ablation_5m/stream_frozen_g2499.yaml",
+  "totals": {
+    "all_arms_ok": true,
+    "proj_stage1b_all_arms_wall_h": 2.29,
+    "proj_stage1b_plus_stage2_wall_h": 16.91,
+    "proj_stage2_all_arms_wall_h": 14.62
+  },
+  "updated_utc": "2026-12-30T04:19:59.957118+00:00"
+}

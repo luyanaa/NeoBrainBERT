@@ -1,0 +1,24 @@
+# Stage 2 Main Private Off-Site Backup & Independent Readback Proof
+
+- **Repository**: `luyanaa/NeoBrainBERT-5M-Ablation-v1-private` (`prefix = stage2_main`)
+- **29M private repo untouched**: `previous_29m_private_repo_untouched = true` (`luyanaa/NeoBrainBERT-29M-v0-1-private`)
+- **Immutable revision**: `86302290caf721709eafd778cbb8b06667997fc6`
+- **Window (UTC)**: `2026-12-31T23:59:10.429822+00:00` → `2027-01-01T00:03:32.693800+00:00`
+- **Privacy checks**:
+  - Before upload: `visibility_value = 1` (private), anonymous HTTP GET `metadata = 404`, `tree = 404`.
+  - After upload: `visibility_value = 1` (private), anonymous HTTP GET `metadata = 404`, `tree = 404`.
+- **Staging & sanitization** (originals on server untouched; temp stage/readback dirs cleaned after verification):
+  - `15` Stage 2 runs, `105` L1 bundles (`7` per run), `315` `.safetensors` copied verbatim, `1097` staged files + root `SHA256SUMS` = **`1098/1098`** committed (`4,648,330,751` bytes excl. root manifest; root manifest SHA-256 `3c5130fec93aa9cc4c7355698e630603a8c9a54e0f842ab44d19f035ddf565e3`).
+  - Top metadata copied: `summary.json`, `runner.log` (`free_gib_before_stage = 393.51`).
+  - `dataset_manifest.json`: `identity_registry` cleared on `105/105` bundles.
+  - `validation_panel.json`: `subjects` / `window_ids` stripped on `105/105` bundles.
+  - `exposure_state.npz`: omitted from cloud copy (`105/105`, retained locally on server).
+  - `/root/` path leaks inside staged text files: **`0`**.
+  - Throttled upload: `nice -n 19 ionice -c 3`, `max_workers=2`, `use_cache=False`, `5` batches (`782` normal + `250` LFS PUT + `66` deduplicated LFS), `181.0s` elapsed, `0` failed, **`0`** remote size/digest mismatches.
+- **Independent empty-cache readback & CPU strict-load parity**:
+  - Bundle: `seed_42/a0_ts/CN5_A0_TS_S42_FINAL` at revision `86302290caf721709eafd778cbb8b06667997fc6`.
+  - Downloaded files verified: **`10/10`**, `mismatches = 0`.
+  - `student.safetensors`: CPU `strict_load = true`, `forward_max_abs = 0.0`.
+  - `teacher_ema.safetensors`: CPU `strict_load = true`, `forward_max_abs = 0.0`.
+  - `predictor.safetensors`: `18` keys, `tensor_max_abs = 0.0`, `sha256_match = true`.
+- **Source proof JSON**: [stage2_main_backup_proof.json](file:///Users/yanlu/Documents/NeoBERT/evaluation/alignment_v2_1/reports/stage2_main_backup_proof.json) (copied from `/root/autodl-tmp/NeoBERT_archive/ablation_5m_v1/stage2_main_backup_proof.json`).

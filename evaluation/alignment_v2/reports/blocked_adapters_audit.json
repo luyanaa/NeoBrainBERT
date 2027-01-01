@@ -1,0 +1,44 @@
+{
+  "tuab": {
+    "status": "blocked_missing_local_data",
+    "dataset_id": "tuab",
+    "expected_dir": "evaluation/alignment_v2/data/tuab",
+    "reason": "TUAB directory is absent or contains no .edf files",
+    "instructions": "Register free at https://isip.piconepress.com/projects/nedc/forms/tuh_eeg.php and run: rsync -auxv <user>@www.isip.piconepress.com:data/tuh_eeg/tuh_eeg_abnormal/v3.0.1/ evaluation/alignment_v2/data/tuab/"
+  },
+  "tuev": {
+    "status": "blocked_missing_local_data",
+    "dataset_id": "tuev",
+    "expected_dir": "evaluation/alignment_v2/data/tuev",
+    "reason": "TUEV directory is absent or contains no .edf files",
+    "instructions": "Register free at https://isip.piconepress.com/projects/nedc/forms/tuh_eeg.php and run: rsync -auxv <user>@www.isip.piconepress.com:data/tuh_eeg/tuh_eeg_events/v2.0.1/ evaluation/alignment_v2/data/tuev/"
+  },
+  "isruc_sleep": {
+    "status": "blocked_missing_local_data",
+    "dataset_id": "isruc_sleep",
+    "expected_dir": "evaluation/alignment_v2/data/isruc_sleep",
+    "reason": "ISRUC-Sleep directory is absent or has no .rec/.txt label files",
+    "instructions": "Download ISRUC-Sleep cohort I/II/III from https://sleeptight.isr.uc.pt/ (or NEMAR nm000111) into evaluation/alignment_v2/data/isruc_sleep."
+  },
+  "faced": {
+    "status": "blocked_missing_local_data",
+    "dataset_id": "faced",
+    "expected_dir": "evaluation/alignment_v2/data/faced",
+    "reason": "FACED processed bundle (faced_epochs.npz) not present locally",
+    "instructions": "Obtain FACED (Synapse syn50614194, free registration) and place faced_epochs.npz (signals_uv, labels, subject_ids, channel_names, sfreq) in evaluation/alignment_v2/data/faced."
+  },
+  "seed_v": {
+    "status": "blocked_missing_local_data",
+    "dataset_id": "seed_v",
+    "expected_dir": "evaluation/alignment_v2/data/seed_v",
+    "reason": "SEED-V bundle (seed_v_epochs.npz) not present locally",
+    "instructions": "Apply at https://bcmi.sjtu.edu.cn/ApplicationForm/apply_form (signed license), then save seed_v_epochs.npz into evaluation/alignment_v2/data/seed_v."
+  },
+  "caueeg": {
+    "status": "blocked_missing_local_data",
+    "dataset_id": "caueeg",
+    "expected_dir": "evaluation/alignment_v2/data/caueeg",
+    "reason": "regression manifest evaluation/alignment_v2/data/caueeg/manifest.csv not present locally",
+    "instructions": "For CAUEEG submit ethics approval form via https://github.com/ipis-mjkim/caueeg-dataset or supply manifest.csv (columns: path,subject_id,age,sfreq,channel_names) in evaluation/alignment_v2/data/caueeg."
+  }
+}

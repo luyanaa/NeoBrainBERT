@@ -20,6 +20,7 @@ __all__ = [
     "ConstrainedLinear",
     "EEGProbe",
     "AttentiveProbe",
+    "EEGLinearRegressionProbe",
     "pool_features",
     "extract_features",
     "extract_token_features",
@@ -29,6 +30,10 @@ __all__ = [
     "fit_attentive_probe",
     "evaluate_attentive_probe",
     "loso_attentive_probe",
+    "fit_sklearn_linear_probe",
+    "fit_regression_probe",
+    "evaluate_regression_probe",
+    "loso_regression_probe",
 ]
 
 
@@ -559,6 +564,23 @@ def _metrics(predictions: torch.Tensor, targets: torch.Tensor, num_classes: int)
     }
 
 
+def _extended_cls_metrics(logits: torch.Tensor, targets: torch.Tensor, num_classes: int) -> Dict[str, float]:
+    from .benchmark import classification_metrics
+
+    probs = F.softmax(logits.float(), dim=-1).detach().cpu().numpy()
+    full = classification_metrics(
+        targets.detach().cpu().numpy(),
+        probs,
+        num_classes=num_classes,
+    )
+    return {
+        "normalized_balanced_accuracy": float(full["normalized_balanced_accuracy"]),
+        "weighted_f1": float(full["weighted_f1"]),
+        "auroc": float(full["auroc"]),
+        "auc_pr": float(full["auc_pr"]),
+    }
+
+
 @torch.no_grad()
 def evaluate_probe(
     probe: EEGProbe,
@@ -566,28 +588,39 @@ def evaluate_probe(
     labels: torch.Tensor,
     *,
     batch_size: int = 256,
+    extended_metrics: bool = False,
 ) -> Dict[str, float]:
-    """Evaluate a probe; returns accuracy, balanced accuracy, kappa and F1."""
+    """Evaluate a probe; returns accuracy, balanced accuracy, kappa and F1.
+
+    Pass ``extended_metrics=True`` to also include ``normalized_balanced_accuracy``,
+    ``weighted_f1``, ``auroc``, and ``auc_pr``.
+    """
     if features.shape[0] == 0:
         raise ValueError("features must not be empty")
     device = next(probe.parameters()).device
     features = features.to(device).float()
     labels = labels.reshape(-1).to(device).long()
     num_classes = probe.fc2.out_features
+    logits_all = []
     predictions = []
     probe.eval()
     for start in range(0, features.shape[0], batch_size):
         logits = probe(features[start : start + batch_size])
         predictions.append(logits.argmax(dim=-1))
-    return _metrics(
-        torch.cat(predictions, dim=0), labels, num_classes
-    )
+        if extended_metrics:
+            logits_all.append(logits)
+    out = _metrics(torch.cat(predictions, dim=0), labels, num_classes)
+    if extended_metrics:
+        out.update(_extended_cls_metrics(torch.cat(logits_all, dim=0), labels, num_classes))
+    return out
 
 
 def loso_probe(
     features: torch.Tensor,
     labels: torch.Tensor,
     subjects: torch.Tensor,
+    *,
+    extended_metrics: bool = False,
     **probe_kwargs,
 ) -> Dict[str, object]:
     """Leave-one-subject-out evaluation with per-subject and aggregate metrics.
@@ -618,7 +651,10 @@ def loso_probe(
             **probe_kwargs,
         )
         metrics = evaluate_probe(
-            probe, features[test_index], labels[test_index]
+            probe,
+            features[test_index],
+            labels[test_index],
+            extended_metrics=extended_metrics,
         )
         metrics["subject"] = int(subject)
         per_subject.append(metrics)
@@ -627,16 +663,16 @@ def loso_probe(
         name for name in per_subject[0] if name not in ("subject", "n")
     ]
     mean = {
-        name: float(
-            torch.tensor([row[name] for row in per_subject]).mean().item()
-        )
+        name: float(torch.tensor([row[name] for row in per_subject]).nanmean().item())
         for name in metric_names
     }
     std = {
         name: float(
-            torch.tensor([row[name] for row in per_subject])
-            .std(unbiased=False)
-            .item()
+            torch.tensor([row[name] for row in per_subject])[
+                ~torch.isnan(torch.tensor([row[name] for row in per_subject]))
+            ].std(unbiased=False).item()
+            if torch.isfinite(torch.tensor([row[name] for row in per_subject])).any()
+            else float("nan")
         )
         for name in metric_names
     }
@@ -684,23 +720,43 @@ def fit_attentive_probe(
 
     if device is None:
         device = tokens.device
-    tokens = tokens.to(device).float()
-    labels = labels.to(device)
-    if valid is not None:
-        valid = valid.to(device)
-    train_tokens = _select(tokens, train_index)
-    train_labels = _select(labels, train_index)
-    train_valid = _select(valid, train_index) if valid is not None else None
-    if train_tokens.shape[0] == 0:
+    # Keep full token tensor on CPU in its input dtype without duplicating the
+    # training split; stage on device only when <= 400 MB to avoid MPS sync lag
+    # while staying well inside 8 GB unified memory.
+    tokens_cpu = tokens.detach().cpu()
+    labels_cpu = labels.detach().cpu()
+    valid_cpu = valid.detach().cpu() if valid is not None else None
+    if train_index is None:
+        train_idx = torch.arange(tokens_cpu.shape[0], dtype=torch.long)
+    else:
+        ti = train_index.detach().cpu()
+        if ti.dtype == torch.bool:
+            train_idx = torch.nonzero(ti, as_tuple=False).reshape(-1).long()
+        else:
+            train_idx = ti.reshape(-1).long()
+    count = int(train_idx.numel())
+    if count == 0:
         raise ValueError("training split is empty")
     if num_classes is None:
-        num_classes = int(labels.max().item()) + 1
-    if train_labels.min() < 0 or train_labels.max() >= num_classes:
+        num_classes = int(labels_cpu.max().item()) + 1
+    train_labels_check = labels_cpu[train_idx]
+    if train_labels_check.min() < 0 or train_labels_check.max() >= num_classes:
         raise ValueError("labels are outside [0, num_classes)")
+
+    est_bytes = count * int(tokens_cpu.shape[1]) * int(tokens_cpu.shape[2]) * int(tokens_cpu.element_size())
+    stage_on_device = est_bytes <= 500 * 1024 * 1024
+    if stage_on_device:
+        train_tokens_dev = tokens_cpu[train_idx].to(device=device)
+        train_labels_dev = labels_cpu[train_idx].to(device=device)
+        train_valid_dev = valid_cpu[train_idx].to(device=device) if valid_cpu is not None else None
+    else:
+        train_tokens_dev = None
+        train_labels_dev = None
+        train_valid_dev = None
 
     torch.manual_seed(seed)
     probe = AttentiveProbe(
-        hidden_size=tokens.shape[-1],
+        hidden_size=tokens_cpu.shape[-1],
         num_classes=int(num_classes),
         num_queries=num_queries,
         num_heads=num_heads,
@@ -713,17 +769,27 @@ def fit_attentive_probe(
     optimizer = torch.optim.AdamW(
         probe.parameters(), lr=lr, weight_decay=weight_decay
     )
-    generator = torch.Generator(device=device).manual_seed(seed)
-    count = train_tokens.shape[0]
+    generator = torch.Generator().manual_seed(seed)
     for _ in range(epochs):
-        order = torch.randperm(count, device=device, generator=generator)
+        order = torch.randperm(count, generator=generator)
         for start in range(0, count, batch_size):
-            index = order[start : start + batch_size]
-            batch_valid = (
-                train_valid[index] if train_valid is not None else None
-            )
-            logits = probe(train_tokens[index], batch_valid)
-            loss = F.cross_entropy(logits, train_labels[index])
+            batch_ord = order[start : start + batch_size]
+            if stage_on_device:
+                idx_dev = batch_ord.to(device=device)
+                batch_x = train_tokens_dev.index_select(0, idx_dev).float()
+                batch_y = train_labels_dev.index_select(0, idx_dev)
+                batch_valid = (
+                    train_valid_dev.index_select(0, idx_dev) if train_valid_dev is not None else None
+                )
+            else:
+                idx_cpu = train_idx[batch_ord]
+                batch_x = tokens_cpu[idx_cpu].to(device=device, dtype=torch.float32)
+                batch_y = labels_cpu[idx_cpu].to(device=device)
+                batch_valid = (
+                    valid_cpu[idx_cpu].to(device=device) if valid_cpu is not None else None
+                )
+            logits = probe(batch_x, batch_valid)
+            loss = F.cross_entropy(logits, batch_y)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
@@ -739,25 +805,32 @@ def evaluate_attentive_probe(
     valid: Optional[torch.Tensor] = None,
     *,
     batch_size: int = 256,
+    extended_metrics: bool = False,
 ) -> Dict[str, float]:
     """Evaluate an :class:`AttentiveProbe`; returns accuracy, bal-acc, kappa, F1."""
     if tokens.shape[0] == 0:
         raise ValueError("tokens must not be empty")
     device = next(probe.parameters()).device
-    tokens = tokens.to(device).float()
-    labels = labels.reshape(-1).to(device).long()
-    if valid is not None:
-        valid = valid.to(device)
+    tokens_cpu = tokens.detach().cpu()
+    labels_dev = labels.reshape(-1).to(device).long()
+    valid_cpu = valid.detach().cpu() if valid is not None else None
     num_classes = probe.fc2.out_features
+    logits_all = []
     predictions = []
     probe.eval()
-    for start in range(0, tokens.shape[0], batch_size):
+    for start in range(0, tokens_cpu.shape[0], batch_size):
+        batch_x = tokens_cpu[start : start + batch_size].to(device=device, dtype=torch.float32)
         batch_valid = (
-            valid[start : start + batch_size] if valid is not None else None
+            valid_cpu[start : start + batch_size].to(device=device) if valid_cpu is not None else None
         )
-        logits = probe(tokens[start : start + batch_size], batch_valid)
+        logits = probe(batch_x, batch_valid)
         predictions.append(logits.argmax(dim=-1))
-    return _metrics(torch.cat(predictions, dim=0), labels, num_classes)
+        if extended_metrics:
+            logits_all.append(logits)
+    out = _metrics(torch.cat(predictions, dim=0), labels_dev, num_classes)
+    if extended_metrics:
+        out.update(_extended_cls_metrics(torch.cat(logits_all, dim=0), labels_dev, num_classes))
+    return out
 
 
 def loso_attentive_probe(
@@ -765,6 +838,8 @@ def loso_attentive_probe(
     labels: torch.Tensor,
     subjects: torch.Tensor,
     valid: Optional[torch.Tensor] = None,
+    *,
+    extended_metrics: bool = False,
     **probe_kwargs,
 ) -> Dict[str, object]:
     """Leave-one-subject-out evaluation for :class:`AttentiveProbe`."""
@@ -793,7 +868,11 @@ def loso_attentive_probe(
         )
         test_valid = valid[test_index] if valid is not None else None
         metrics = evaluate_attentive_probe(
-            probe, tokens[test_index], labels[test_index], valid=test_valid
+            probe,
+            tokens[test_index],
+            labels[test_index],
+            valid=test_valid,
+            extended_metrics=extended_metrics,
         )
         metrics["subject"] = int(subject)
         per_subject.append(metrics)
@@ -802,16 +881,16 @@ def loso_attentive_probe(
         name for name in per_subject[0] if name not in ("subject", "n")
     ]
     mean = {
-        name: float(
-            torch.tensor([row[name] for row in per_subject]).mean().item()
-        )
+        name: float(torch.tensor([row[name] for row in per_subject]).nanmean().item())
         for name in metric_names
     }
     std = {
         name: float(
-            torch.tensor([row[name] for row in per_subject])
-            .std(unbiased=False)
-            .item()
+            torch.tensor([row[name] for row in per_subject])[
+                ~torch.isnan(torch.tensor([row[name] for row in per_subject]))
+            ].std(unbiased=False).item()
+            if torch.isfinite(torch.tensor([row[name] for row in per_subject])).any()
+            else float("nan")
         )
         for name in metric_names
     }
@@ -819,5 +898,301 @@ def loso_attentive_probe(
         "per_subject": per_subject,
         "mean": mean,
         "std": std,
+        "num_subjects": int(unique.numel()),
+    }
+
+
+def fit_sklearn_linear_probe(
+    features: Any,
+    labels: Any,
+    train_index: Optional[Any] = None,
+    *,
+    subjects: Optional[Any] = None,
+    c_grid: Sequence[float] = (0.001, 0.01, 0.1, 1.0, 10.0, 100.0),
+    inner_folds: int = 4,
+    task: str = "classification",
+    max_iter: int = 5000,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Pure frozen linear probe (NeuroAtlas / PROTOCOL_v1.0 recipe).
+
+    Fits a train-only ``StandardScaler`` followed by L2 ``LogisticRegression``
+    (classification) or ``Ridge`` (regression).  When ``len(c_grid) > 1``, picks
+    the best regularisation parameter via inner subject-grouped CV (when
+    ``subjects`` provides enough distinct groups) or stratified/K-fold CV.
+    """
+    import numpy as np
+    from sklearn.linear_model import LogisticRegression, Ridge
+    from sklearn.metrics import balanced_accuracy_score
+    from sklearn.model_selection import GroupKFold, KFold, StratifiedKFold
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import StandardScaler
+
+    x = (
+        features.detach().cpu().numpy().astype(np.float64)
+        if isinstance(features, torch.Tensor)
+        else np.asarray(features, dtype=np.float64)
+    )
+    y = (
+        labels.detach().cpu().numpy().reshape(-1)
+        if isinstance(labels, torch.Tensor)
+        else np.asarray(labels).reshape(-1)
+    )
+    if train_index is not None:
+        idx = (
+            train_index.detach().cpu().numpy()
+            if isinstance(train_index, torch.Tensor)
+            else np.asarray(train_index)
+        )
+        x_tr = x[idx]
+        y_tr = y[idx]
+        s_tr = None
+        if subjects is not None:
+            s_arr = (
+                subjects.detach().cpu().numpy().reshape(-1)
+                if isinstance(subjects, torch.Tensor)
+                else np.asarray(subjects).reshape(-1)
+            )
+            s_tr = s_arr[idx]
+    else:
+        x_tr = x
+        y_tr = y
+        s_tr = (
+            subjects.detach().cpu().numpy().reshape(-1)
+            if isinstance(subjects, torch.Tensor)
+            else (np.asarray(subjects).reshape(-1) if subjects is not None else None)
+        )
+
+    if task not in ("classification", "regression"):
+        raise ValueError(f"task must be 'classification' or 'regression', got {task!r}")
+    grid = [float(c) for c in c_grid]
+    if not grid:
+        raise ValueError("c_grid must not be empty")
+
+    if task == "classification":
+        y_tr = y_tr.astype(np.int64)
+    else:
+        y_tr = y_tr.astype(np.float64)
+
+    def _make_pipe(c_val: float) -> Pipeline:
+        if task == "classification":
+            clf = LogisticRegression(
+                penalty="l2",
+                C=c_val,
+                solver="lbfgs",
+                max_iter=int(max_iter),
+                random_state=int(seed),
+            )
+        else:
+            # Ridge alpha corresponds to 1 / C so the same grid direction applies.
+            clf = Ridge(alpha=1.0 / max(c_val, 1e-12))
+        return Pipeline([("scaler", StandardScaler()), ("model", clf)])
+
+    best_c = grid[0]
+    cv_scores: Dict[float, float] = {}
+    if len(grid) > 1 and x_tr.shape[0] >= 4:
+        n_groups = len(set(s_tr.tolist())) if s_tr is not None else 0
+        if s_tr is not None and n_groups >= 2:
+            n_splits = min(int(inner_folds), n_groups)
+            splitter = list(GroupKFold(n_splits=n_splits).split(x_tr, y_tr, s_tr))
+        elif task == "classification":
+            _, counts = np.unique(y_tr, return_counts=True)
+            min_c = int(counts.min())
+            n_splits = min(int(inner_folds), min_c)
+            if n_splits >= 2:
+                splitter = list(
+                    StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=int(seed)).split(x_tr, y_tr)
+                )
+            else:
+                splitter = []
+        else:
+            n_splits = min(int(inner_folds), x_tr.shape[0])
+            splitter = (
+                list(KFold(n_splits=n_splits, shuffle=True, random_state=int(seed)).split(x_tr))
+                if n_splits >= 2
+                else []
+            )
+        if splitter:
+            best_score = -float("inf")
+            for c_val in sorted(grid):
+                fold_scores = []
+                for tr_i, va_i in splitter:
+                    if task == "classification" and np.unique(y_tr[tr_i]).size < 2:
+                        continue
+                    pipe = _make_pipe(c_val)
+                    pipe.fit(x_tr[tr_i], y_tr[tr_i])
+                    pred = pipe.predict(x_tr[va_i])
+                    if task == "classification":
+                        if s_tr is not None:
+                            s_va = s_tr[va_i]
+                            s_bas = [
+                                float(balanced_accuracy_score(y_tr[va_i][s_va == g], pred[s_va == g]))
+                                for g in np.unique(s_va)
+                            ]
+                            fold_scores.append(float(np.mean(s_bas)))
+                        else:
+                            fold_scores.append(float(balanced_accuracy_score(y_tr[va_i], pred)))
+                    else:
+                        fold_scores.append(-float(np.abs(pred - y_tr[va_i]).mean()))
+                mean_score = float(np.mean(fold_scores)) if fold_scores else -float("inf")
+                cv_scores[c_val] = mean_score
+                if mean_score > best_score + 1e-12:
+                    best_score = mean_score
+                    best_c = c_val
+
+    final_pipe = _make_pipe(best_c)
+    final_pipe.fit(x_tr, y_tr)
+    return {
+        "pipeline": final_pipe,
+        "best_c": float(best_c),
+        "cv_scores": cv_scores,
+        "task": task,
+    }
+
+
+class EEGLinearRegressionProbe(nn.Module):
+    """Lightweight LayerNorm + linear head for Brain Age / MoBI regression."""
+
+    def __init__(self, hidden_size: int, out_dim: int = 1, normalize: bool = True):
+        super().__init__()
+        self.norm = nn.LayerNorm(hidden_size) if normalize else nn.Identity()
+        self.head = nn.Linear(hidden_size, int(out_dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.head(self.norm(x))
+        return out.squeeze(-1) if out.shape[-1] == 1 else out
+
+
+def fit_regression_probe(
+    features: torch.Tensor,
+    targets: torch.Tensor,
+    train_index: Optional[torch.Tensor] = None,
+    *,
+    normalize: bool = True,
+    epochs: int = 100,
+    batch_size: int = 32,
+    lr: float = 1e-2,
+    weight_decay: float = 1e-2,
+    seed: int = 0,
+    device: Optional[torch.device] = None,
+) -> EEGLinearRegressionProbe:
+    """Train a linear regression probe on frozen features (MSE loss)."""
+    if features.dim() != 2:
+        raise ValueError("features must be (samples, hidden)")
+    targets = targets.float()
+    if targets.dim() == 1:
+        out_dim = 1
+    elif targets.dim() == 2:
+        out_dim = int(targets.shape[1])
+    else:
+        raise ValueError("targets must be 1D or 2D")
+    if targets.shape[0] != features.shape[0]:
+        raise ValueError("targets length must match features")
+    if device is None:
+        device = features.device
+    features = features.to(device).float()
+    targets = targets.to(device)
+    x_tr = _select(features, train_index)
+    y_tr = _select(targets, train_index)
+
+    torch.manual_seed(seed)
+    probe = EEGLinearRegressionProbe(
+        hidden_size=features.shape[-1], out_dim=out_dim, normalize=normalize
+    ).to(device)
+    optimizer = torch.optim.AdamW(probe.parameters(), lr=lr, weight_decay=weight_decay)
+    generator = torch.Generator(device=device).manual_seed(seed)
+    count = x_tr.shape[0]
+    for _ in range(epochs):
+        order = torch.randperm(count, device=device, generator=generator)
+        for start in range(0, count, batch_size):
+            idx = order[start : start + batch_size]
+            pred = probe(x_tr[idx])
+            loss = F.mse_loss(pred, y_tr[idx])
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+    return probe.eval()
+
+
+@torch.no_grad()
+def evaluate_regression_probe(
+    probe: EEGLinearRegressionProbe,
+    features: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    subject_ids: Optional[Sequence[Any]] = None,
+    batch_size: int = 256,
+) -> Dict[str, float]:
+    """Evaluate a regression probe with MAE, RMSE, R^2, Pearson r (+ subject MAE)."""
+    from .benchmark import regression_metrics
+
+    device = next(probe.parameters()).device
+    features = features.to(device).float()
+    probe.eval()
+    preds = []
+    for start in range(0, features.shape[0], batch_size):
+        preds.append(probe(features[start : start + batch_size]).detach().cpu())
+    pred_np = torch.cat(preds, dim=0).numpy()
+    targ_np = (
+        targets.detach().cpu().numpy()
+        if isinstance(targets, torch.Tensor)
+        else targets
+    )
+    if pred_np.ndim == 2:
+        import numpy as np
+
+        yt = np.asarray(targ_np, dtype=np.float64)
+        yp = np.asarray(pred_np, dtype=np.float64)
+        per_dim = [regression_metrics(yt[:, d], yp[:, d]) for d in range(yt.shape[1])]
+        return {
+            k: float(np.nanmean([r[k] for r in per_dim]))
+            for k in ("mae", "rmse", "r2", "pearson_r")
+        } | {"n": int(yt.shape[0])}
+    return regression_metrics(targ_np, pred_np, subject_ids=subject_ids)
+
+
+def loso_regression_probe(
+    features: torch.Tensor,
+    targets: torch.Tensor,
+    subjects: torch.Tensor,
+    **probe_kwargs,
+) -> Dict[str, object]:
+    """Leave-one-subject-out evaluation for :class:`EEGLinearRegressionProbe`."""
+    import numpy as np
+
+    subjects = _as_tensor(subjects).reshape(-1).long()
+    unique = torch.unique(subjects)
+    if unique.numel() < 2:
+        raise ValueError("LOSO needs at least two subjects")
+    seed = int(probe_kwargs.pop("seed", 0))
+    all_true, all_pred, all_subj = [], [], []
+    per_subject = []
+    for offset, subject in enumerate(unique.tolist()):
+        test_idx = subjects == subject
+        train_idx = ~test_idx
+        probe = fit_regression_probe(features, targets, train_idx, seed=seed + offset, **probe_kwargs)
+        metrics = evaluate_regression_probe(probe, features[test_idx], targets[test_idx])
+        metrics["subject"] = int(subject)
+        per_subject.append(metrics)
+        with torch.no_grad():
+            dev = next(probe.parameters()).device
+            p = probe(features[test_idx].to(dev).float()).detach().cpu().numpy()
+        all_true.append(targets[test_idx].detach().cpu().numpy())
+        all_pred.append(p)
+        all_subj.extend([int(subject)] * int(test_idx.sum().item()))
+    yt = np.concatenate(all_true, axis=0)
+    yp = np.concatenate(all_pred, axis=0)
+    from .benchmark import regression_metrics
+
+    overall = regression_metrics(yt, yp, subject_ids=all_subj) if yt.ndim == 1 else {
+        "mae": float(np.mean([r["mae"] for r in per_subject])),
+        "rmse": float(np.mean([r["rmse"] for r in per_subject])),
+        "r2": float(np.mean([r["r2"] for r in per_subject])),
+        "pearson_r": float(np.nanmean([r["pearson_r"] for r in per_subject])),
+        "n": int(yt.shape[0]),
+    }
+    return {
+        "per_subject": per_subject,
+        "overall": overall,
         "num_subjects": int(unique.numel()),
     }

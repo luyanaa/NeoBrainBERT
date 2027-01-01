@@ -1,0 +1,71 @@
+{
+  "split_sha256": "ab83224e504b2d6372342eed7556cd9efaaaacfd4abe48d93b5ce6dfe671c4de",
+  "n_samples": 942,
+  "n_subjects": 21,
+  "by_filter": {
+    "none": {
+      "csp_lda": {
+        "metrics": {
+          "accuracy": 0.5934182590233545,
+          "balanced_accuracy": 0.5915452315683163,
+          "normalized_balanced_accuracy": 0.18309046313663258,
+          "kappa": 0.18374577490599586,
+          "macro_f1": 0.5858912922460645,
+          "weighted_f1": 0.5867210366152146,
+          "auroc": 0.6329669239647959,
+          "auc_pr": 0.5890338801276938,
+          "n": 942,
+          "subject_macro_ba": 0.590556743118855
+        },
+        "elapsed_s": 10.74
+      },
+      "eegnet": {
+        "metrics": {
+          "accuracy": 0.7845010615711253,
+          "balanced_accuracy": 0.7844061102294042,
+          "normalized_balanced_accuracy": 0.5688122204588084,
+          "kappa": 0.56886608258068,
+          "macro_f1": 0.7844308542118761,
+          "weighted_f1": 0.7844886720371401,
+          "auroc": 0.8680159789352185,
+          "auc_pr": 0.863396610271373,
+          "n": 942,
+          "subject_macro_ba": 0.7845312037858622
+        },
+        "elapsed_s": 241.59
+      }
+    },
+    "bakas2025": {
+      "csp_lda": {
+        "metrics": {
+          "accuracy": 0.5520169851380042,
+          "balanced_accuracy": 0.5508449357957005,
+          "normalized_balanced_accuracy": 0.10168987159140097,
+          "kappa": 0.1019085832022989,
+          "macro_f1": 0.5485964752906977,
+          "weighted_f1": 0.5491804647768233,
+          "auroc": 0.5834159933631511,
+          "auc_pr": 0.5523537456251081,
+          "n": 942,
+          "subject_macro_ba": 0.5479898810644153
+        },
+        "elapsed_s": 17.3
+      },
+      "eegnet": {
+        "metrics": {
+          "accuracy": 0.4978768577494692,
+          "balanced_accuracy": 0.4976554609724426,
+          "normalized_balanced_accuracy": -0.004689078055114759,
+          "kappa": -0.004690114231340026,
+          "macro_f1": 0.49762718973349435,
+          "weighted_f1": 0.4977936350774776,
+          "auroc": 0.5016727384215842,
+          "auc_pr": 0.502476699274587,
+          "n": 942,
+          "subject_macro_ba": 0.4969683525584147
+        },
+        "elapsed_s": 234.41
+      }
+    }
+  }
+}

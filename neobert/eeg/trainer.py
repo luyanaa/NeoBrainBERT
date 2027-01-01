@@ -182,6 +182,8 @@ class EEGTrainer:
         subject_warmup_steps: int = 0,
         head_lr_scale: float = 1.0,
         head_group_indices: Optional[list] = None,
+        group_lr_scales: Optional[Mapping[int, float]] = None,
+        group_names: Optional[Mapping[int, str]] = None,
         autocast_dtype: Optional[torch.dtype] = None,
         eval_interval: int = 0,
         eval_max_batches: int = 50,
@@ -254,6 +256,11 @@ class EEGTrainer:
         # the base_lr stored by the scheduler.
         self.head_lr_scale = float(head_lr_scale)
         self.head_group_indices = tuple(head_group_indices or ())
+        if group_lr_scales is not None:
+            self.group_lr_scales: Dict[int, float] = {int(k): float(v) for k, v in group_lr_scales.items()}
+        else:
+            self.group_lr_scales = {int(i): self.head_lr_scale for i in self.head_group_indices}
+        self.group_names: Dict[int, str] = {int(k): str(v) for k, v in (group_names or {}).items()}
         self.batched_ema_gather = bool(batched_ema_gather)
         self.allow_bf16_ema_fallback = bool(allow_bf16_ema_fallback)
         self._ema_gather_layout_cache: Dict[int, bool] = {}
@@ -416,13 +423,12 @@ class EEGTrainer:
         return self.subject_alpha * progress
 
     def _apply_head_lr(self) -> None:
-        if not self.head_group_indices or self.head_lr_scale == 1.0:
+        if not self.group_lr_scales:
             return
         base = self.optimizer.param_groups[0]["lr"]
-        for index in self.head_group_indices:
-            self.optimizer.param_groups[index]["lr"] = (
-                base * self.head_lr_scale
-            )
+        for index, scale in self.group_lr_scales.items():
+            if scale != 1.0 and index < len(self.optimizer.param_groups):
+                self.optimizer.param_groups[index]["lr"] = base * scale
 
     def _clip_gradients(self) -> Optional[torch.Tensor]:
         if self.grad_clip <= 0:
@@ -554,6 +560,13 @@ class EEGTrainer:
         names = (
             "loss",
             "jepa_loss",
+            "stem_iso_loss",
+            "jepa_loss_orig",
+            "jepa_loss_guard",
+            "jepa_loss_long",
+            "mask_tokens_orig",
+            "mask_tokens_guard",
+            "mask_tokens_long",
             "vicreg_loss",
             "sigreg_loss",
             "sadl_loss",
@@ -581,6 +594,14 @@ class EEGTrainer:
             "temporal_centered_std",
             "temporal_variance",
             "channel_wise_variance",
+            "stem_e_iso",
+            "stem_pr",
+            "stem_top1_energy",
+            "stem_dc_share",
+            "stem_mu_share",
+            "stem_beta_share",
+            "stem_edge_share",
+            "stem_dc_gate",
             "sadl_demand",
             "sadl_raw_demand",
             "sadl_calibrated_demand",
@@ -625,6 +646,15 @@ class EEGTrainer:
                 "actual_mask_ratio": float(
                     getattr(self.masker, "last_actual_mask_ratio", 0.0)
                 ),
+                "actual_jepa_target_ratio": float(
+                    getattr(self.masker, "last_actual_jepa_target_ratio", 0.0)
+                ),
+                "visible_ratio": float(
+                    getattr(self.masker, "last_visible_ratio", 0.0)
+                ),
+                "guard_fallback_ratio": float(
+                    getattr(self.masker, "last_guard_fallback_ratio", 0.0)
+                ),
                 "fully_masked_time_ratio": float(
                     getattr(self.masker, "last_fully_masked_time_ratio", 0.0)
                 ),
@@ -659,6 +689,14 @@ class EEGTrainer:
                 ),
             }
         )
+        for gidx, gscale in self.group_lr_scales.items():
+            if gscale != 1.0 and gidx < len(self.optimizer.param_groups):
+                gname = self.group_names.get(gidx, f"group_{gidx}")
+                pg = self.optimizer.param_groups[gidx]
+                glr = float(pg["lr"])
+                gwd = float(pg.get("weight_decay", 0.0))
+                payload[f"lr/{gname}"] = glr
+                payload[f"optim/eff_wd_{gname}"] = glr * gwd
         self._interval_samples = 0
         self._interval_tokens = 0
         self._interval_padded_tokens = 0
@@ -741,6 +779,8 @@ class EEGTrainer:
                     generator=eval_gen,
                     coords=batch.coords,
                 )
+                batch.jepa_mask = getattr(self.masker, "last_jepa_mask", None)
+                batch.mask_modes = getattr(self.masker, "last_mask_modes", None)
                 reconstruction = getattr(
                     self.masker, "last_reconstruct_mask", None
                 )
@@ -1229,6 +1269,9 @@ class EEGTrainer:
                 # original long-horizon scheduler state, so the resume
                 # continues on the revised continuous trajectory.
                 self._apply_schedule_revision()
+                self._apply_head_lr()
+            else:
+                self._apply_head_lr()
             if state is not None:
                 self._exposure_stop_reason_text = self._exposure_stop_reason(summarize(self._exposure))
                 if streaming and state.get("stream_state"):
@@ -1278,6 +1321,7 @@ class EEGTrainer:
         ):
             self._clear_paused_for_data()
         self.objective.train()
+        self._apply_head_lr()
         self._interval_start = time.perf_counter()
         self.accelerator.wait_for_everyone()
         if self.stop_request_path is not None:
@@ -1383,6 +1427,8 @@ class EEGTrainer:
                     generator=self.generator,
                     coords=batch.coords,
                 )
+                batch.jepa_mask = getattr(self.masker, "last_jepa_mask", None)
+                batch.mask_modes = getattr(self.masker, "last_mask_modes", None)
                 # EEGPT uses a sparse reconstruction target (20% of the
                 # non-context channels); the channel-context masker exposes it
                 # separately from the representation mask.
@@ -1663,13 +1709,24 @@ def build_trainer(
     optimisation step, so callers can keep an init-matched control.
     """
     model_cfg = _as_dict(_get(cfg, "model"))
-    model_type = str(model_cfg.pop("model_type", "neobert")).lower()
-    if model_type == "neobert":
+    model_type = str(model_cfg.get("model_type", "neobert")).lower()
+    if model_type == "neobert_pilot":
+        from .pilot_model import build_pilot_trunk
+
+        model, pilot_cfg = build_pilot_trunk(model_cfg)
+        model_cfg = {
+            **model_cfg,
+            "hidden_size": pilot_cfg.hidden_size,
+            "patch_len": pilot_cfg.patch_len,
+        }
+    elif model_type == "neobert":
+        model_cfg.pop("model_type", None)
         model = EEGNeoBERT(EEGModelConfig(**model_cfg))
     elif model_type == "luna":
+        model_cfg.pop("model_type", None)
         model = LUNAEGNeoBERT(EEGModelConfig(**model_cfg))
     else:
-        raise ValueError("model.model_type must be 'neobert' or 'luna'")
+        raise ValueError("model.model_type must be 'neobert', 'luna' or 'neobert_pilot'")
 
     if initial_state_hook is not None:
         initial_state_hook(model)
@@ -1774,6 +1831,16 @@ def build_trainer(
     # weight decay on norms, biases or 1-D parameters.
     weight_decay = float(optimizer_cfg.pop("weight_decay", 0.0))
     head_lr = optimizer_cfg.pop("head_lr", None)
+    stem_linear_lr_scale = float(optimizer_cfg.pop("stem_linear_lr_scale", 1.0))
+    stem_conv_lr_scale = float(optimizer_cfg.pop("stem_conv_lr_scale", 1.0))
+    stem_spectral_lr_scale = float(optimizer_cfg.pop("stem_spectral_lr_scale", 1.0))
+    for _sname, _sval in (
+        ("stem_linear_lr_scale", stem_linear_lr_scale),
+        ("stem_conv_lr_scale", stem_conv_lr_scale),
+        ("stem_spectral_lr_scale", stem_spectral_lr_scale),
+    ):
+        if _sval <= 0.0:
+            raise ValueError(f"optimizer.{_sname} must be positive")
     base_lr = float(optimizer_cfg["lr"])
     if base_lr <= 0:
         raise ValueError("optimizer.lr must be positive")
@@ -1786,23 +1853,34 @@ def build_trainer(
             or name.endswith(".bias")
             or "mask_token" in name
             or "register_tokens" in name
+            or name.endswith(".dc_gate_logit")
         )
         parameters.append((name, parameter, no_decay))
 
-    if head_lr is None:
+    use_branch_scales = (
+        stem_linear_lr_scale != 1.0
+        or stem_conv_lr_scale != 1.0
+        or stem_spectral_lr_scale != 1.0
+    )
+    group_lr_scales: Dict[int, float] = {}
+    group_names: Dict[int, str] = {}
+    if not use_branch_scales and head_lr is None:
         decay = [p for _, p, no_decay in parameters if not no_decay]
-        no_decay = [p for _, p, no_decay in parameters if no_decay]
+        no_decay_p = [p for _, p, no_decay in parameters if no_decay]
         groups = [
             {"params": decay, "weight_decay": weight_decay},
-            {"params": no_decay, "weight_decay": 0.0},
+            {"params": no_decay_p, "weight_decay": 0.0},
         ]
         head_group_indices = []
         head_lr_scale = 1.0
-    else:
+        group_names = {0: "encoder_decay", 1: "no_decay"}
+    elif not use_branch_scales and head_lr is not None:
         head_lr = float(head_lr)
         if head_lr <= 0:
             raise ValueError("optimizer.head_lr must be positive")
         # Encoder groups first so group 0 remains the reference LR.
+        # Initialize all groups at base_lr so SequentialLR/CosineAnnealingLR
+        # schedules group 0 cleanly; _apply_head_lr applies exact proportional scaling.
         grouped = {
             ("encoder", False): [],
             ("encoder", True): [],
@@ -1815,15 +1893,67 @@ def build_trainer(
         groups = []
         for scope in ("encoder", "head"):
             for no_decay_flag in (False, True):
-                group = {
-                    "params": grouped[(scope, no_decay_flag)],
-                    "weight_decay": 0.0 if no_decay_flag else weight_decay,
-                }
-                if scope == "head":
-                    group["lr"] = head_lr
-                groups.append(group)
+                groups.append(
+                    {
+                        "params": grouped[(scope, no_decay_flag)],
+                        "weight_decay": 0.0 if no_decay_flag else weight_decay,
+                    }
+                )
         head_group_indices = [2, 3]
         head_lr_scale = head_lr / base_lr
+        group_lr_scales = {2: head_lr_scale, 3: head_lr_scale}
+        group_names = {0: "encoder_decay", 1: "encoder_no_decay", 2: "head_decay", 3: "head_no_decay"}
+    else:
+        head_lr_scale = 1.0 if head_lr is None else float(head_lr) / base_lr
+        if head_lr_scale <= 0.0:
+            raise ValueError("optimizer.head_lr must be positive")
+        buckets: Dict[str, List[torch.Tensor]] = {
+            "encoder_decay": [],
+            "stem_linear_decay": [],
+            "stem_conv_decay": [],
+            "stem_spectral_decay": [],
+            "head_decay": [],
+            "no_decay": [],
+            "head_no_decay": [],
+        }
+        for name, parameter, no_decay in parameters:
+            if no_decay:
+                if head_lr is not None and not name.startswith("trunk."):
+                    buckets["head_no_decay"].append(parameter)
+                else:
+                    buckets["no_decay"].append(parameter)
+            elif name.startswith("trunk.stem.proj."):
+                buckets["stem_linear_decay"].append(parameter)
+            elif name.startswith(("trunk.stem.conv_branches.", "trunk.stem.conv_proj.")):
+                buckets["stem_conv_decay"].append(parameter)
+            elif name.startswith("trunk.stem.spec_proj."):
+                buckets["stem_spectral_decay"].append(parameter)
+            elif name.startswith("trunk."):
+                buckets["encoder_decay"].append(parameter)
+            else:
+                buckets["head_decay"].append(parameter)
+
+        spec_order = [
+            ("encoder_decay", weight_decay, 1.0),
+            ("stem_linear_decay", weight_decay, stem_linear_lr_scale),
+            ("stem_conv_decay", weight_decay, stem_conv_lr_scale),
+            ("stem_spectral_decay", weight_decay, stem_spectral_lr_scale),
+            ("head_decay", weight_decay, head_lr_scale),
+            ("no_decay", 0.0, 1.0),
+            ("head_no_decay", 0.0, head_lr_scale),
+        ]
+        groups = []
+        head_group_indices = []
+        for gname, wd, scale in spec_order:
+            plist = buckets[gname]
+            if not plist:
+                continue
+            gidx = len(groups)
+            groups.append({"params": plist, "weight_decay": wd})
+            group_names[gidx] = gname
+            group_lr_scales[gidx] = scale
+            if gname.startswith("head_"):
+                head_group_indices.append(gidx)
     optimizer = torch.optim.AdamW(groups, **optimizer_cfg)
     scheduler = get_scheduler(
         optimizer=optimizer,
@@ -1883,6 +2013,8 @@ def build_trainer(
     }
     kwargs["head_lr_scale"] = head_lr_scale
     kwargs["head_group_indices"] = head_group_indices
+    kwargs["group_lr_scales"] = group_lr_scales
+    kwargs["group_names"] = group_names
     kwargs["autocast_dtype"] = autocast_dtype
     # trainer.exposure: stop-condition limits + check cadence (P0 exposure
     # round).  Absent/empty = accounting on, stops off.

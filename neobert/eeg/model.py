@@ -475,6 +475,9 @@ class _CrossAttention(nn.Module):
         dropout: float = 0.0,
         qk_norm: bool = True,
         norm_eps: float = 1e-5,
+        use_spatial_bias: bool = False,
+        spatial_beta_init: float = 4.0,
+        spatial_beta_min: float = 2.0,
     ):
         super().__init__()
         if hidden_size % num_heads != 0:
@@ -490,12 +493,23 @@ class _CrossAttention(nn.Module):
         self.k_norm = nn.LayerNorm(self.head_dim) if qk_norm else None
         self.wo = nn.Linear(hidden_size, hidden_size, bias=False)
         self.attn_dropout = float(dropout)
+        self.use_spatial_bias = bool(use_spatial_bias)
+        self.spatial_beta_init = float(spatial_beta_init)
+        self.spatial_beta_min = float(spatial_beta_min)
+        if self.use_spatial_bias:
+            self.spatial_log_beta = nn.Parameter(
+                torch.full((num_heads,), self.spatial_beta_init)
+            )
+        else:
+            self.register_parameter("spatial_log_beta", None)
 
     def forward(
         self,
         queries: torch.Tensor,
         context: torch.Tensor,
         key_valid: Optional[torch.Tensor] = None,
+        q_xyz: Optional[torch.Tensor] = None,
+        k_xyz: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         rows, num_q, hidden = queries.shape
         num_k = context.shape[1]
@@ -517,7 +531,18 @@ class _CrossAttention(nn.Module):
 
         attn_mask = None
         has_valid = None
-        if key_valid is not None:
+        if self.use_spatial_bias and q_xyz is not None and k_xyz is not None:
+            dist2 = torch.cdist(q_xyz.float(), k_xyz.float(), p=2).pow(2)
+            beta = (
+                self.spatial_beta_min + F.softplus(self.spatial_log_beta.float())
+            ).view(1, self.num_heads, 1, 1)
+            bias = -beta * dist2.unsqueeze(1)
+            if key_valid is not None:
+                has_valid = key_valid.any(dim=-1)
+                safe = key_valid | ~has_valid.unsqueeze(-1)
+                bias = bias.masked_fill(~safe[:, None, None, :], -1e9)
+            attn_mask = bias.to(q.dtype)
+        elif key_valid is not None:
             has_valid = key_valid.any(dim=-1)
             safe = key_valid | ~has_valid.unsqueeze(-1)
             attn_mask = safe[:, None, None, :]
@@ -590,8 +615,14 @@ class LUNAEGNeoBERT(nn.Module):
             dropout=config.dropout,
             qk_norm=config.qk_norm,
             norm_eps=config.norm_eps,
+            use_spatial_bias=True,
         )
         flags = config.optimization_flags()
+        self.latent_in_norm = RMSNorm(
+            config.hidden_size,
+            config.norm_eps,
+            use_native=flags["native_rmsnorm"],
+        )
         # Latent trunk runs strictly on (B, T, Q, H); electrode-specific
         # Legendre/QueryUnification options are disabled inside the latent stack.
         self.encoder = HybridStack(
@@ -631,6 +662,12 @@ class LUNAEGNeoBERT(nn.Module):
             dropout=config.dropout,
             qk_norm=config.qk_norm,
             norm_eps=config.norm_eps,
+            use_spatial_bias=True,
+        )
+        self.decode_norm = RMSNorm(
+            config.hidden_size,
+            config.norm_eps,
+            use_native=flags["native_rmsnorm"],
         )
         if not flags["native_rmsnorm"]:
             for module in self.modules():
@@ -639,6 +676,11 @@ class LUNAEGNeoBERT(nn.Module):
         self.apply(EEGNeoBERT._init_weights)
         nn.init.normal_(self.latent_queries, std=0.02)
         nn.init.normal_(self.latent_mask_token, std=0.02)
+        with torch.no_grad():
+            self.unify.spatial_log_beta.fill_(self.unify.spatial_beta_init)
+            self.channel_decoder.spatial_log_beta.fill_(
+                self.channel_decoder.spatial_beta_init
+            )
         if config.fix_init_weight:
             self._fix_init_weight()
 
@@ -719,6 +761,12 @@ class LUNAEGNeoBERT(nn.Module):
         xyz = (
             coords4[..., :3].float() / self.coord_scale_xyz
         ).to(chan_hidden.dtype)
+        lxyz_norm = (
+            (self.latent_xyz / self.coord_scale_xyz)
+            .to(chan_hidden.dtype)
+            .view(1, 1, self.num_queries, 3)
+            .expand(batch, times, self.num_queries, 3)
+        )
         coord_embed = self.coord_mlp(xyz)
         chan_kv = (chan_hidden + coord_embed).reshape(
             batch * times, channels, self.config.hidden_size
@@ -726,8 +774,14 @@ class LUNAEGNeoBERT(nn.Module):
         queries = self.latent_queries.expand(batch * times, -1, -1).to(
             chan_hidden.dtype
         )
-        latents = self.unify(
-            queries, chan_kv, key_valid4.reshape(batch * times, channels)
+        latents = self.latent_in_norm(
+            self.unify(
+                queries,
+                chan_kv,
+                key_valid4.reshape(batch * times, channels),
+                q_xyz=lxyz_norm.reshape(batch * times, self.num_queries, 3),
+                k_xyz=xyz.reshape(batch * times, channels, 3),
+            )
         ).reshape(batch, times, self.num_queries, self.config.hidden_size)
 
         # Whole-window masked frames have no visible electrodes: replace their
@@ -787,12 +841,16 @@ class LUNAEGNeoBERT(nn.Module):
             if decode_indices is not None and idx not in decode_indices:
                 decoded_states.append(None)
                 continue
-            decoded = self.channel_decoder(
-                coord_q,
-                state.reshape(
-                    batch * times, self.num_queries, self.config.hidden_size
-                ),
-                key_valid=None,
+            decoded = self.decode_norm(
+                self.channel_decoder(
+                    coord_q,
+                    state.reshape(
+                        batch * times, self.num_queries, self.config.hidden_size
+                    ),
+                    key_valid=None,
+                    q_xyz=xyz.reshape(batch * times, channels, 3),
+                    k_xyz=lxyz_norm.reshape(batch * times, self.num_queries, 3),
+                )
             )
             decoded_states.append(
                 decoded.reshape(batch, num_tokens, self.config.hidden_size)

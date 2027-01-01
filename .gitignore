@@ -191,3 +191,10 @@ evaluation/protocol_v1/probes/**/*.npy
 
 # Large OOF prediction exports (reproducible from tracked manifests + probe scripts)
 evaluation/protocol_v1/predictions/*.csv
+
+# Alignment v2 raw datasets and caches
+evaluation/alignment_v2/data/
+evaluation/alignment_v2/cache/
+
+# Local editor/agent scratch memory
+.workbuddy/

@@ -33,7 +33,7 @@ EXPECTED_5M_PARAMS = {
     "arm_a1_conv_t.yaml": 5_391_938,
     "arm_b1_full_joint.yaml": 5_376_962,
     "arm_b2_parallel_cc.yaml": 5_376_962,
-    "arm_c1_luna_q16.yaml": 5_716_802,
+    "arm_c1_luna_q16.yaml": 5_717_194,
 }
 
 
@@ -519,6 +519,26 @@ def test_eval_fixed_jepa_smoke_cpu_and_mask_determinism():
         for p in ("J1", "J2", "J3", "J4"):
             assert r1["panels"][p]["mask_sha256"] == r2["panels"][p]["mask_sha256"], (label, p)
             assert r1["panels"][p]["masked_tokens"] > 0, (label, p)
+
+
+def test_luna_matched_random_preserves_rbf_and_rmsnorm():
+    from neobert.eeg.benchmark import make_random_init_reference
+
+    model = _build_arm(ABLATION_DIR / "arm_c1_luna_q16.yaml")
+    with torch.no_grad():
+        model.unify.spatial_log_beta.fill_(7.5)
+        model.channel_decoder.spatial_log_beta.fill_(8.5)
+        model.latent_in_norm.weight.fill_(2.5)
+        model.decode_norm.weight.fill_(3.0)
+
+    rand_ref = make_random_init_reference(model, seed=42)
+    assert sum(p.numel() for p in rand_ref.parameters()) == EXPECTED_5M_PARAMS["arm_c1_luna_q16.yaml"]
+    assert rand_ref.unify.use_spatial_bias and rand_ref.channel_decoder.use_spatial_bias
+    assert torch.allclose(rand_ref.unify.spatial_log_beta, torch.full((4,), 4.0))
+    assert torch.allclose(rand_ref.channel_decoder.spatial_log_beta, torch.full((4,), 4.0))
+    assert torch.allclose(rand_ref.latent_in_norm.weight, torch.ones_like(rand_ref.latent_in_norm.weight))
+    assert torch.allclose(rand_ref.decode_norm.weight, torch.ones_like(rand_ref.decode_norm.weight))
+    assert not torch.allclose(model.latent_queries, rand_ref.latent_queries)
 
 
 def _run_all() -> None:

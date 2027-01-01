@@ -68,3 +68,51 @@
   - `power_simulation.json`: `63b999031739ac7fbee19fd054678a9a29d5440cc10261ec6efce857b4537c12`
   - `source_overlap_audit.json`: `a293885ce999cf6ecb0e949a6a4401a2668201b85765bd96062e9f4588e7000b`
   - `stream_frozen_g2499.yaml`: `b436152b295f5617e6a7ed49b98a36c80499013bc930de8a4f61fb681a24fa11`
+
+## 5. Stage 1A 实测补充（2026-12-30）
+
+- **400 步 bf16 微基准**（`stage1_microbench_summary.json`、`stage1_microbench_c1fix_summary.json`；全 5 臂 `skip=0`、`sdpa_fp32_warnings=0`、`strict_load_ok=true`、`valid_tokens_per_step=198,229.42`）：
+
+| 臂 ID | 编码器参数 | 稳态 `tok/s` | `val_L1` | `global_eff_rank` | `ch_var` | `online_target_cos` | `pair_cos` | `peak_vram` | 健康门禁 | 预计 S1B (4 LR) | 预计 S2 (3 seed×1B) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|:---:|---:|---:|
+| `A0_TS` | 5,376,962 | 40,206 | 0.3222 | 64.24 | 0.8676 | 0.8272 | 0.1001 | —¹ | PASS | 3.164 h | 21.177 h |
+| `A1_CONV` | 5,391,938 | 45,067 | 0.3540 | 68.10 | 0.8404 | 0.8625 | 0.1158 | —¹ | PASS | 2.865 h | 18.941 h |
+| `B1_FULL` | 5,376,962 | 29,701 | 0.3200 | 58.60 | 0.6983 | 0.8332 | 0.2946 | —¹ | PASS | 4.141 h | 28.508 h |
+| `B2_PAR` | 5,376,962 | 35,803 | 0.3256 | 64.50 | 0.8671 | 0.8246 | 0.0927 | —¹ | PASS | 3.503 h | 23.725 h |
+| `C1_LUNA` (初测) | 5,716,802 | 63,108 | 0.1250 | **3.22** | **4.95e-6** | **-0.0877** | 0.0798 | —¹ | **FAIL (塌缩)** | — | — |
+| `C1_LUNA` (修复) | **5,717,194** | **58,798** | 0.3867 | **64.75** | **0.6396** | **0.7683** | 0.1778 | **6,226 MiB** | **PASS** | 2.290 h | 14.623 h |
+
+¹ 初轮 `mthreads-gmi` 正则未匹配 `XMiB(YMiB)` 格式，已在 `C1_LUNA` 复测前修复。
+
+- **`C1_LUNA` 塌缩诊断与修复**：初版 `unify` 与 `channel_decoder` 交叉注意力忽略 `latent_xyz` 空间几何且输出缺少 `RMSNorm`，导致第 0 步即发生方差萎缩（`norm=1.05`、`std_mean=0.0157`、`ch_var=1e-6`、`pair_cos=0.956`）。在两处 `_CrossAttention` 加入可学习下界高斯 RBF 空间偏置（`beta_min=2.0`, `beta_init≈6.02`）及 `latent_in_norm` / `decode_norm`（+392 参数，总计 `5,717,194`，较 `A0_TS` `+6.328%`）后，400 步复测全部健康指标与 `A0_TS` 对齐且吞吐仍达 `1.46×`。
+- **Stage 1B 启动**：5 臂 × 4 LR（`{1.5e-4, 3e-4, 5e-4, 1e-3}`）× `504` 步（`warmup=25`，100M tokens，`seed=42`，`data_seed=42`），总预计 `~15.96 h`；已于 `seeta-neobert` 独立 `screen -dmS stage1b_lr_scout` 后台启动（`--resume`），日志见 `/root/autodl-tmp/NeoBERT_logs/ablation_5m_v1/stage1b_lr_scout/runner.log`。
+- **C1 Spatial Sanity Check（独立 CPU 验证，`c1_spatial_sanity_check.json` / `C1_SPATIAL_SANITY_REPORT.md`）**：
+  - 排除位置先验主导：`C1_LUNA_400step_student` 的 $R_{\mathrm{pos}} = 2.0\times 10^{-5}$、$R_{\mathrm{bcast}} = 1.3\times 10^{-5}$、$R_{\mathrm{dyn}} = 0.7080$（EMA：$R_{\mathrm{pos}} = 5\times 10^{-6}$、$R_{\mathrm{dyn}} = 0.7661$）；排列等变性 `max_abs = 3.10e-6`；`perm_eeg_only` 使 $V_C^{\mathrm{dyn}}$ 从 `0.558` 降至 `0.228`。
+  - 结构性观察（非塌缩，留作下游解读）：无每通道残差直连导致 `uniform_coords` 时 $V_C = 0$（`eeg/xyz` 梯度比 `0.48×`、`self/other = 3.94×`，对比 `A0_TS` 为 `11.65×` / `397.73×`）；16 个 Fibonacci 球面锚点有效使用 `12.67/16`（`11/16` 高于 `1/32`），底部接近 `z < -0.5` 无电极区的 2–3 个锚点自然低权重（`0.0012–0.010`）。
+  - **Matched Random Baseline 锁定规则**：所有 `C1_LUNA` 预训练增益（`BA_PT - BA_random`）**强制使用修复后的 RBF + `RMSNorm` 架构**（`5,717,194` 参数、`spatial_log_beta = 4.0`、`latent_in_norm = 1.0`、`decode_norm = 1.0`），严禁混用旧版未修复基线；已由单元测试 `test_luna_matched_random_preserves_rbf_and_rmsnorm` 锁定。
+  - **正式验收与冻结**：修复版 `C1_LUNA`（`5,717,194` 参数）正式通过 Stage 1A 验收并冻结用于 Stage 1B 与 Stage 2；`grad_eeg / grad_xyz` 受输入单位、坐标归一化与维度影响，仅作同协议诊断，不解读为绝对相对依赖比。
+- **Stage 2 里程碑快照规范（更新锁定）**：
+  - 全部 5 臂 × 3 种子（`42, 43, 44`，固定 `data_seed=42`, `augment_seed=42`）统一保存 **`Init (0) → 100M → 250M → 500M → 750M → 1B`**（`thresholds=[0, 100000000, 250000000, 500000000, 750000000, 1000000000]`，`trigger_on=[total]`，`export_step0=true`，`export_final=true`）。
+  - 每份里程碑保留 `student`、`teacher_ema`、`predictor`、`model_config.yaml`、`training_config.yaml`、`metrics.json`、实际 token 计数与 `dataset_manifest.json`（数据指纹），支撑架构对比、训练动态、空间归纳偏置及表征演化分析。
+- **后续工作优先级（P0–P3）**：
+  - **P0**：Stage 1B 剩余 LR scout；Stage 2 五臂 × 三种子 × 1B；Alignment v2 `run1–4`；29M 与 5M checkpoint 异地备份核验。
+  - **P1（独立离线机制附录，不改训练与预注册主终点）**：① 空间频率响应（归一化 kNN 图 Laplacian 特征模增益 $G_l(k)$）；② Montage robustness（`64/32/19/8`、随机缺失 `10/25/50%`、局部缺失、坐标抖动 `2/5/10 mm`，严格区分物理删通道 vs 置零）；③ Latent utilization trajectory（有效 query、熵、frame rank、梯度范数与逐 query 留一消融贡献）；④ 完整 $C\times C$ 空间混合矩阵 $M_{ij}$（同/对侧、`C3↔C4`、测地衰减、有效半径及演化）；⑤ `C5` 新旧评测协议差异归因；⑥ `run1` / `BNCI2014_001` Bakas × 深度探索性交互检验 $I=(\Delta_{\text{last}}-\Delta_{\text{mid}})_{\text{Bakas}}-(\Delta_{\text{last}}-\Delta_{\text{mid}})_{\text{None}}$。
+  - **P2（视租期余量）**：`A0_TS`、`A1_CONV` 延长至独立 2B 实验。
+  - **P3（下一轮版本，当前冻结；待 Stage 2 确认空间响应与下游任务关系后再实施）**：LUNA v2 候选路线：
+
+| 版本 | 修改 | 主要检验假设 |
+|---|---|---|
+| `C1` | 当前冻结版本（RBF + RMSNorm，5,717,194 参数） | 原始基准 |
+| `C2` | 头皮覆盖优化的 16 anchors（语料电极分布 spherical k-means / 带覆盖约束 FPS） | 低利用 query 是否浪费容量 |
+| `C3` **[优先]** | `C1` + gated local residual / 分离低频与高频路径：$Z_{\text{global}}=\operatorname{LUNA}(X,P)$，$Z_{\text{local}}=X-\operatorname{Smooth}_G(X)$，$H=D(Z_{\text{global}},P)+\alpha_l W_l Z_{\text{local}}$（严格遵守 JEPA 可见性 mask） | 空间高频衰减是否影响 MI |
+| `C4` | `C2` + gated local residual | 两项改进是否互补 |
+| `C5-LUNA` | 多尺度 RBF | 不同空间尺度是否互补 |
+- **租期余量提示**：Stage 1B + Stage 2 (3 seed × 1B) 合计预计 `~122.9 h`（~5.12 天），距 `2027-01-05 19:30:41 UTC+8`（`11:30:41 UTC`）余量约 `~28 h`；待 Stage 1B 完成后核定各臂唯一 LR 及是否等比例调整 `B_target`。
+
+## 修订附录（2026-12-31）：Stage 2 锁定 LR 启动、Stage 1C 延后与 `Mid` 次级终点
+
+- **Stage 2 立即按预注册锁定 LR 启动（不等待扩探）**：采用 Stage 1B 20/20 全过门禁结果（`A0_TS = 1.5e-4`, `A1_CONV = 1e-3`, `B1_FULL = 1.5e-4`, `B2_PAR = 1.5e-4`, `C1_LUNA = 1.5e-4`），保证五臂超参数搜索预算完全对称；种子轮转 `42 → 43 → 44`，`data_seed=42`、`augment_seed=42` 锁定，`B_target = 1B`（`5,045` steps，`252` warmup）。
+- **Checkpoint 协议**：每个 run 导出 `Init → 100M → 250M → 500M → 750M → 1B`（共 **90** 个 L1 bundle，含 `student`、`teacher_ema`、`predictor`、配置、指标、数据指纹与 `SHA256SUMS`）；恢复用完整 checkpoint 滚动保留最近 2 个。
+- **Stage 1C 延后为补充实验**：针对 Stage 1B 五臂均命中边界（`A0_TS/B1_FULL/B2_PAR/C1_LUNA` 命中下界 `1.5e-4`，`A1_CONV` 命中上界 `1e-3`）的对称扩探（例如 `7.5e-5` / `2e-3`），登记为 **Stage 2 完成后的独立 Stage 1C 补充实验**，不改变 Stage 2 主表预注册设计。
+- **预先声明 `Mid`（`block_5`）为次级评估终点**：受 29M BNCI2014_001 初步跨被试结果（`C5` 中间层提升 `+6.0~+10.4 pp` 而最后一层仅 `+0.14 pp`）启发，将 `Mid`（`block_5`）**预先声明为次级读出终点**，原冻结的 **`Last` 主终点保持不变**，避免事后择层。
+- **执行顺序**：`1. Stage 2 (15 runs, ~35–46h)` → `2. Stage 1C 对称扩探 (~2.7h)` → `3. 五臂离线机制诊断` → `4. A0/A1 独立 2B × 3 seeds (~32–39h)` → `5. 最终完整校验与备份 (12h)`。

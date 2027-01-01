@@ -1,0 +1,22 @@
+# Stage 1B Private Off-Site Backup & Independent Readback Proof
+
+- **Repository**: `luyanaa/NeoBrainBERT-5M-Ablation-v1-private` (`created_now = true`, `prefix = stage1b_lr_scout`)
+- **29M private repo untouched**: `previous_29m_private_repo_untouched = true` (`luyanaa/NeoBrainBERT-29M-v0-1-private`)
+- **Immutable revision**: `57e5b9575f15ddf6e99fcfb473857e28c7e63cad`
+- **Privacy checks**:
+  - Before upload: `visibility_value = 1` (private), anonymous HTTP GET `metadata = 404`, `tree = 404`.
+  - After upload: `visibility_value = 1` (private), anonymous HTTP GET `metadata = 404`, `tree = 404`.
+- **Staging & sanitization** (originals on server untouched):
+  - `20` Stage 1B runs, `60` `.safetensors` copied verbatim, `263` staged files + root `SHA256SUMS` = **`264/264`** committed (`885,575,673` bytes excl. root manifest; root manifest SHA-256 `b4e2b81284e72da5e009a68eb9b562189cea7f12ed6313059b9eee846be954ed`).
+  - `dataset_manifest.json`: `identity_registry` cleared on `20/20` bundles.
+  - `validation_panel.json`: `subjects` / `window_ids` stripped on `20/20` bundles.
+  - `exposure_state.npz`: omitted from cloud copy (`20/20`, retained locally on server).
+  - `/root/` path leaks inside staged text files: **`0`**.
+  - Throttled upload: `nice -n 19 ionice -c 3`, `max_workers=2`, `use_cache=False`, `58.0s` elapsed, `0` failed, `0` remote size/digest mismatches.
+- **Independent empty-cache readback & CPU strict-load parity**:
+  - Bundle: `a0_ts/lr_0p00015/l1/CN5_A0_TS_FINAL` at revision `57e5b9575f15ddf6e99fcfb473857e28c7e63cad`.
+  - Downloaded files verified: **`10/10`**, `mismatches = 0`.
+  - `student.safetensors`: CPU `strict_load = true`, `forward_max_abs = 0.0`.
+  - `teacher_ema.safetensors`: CPU `strict_load = true`, `forward_max_abs = 0.0`.
+  - `predictor.safetensors`: `18` keys, `tensor_max_abs = 0.0`, `sha256_match = true`.
+- **Source proof JSON on server**: `/root/autodl-tmp/NeoBERT_archive/ablation_5m_v1/stage1b_backup_proof.json`

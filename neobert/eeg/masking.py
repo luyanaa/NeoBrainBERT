@@ -120,6 +120,17 @@ class EEGMasker(nn.Module):
         context_channels: int = 0,
         whole_time_prob: float = 0.5,
         extra_target_ratio: float = 0.2,
+        # S4 temporal guard gap (in patches): masked tokens within ``g`` patches
+        # of any visible time step stay masked to the encoder (excluded from
+        # attention) and are omitted from ``last_jepa_mask`` supervision.
+        # 0 disables the guard gap and keeps legacy behavior bit-identical.
+        temporal_guard_gap: int = 0,
+        # 29M v0.2 mixed temporal mask recipe (strictly opt-in; 0.0 keeps
+        # legacy behavior bit-identical). Only active when channel_consistent=True.
+        guard_span_prob: float = 0.0,
+        long_span_prob: float = 0.0,
+        long_span_choices: Sequence[int] = (6, 7, 8),
+        guard_gap_width: int = 1,
     ):
         super().__init__()
         if not span_choices or any(int(size) < 1 for size in span_choices):
@@ -142,6 +153,18 @@ class EEGMasker(nn.Module):
             raise ValueError("whole_time_prob must be in [0, 1]")
         if not 0.0 <= float(extra_target_ratio) <= 1.0:
             raise ValueError("extra_target_ratio must be in [0, 1]")
+        if int(temporal_guard_gap) < 0:
+            raise ValueError("temporal_guard_gap must be >= 0")
+        if not 0.0 <= float(guard_span_prob) <= 1.0:
+            raise ValueError("guard_span_prob must be in [0, 1]")
+        if not 0.0 <= float(long_span_prob) <= 1.0:
+            raise ValueError("long_span_prob must be in [0, 1]")
+        if float(guard_span_prob) + float(long_span_prob) > 1.0 + 1e-8:
+            raise ValueError("guard_span_prob + long_span_prob must be <= 1")
+        if not long_span_choices or any(int(size) < 1 for size in long_span_choices):
+            raise ValueError("long_span_choices must contain positive integers")
+        if int(guard_gap_width) < 1:
+            raise ValueError("guard_gap_width must be >= 1")
         total = sum(probabilities)
 
         self.span_choices = tuple(int(size) for size in span_choices)
@@ -162,13 +185,25 @@ class EEGMasker(nn.Module):
         self.context_channels = int(context_channels)
         self.whole_time_prob = float(whole_time_prob)
         self.extra_target_ratio = float(extra_target_ratio)
+        self.temporal_guard_gap = int(temporal_guard_gap)
+        self.guard_span_prob = float(guard_span_prob)
+        self.long_span_prob = float(long_span_prob)
+        self.long_span_choices = tuple(int(size) for size in long_span_choices)
+        self.guard_gap_width = int(guard_gap_width)
         self.last_ratio = 0.0
         self.last_channel_ratio = 0.0
         self.last_actual_mask_ratio = 0.0
+        self.last_actual_jepa_target_ratio = 0.0
+        self.last_visible_ratio = 0.0
+        self.last_guard_fallback_ratio = 0.0
         self.last_fully_masked_time_ratio = 0.0
         # Set by the channel-context mode; ``None`` means the reconstruction
         # objective should use the ordinary mask.
         self.last_reconstruct_mask: Optional[torch.Tensor] = None
+        # Set when temporal_guard_gap > 0 or mixed guard/long mask is active.
+        self.last_jepa_mask: Optional[torch.Tensor] = None
+        # Per-sample mode ids (0=orig, 1=guard, 2=long) when mixed mask is active.
+        self.last_mask_modes: Optional[torch.Tensor] = None
         self.register_buffer(
             "probs",
             torch.tensor(
@@ -229,15 +264,25 @@ class EEGMasker(nn.Module):
             starts[b] = torch.tensor(chosen, device=device)
         return starts
 
-    def _span_mask(self, batch, times, channels, ratio, generator, device):
+    def _span_mask(
+        self,
+        batch,
+        times,
+        channels,
+        ratio,
+        generator,
+        device,
+        span_choices: Optional[Sequence[int]] = None,
+    ):
         if ratio <= 0.0:
             return torch.zeros(
                 batch, times, channels, dtype=torch.bool, device=device
             )
-        span_len = self.span_choices[
+        choices = self.span_choices if span_choices is None else tuple(int(s) for s in span_choices)
+        span_len = choices[
             int(
                 torch.randint(
-                    len(self.span_choices),
+                    len(choices),
                     (1,),
                     device=device,
                     generator=generator,
@@ -580,6 +625,11 @@ class EEGMasker(nn.Module):
         # Reset first: a previous channel-context batch must not leak its
         # sparse reconstruction support into a regular mask.
         self.last_reconstruct_mask = None
+        self.last_jepa_mask = None
+        self.last_mask_modes = None
+        self.last_actual_jepa_target_ratio = 0.0
+        self.last_visible_ratio = 0.0
+        self.last_guard_fallback_ratio = 0.0
         # Which strategy produced this batch (0 span, 1 channel, 2 bilateral,
         # 3 spatial, None for the forced span / channel-context paths).
         self.last_choice = None
@@ -603,14 +653,37 @@ class EEGMasker(nn.Module):
 
         # EEGPT channel-context mode owns the mask support; the scheduled
         # token/channel ratios are logged but not used to choose electrodes.
+        mixed_modes: Optional[torch.Tensor] = None
         if self.context_channels > 0:
             mask, reconstruct = self._channel_context_mask(valid, generator)
             self.last_reconstruct_mask = reconstruct
         elif self.channel_consistent:
-            span = self._span_mask(
-                batch, times, channels, ratio, generator, device
-            )
-            mask = self._ensure_visible(span & valid, valid, generator)
+            if self.guard_span_prob > 0.0 or self.long_span_prob > 0.0:
+                p_orig = max(0.0, 1.0 - self.guard_span_prob - self.long_span_prob)
+                mode_probs = torch.tensor(
+                    [p_orig, self.guard_span_prob, self.long_span_prob],
+                    dtype=torch.float32,
+                    device=device,
+                )
+                mixed_modes = torch.multinomial(
+                    mode_probs, batch, replacement=True, generator=generator
+                )
+                span_orig = self._span_mask(
+                    batch, times, channels, ratio, generator, device,
+                    span_choices=self.span_choices,
+                )
+                span_long = self._span_mask(
+                    batch, times, channels, ratio, generator, device,
+                    span_choices=self.long_span_choices,
+                )
+                span = torch.where((mixed_modes == 2)[:, None, None], span_long, span_orig)
+                mask = self._ensure_visible(span & valid, valid, generator)
+                self.last_mask_modes = mixed_modes
+            else:
+                span = self._span_mask(
+                    batch, times, channels, ratio, generator, device
+                )
+                mask = self._ensure_visible(span & valid, valid, generator)
         else:
             mirror, positions = self._resolve_geometry(
                 coords, valid, batch, channels, device
@@ -661,6 +734,55 @@ class EEGMasker(nn.Module):
         self.last_actual_mask_ratio = float(
             (mask & valid).sum().float() / valid_total.float()
         )
+        self.last_visible_ratio = float(
+            (valid & ~mask).sum().float() / valid_total.float()
+        )
+        apply_guard_all = self.temporal_guard_gap > 0 and mixed_modes is None
+        apply_guard_mixed = mixed_modes is not None
+        if apply_guard_all or apply_guard_mixed:
+            g = self.temporal_guard_gap if apply_guard_all else self.guard_gap_width
+            jepa_mask = (mask & valid).clone()
+            guard_rows = (
+                torch.ones(batch, dtype=torch.bool, device=device)
+                if apply_guard_all
+                else (mixed_modes == 1)
+            )
+            fallbacks = 0
+            if bool(guard_rows.any()):
+                vis_t = (valid & ~mask).any(dim=-1)  # (B, T)
+                near_vis_t = vis_t.clone()
+                for off in range(1, g + 1):
+                    if off >= times:
+                        break
+                    near_vis_t[:, off:] |= vis_t[:, :-off]
+                    near_vis_t[:, :-off] |= vis_t[:, off:]
+                eroded = mask & valid & (~near_vis_t[:, :, None])
+                jepa_mask = torch.where(guard_rows[:, None, None], eroded, jepa_mask)
+                # Safety fallback on very short sequences (e.g., T <= 2*g):
+                # keep the masked time step(s) farthest from any visible step.
+                has_masked = guard_rows & (mask & valid).flatten(1).any(dim=1)
+                empty_jepa = has_masked & ~jepa_mask.flatten(1).any(dim=1)
+                if bool(empty_jepa.any()):
+                    t_idx = torch.arange(times, device=device, dtype=torch.float32)
+                    for b in torch.nonzero(empty_jepa, as_tuple=False).squeeze(-1).tolist():
+                        v_pos = torch.nonzero(vis_t[b], as_tuple=False).squeeze(-1).float()
+                        m_t = (mask[b] & valid[b]).any(dim=-1)
+                        if v_pos.numel() == 0:
+                            jepa_mask[b] = mask[b] & valid[b]
+                        else:
+                            dists = (t_idx[:, None] - v_pos[None, :]).abs().min(dim=-1).values
+                            dists = torch.where(m_t, dists, torch.full_like(dists, -1.0))
+                            t_far = int(dists.argmax().item())
+                            jepa_mask[b, t_far, :] = mask[b, t_far, :] & valid[b, t_far, :]
+                        fallbacks += 1
+            self.last_jepa_mask = jepa_mask
+            self.last_actual_jepa_target_ratio = float(
+                jepa_mask.sum().float() / valid_total.float()
+            )
+            denom_rows = float(max(int(guard_rows.sum().item()), 1)) if apply_guard_mixed else float(max(batch, 1))
+            self.last_guard_fallback_ratio = float(fallbacks) / denom_rows
+        else:
+            self.last_actual_jepa_target_ratio = self.last_actual_mask_ratio
         valid_per_t = valid.sum(dim=-1)
         has_valid_t = valid_per_t > 0
         fully_masked_t = ((mask & valid).sum(dim=-1) == valid_per_t) & has_valid_t

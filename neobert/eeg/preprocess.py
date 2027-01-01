@@ -42,11 +42,16 @@ __all__ = [
     "ID_TO_DEVICE",
     "PreprocessConfig",
     "WindowQCResult",
+    "ContinuousPreprocResult",
     "sos_highpass",
     "resample_poly_signal",
     "sos_bandpass_notch",
     "apply_reference",
     "preprocess_and_qc",
+    "preprocess_continuous_recording",
+    "slice_continuous_epoch",
+    "preprocess_native_recording",
+    "slice_native_epoch",
     "pack_valid_mask",
     "unpack_valid_mask",
 ]
@@ -72,20 +77,33 @@ DEVICES: Tuple[str, ...] = ("eeg", "meg", "ieeg", "fnirs", "fmri")
 DEVICE_TO_ID: Dict[str, int] = {name: idx for idx, name in enumerate(DEVICES)}
 ID_TO_DEVICE: Dict[int, str] = {idx: name for idx, name in enumerate(DEVICES)}
 
-# Frozen held-out evaluation suite (EEG-Datasets.md Section F.1).
+# Frozen held-out evaluation suite (EEG-Datasets.md Section F.1 + Alignment v2:
+# LaBraM, EEGPT, and NeuroAtlas benchmark corpora).
 # Recordings from these datasets must never enter the pretraining split.
+# Note: ``eegmmidb`` is tracked in ``benchmark.PROTOCOL_EVAL_DATASETS`` rather
+# than here so legacy ablation scripts can still run self-contained shard tests.
 DEFAULT_HELD_OUT_DATASETS = frozenset(
     {
         "bnci2014_001",
         "bcic_2a",
+        "bnci2014_004",
+        "bcic_2b",
         "tuab",
         "tuev",
+        "tusz",
         "faced",
         "seed",
+        "seed_v",
+        "mobi",
+        "kaggle_ern",
+        "bci_ner",
+        "physiop300",
         "isruc_sleep",
         "sleep_edf",
+        "hmc",
         "chb_mit",
         "siena",
+        "caueeg",
     }
 )
 
@@ -517,3 +535,359 @@ def preprocess_and_qc(
         sfreq=cfg.target_sfreq,
         reference_type=reference_type,
     )
+
+
+@dataclass
+class ContinuousPreprocResult:
+    """Output of :func:`preprocess_continuous_recording` for Alignment v2.1."""
+
+    signal_uv_256: np.ndarray
+    pre_ref_uv_256: np.ndarray
+    channel_median: np.ndarray
+    channel_iqr: np.ndarray
+    channel_log_rms: np.ndarray
+    sfreq: float
+    native_sfreq: float
+    reference_type: str
+
+
+def _max_true_run_len(mask_1d: np.ndarray) -> int:
+    if not np.any(mask_1d):
+        return 0
+    padded = np.empty(mask_1d.size + 2, dtype=np.int8)
+    padded[0] = 0
+    padded[1:-1] = mask_1d.astype(np.int8, copy=False)
+    padded[-1] = 0
+    diff = np.diff(padded)
+    starts = np.nonzero(diff == 1)[0]
+    ends = np.nonzero(diff == -1)[0]
+    return int((ends - starts).max()) if starts.size else 0
+
+
+def preprocess_continuous_recording(
+    signal: Union[np.ndarray, torch.Tensor],
+    sfreq: float,
+    reference_type: str = "average",
+    *,
+    target_sfreq: float = 256.0,
+    bandpass: Optional[Tuple[float, float]] = (0.5, 45.0),
+    notch_freqs: Sequence[float] = (50.0, 60.0),
+    filter_order: int = 4,
+    notch_q: float = 30.0,
+    max_abs_uv: float = 500.0,
+    min_std_uv: float = 0.1,
+    unit_scale: float = 1.0,
+) -> ContinuousPreprocResult:
+    """Single-pass recording-level filtering, resampling, referencing, and stats.
+
+    Avoids duplicating the high-pass stage before and after polyphase resampling
+    (keeping a single zero-phase 4th-order Butterworth high-pass) and avoids
+    short-epoch filter edge transients.  CAR is skipped for non-average
+    references (e.g. ``"bipolar"``).
+    """
+    if reference_type not in REFERENCE_TO_ID:
+        raise ValueError(
+            f"reference_type must be one of {REFERENCE_TYPES}, got {reference_type!r}"
+        )
+    native_sfreq = float(sfreq)
+    tgt_sfreq = float(target_sfreq)
+    if native_sfreq <= 0 or tgt_sfreq <= 0:
+        raise ValueError("sfreq and target_sfreq must be positive")
+
+    raw = _to_numpy_2d(signal) * float(unit_scale)
+    n_channels = raw.shape[0]
+    nonfinite = ~np.isfinite(raw)
+    if nonfinite.any():
+        raw = np.where(nonfinite, 0.0, raw)
+
+    need_resample = not math.isclose(native_sfreq, tgt_sfreq, rel_tol=1e-6, abs_tol=1e-6)
+    if need_resample:
+        if bandpass is not None and float(bandpass[0]) > 0.0:
+            raw = sos_highpass(
+                raw,
+                sfreq=native_sfreq,
+                cutoff=float(bandpass[0]),
+                order=int(filter_order),
+            )
+        proc = resample_poly_signal(raw, sfreq=native_sfreq, target_sfreq=tgt_sfreq)
+        bp_post: Optional[Tuple[float, float]] = (
+            (0.0, float(bandpass[1]))
+            if (bandpass is not None and float(bandpass[1]) > 0.0)
+            else None
+        )
+        proc = sos_bandpass_notch(
+            proc,
+            sfreq=tgt_sfreq,
+            bandpass=bp_post,
+            notch_freqs=notch_freqs,
+            order=int(filter_order),
+            notch_q=float(notch_q),
+        )
+    else:
+        proc = sos_bandpass_notch(
+            raw,
+            sfreq=tgt_sfreq,
+            bandpass=bandpass,
+            notch_freqs=notch_freqs,
+            order=int(filter_order),
+            notch_q=float(notch_q),
+        )
+
+    pre_ref = np.ascontiguousarray(proc, dtype=np.float32)
+    ch_std = pre_ref.std(axis=-1)
+    ch_good_for_ref = (ch_std >= float(min_std_uv)) & np.isfinite(ch_std)
+    proc = apply_reference(
+        pre_ref, reference_type=reference_type, channel_valid=ch_good_for_ref
+    )
+
+    channel_median = np.zeros(n_channels, dtype=np.float32)
+    channel_iqr = np.ones(n_channels, dtype=np.float32)
+    channel_log_rms = np.zeros(n_channels, dtype=np.float32)
+    lim = float(max_abs_uv)
+
+    for c in range(n_channels):
+        xc = proc[c]
+        fin = np.isfinite(xc)
+        good = fin & (np.abs(xc) <= lim)
+        samples = xc[good]
+        if samples.size < 128:
+            samples = xc[fin]
+        if samples.size == 0:
+            continue
+        if samples.size > 1_000_000:
+            step = max(1, samples.size // 1_000_000)
+            samples = samples[::step]
+        q25, med, q75 = np.percentile(samples, [25.0, 50.0, 75.0])
+        channel_median[c] = float(med)
+        channel_iqr[c] = float(max(q75 - q25, 1e-3))
+        rms = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2)))
+        channel_log_rms[c] = float(math.log(rms + 1e-6))
+
+    return ContinuousPreprocResult(
+        signal_uv_256=np.ascontiguousarray(proc, dtype=np.float32),
+        pre_ref_uv_256=pre_ref,
+        channel_median=channel_median,
+        channel_iqr=channel_iqr,
+        channel_log_rms=channel_log_rms,
+        sfreq=tgt_sfreq,
+        native_sfreq=native_sfreq,
+        reference_type=reference_type,
+    )
+
+
+def slice_continuous_epoch(
+    rec_preproc: ContinuousPreprocResult,
+    raw_uv_native: np.ndarray,
+    start_native: int,
+    len_native: int,
+    *,
+    drop_initial_sec: float = 0.0,
+    clamp: float = 10.0,
+    max_abs_uv: float = 500.0,
+    min_std_uv: float = 0.1,
+    flatline_run_sec: float = 0.5,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Slice one normalized epoch + 1 uV-safe QC mask + epoch log-RMS summary."""
+    raw = np.asarray(raw_uv_native, dtype=np.float32)
+    n_channels, native_total = raw.shape
+    native_fs = rec_preproc.native_sfreq
+    tgt_fs = rec_preproc.sfreq
+    drop_s = max(0.0, float(drop_initial_sec))
+    dur_s = float(len_native) / native_fs - drop_s
+    if dur_s <= 0.0:
+        raise ValueError(f"drop_initial_sec={drop_s} leaves non-positive epoch duration")
+
+    out_len = int(round(dur_s * tgt_fs))
+    st_256 = max(0, int(round((float(start_native) / native_fs + drop_s) * tgt_fs)))
+    en_256 = st_256 + out_len
+    sig_total_256 = rec_preproc.signal_uv_256.shape[1]
+
+    seg = rec_preproc.signal_uv_256[:, st_256 : min(en_256, sig_total_256)]
+    pre_seg = rec_preproc.pre_ref_uv_256[:, st_256 : min(en_256, sig_total_256)]
+    if seg.shape[1] < out_len:
+        pad = out_len - seg.shape[1]
+        seg = np.pad(seg, ((0, 0), (0, pad)), mode="constant")
+        pre_seg = np.pad(pre_seg, ((0, 0), (0, pad)), mode="constant")
+
+    raw_st = max(0, int(round(float(start_native) + drop_s * native_fs)))
+    raw_en = min(native_total, int(start_native) + int(len_native))
+    raw_seg = raw[:, raw_st:raw_en]
+
+    lim = float(max_abs_uv)
+    seg_clip = np.clip(seg, -lim, lim)
+    normed = np.clip(
+        (seg_clip - rec_preproc.channel_median[:, None]) / rec_preproc.channel_iqr[:, None],
+        -float(clamp),
+        float(clamp),
+    ).astype(np.float32)
+
+    seg_finite = np.isfinite(seg).all(axis=-1) & np.isfinite(pre_seg).all(axis=-1)
+    if raw_seg.shape[1] > 0:
+        seg_finite = seg_finite & np.isfinite(raw_seg).all(axis=-1)
+
+    seg_std = np.minimum(seg.std(axis=-1), pre_seg.std(axis=-1))
+    if raw_seg.shape[1] >= 2:
+        seg_std = np.minimum(seg_std, raw_seg.std(axis=-1))
+    seg_max = np.maximum(np.abs(seg).max(axis=-1), np.abs(pre_seg).max(axis=-1))
+
+    # Avoid false drops on 1 uV integer-quantized EEG: flag raw stuck-ADC only
+    # when an unbroken flatline spans >= flatline_run_sec.
+    flat_thresh_n = max(2, int(round(float(flatline_run_sec) * native_fs)))
+    raw_flat = np.zeros(n_channels, dtype=bool)
+    if raw_seg.shape[1] >= flat_thresh_n:
+        for c in range(n_channels):
+            diffs = np.abs(np.diff(raw_seg[c])) < 1e-6
+            if _max_true_run_len(diffs) >= (flat_thresh_n - 1):
+                raw_flat[c] = True
+
+    filt_const = np.zeros(n_channels, dtype=bool)
+    if seg.shape[1] >= 2:
+        filt_const = (
+            np.maximum(
+                (np.abs(np.diff(seg, axis=-1)) < 1e-6).mean(axis=-1),
+                (np.abs(np.diff(pre_seg, axis=-1)) < 1e-6).mean(axis=-1),
+            )
+            > 0.20
+        )
+
+    ch_valid = (
+        seg_finite
+        & (seg_std >= float(min_std_uv))
+        & (seg_max <= lim)
+        & (~raw_flat)
+        & (~filt_const)
+    )
+    if not ch_valid.any():
+        ch_valid = seg_finite
+        if not ch_valid.any():
+            ch_valid = np.ones(n_channels, dtype=bool)
+
+    # Epoch-level log-RMS computed on the filtered uV epoch so sleep slow-wave
+    # amplitude and ictal bursts remain discriminative within a recording.
+    ep_rms = np.sqrt(np.mean(seg.astype(np.float64) ** 2, axis=-1) + 1e-12)
+    ep_log_rms = np.log(ep_rms + 1e-6).astype(np.float32)
+    sel_rms = ep_log_rms[ch_valid]
+    rms_feat = np.array([float(np.mean(sel_rms)), float(np.std(sel_rms))], dtype=np.float32)
+    return normed, ch_valid.astype(bool), rms_feat
+
+
+def preprocess_native_recording(
+    signal: Union[np.ndarray, torch.Tensor],
+    sfreq: float,
+    reference_type: str = "average",
+    *,
+    target_sfreq: float = 256.0,
+    bandpass: Optional[Tuple[float, float]] = (0.5, 45.0),
+    highpass_before_resample: Optional[float] = None,
+    notch_freqs: Sequence[float] = (50.0, 60.0),
+    window_seconds: float = 15.0,
+    max_abs_uv: float = 500.0,
+    min_std_uv: float = 0.1,
+    max_constant_frac: float = 0.20,
+    allow_sparse: bool = False,
+    unit_scale: float = 1.0,
+) -> WindowQCResult:
+    """P2 Native: directly delegates to pretraining's ``preprocess_and_qc``.
+
+    Matches ``conf/eeg_pretraining_29m_musa.yaml`` / ``training_config.yaml``
+    (``target_sfreq=256.0``, ``window_seconds=15.0``, ``window_stride_seconds=15.0``)
+    without reimplementing any filtering, referencing, or QC logic.
+    """
+    if highpass_before_resample is None:
+        hp = float(bandpass[0]) if (bandpass is not None and float(bandpass[0]) > 0.0) else 0.0
+    else:
+        hp = float(highpass_before_resample)
+    cfg = PreprocessConfig(
+        target_sfreq=float(target_sfreq),
+        bandpass=bandpass,
+        highpass_before_resample=hp,
+        notch_freqs=tuple(float(f) for f in notch_freqs),
+        window_seconds=float(window_seconds),
+        window_stride_seconds=float(window_seconds),
+        max_abs_uv=float(max_abs_uv),
+        min_std_uv=float(min_std_uv),
+        max_constant_frac=float(max_constant_frac),
+        min_valid_channel_frac=0.01 if allow_sparse else 0.50,
+        min_valid_channels=1 if allow_sparse else 8,
+        allow_sparse=bool(allow_sparse),
+        unit_scale=float(unit_scale),
+    )
+    return preprocess_and_qc(
+        signal=signal,
+        sfreq=float(sfreq),
+        reference_type=reference_type,
+        config=cfg,
+    )
+
+
+def slice_native_epoch(
+    qc: WindowQCResult,
+    native_sfreq: float,
+    start_native: int,
+    len_native: int,
+    *,
+    drop_initial_sec: float = 0.0,
+    clamp: float = 10.0,
+    int16_roundtrip: bool = False,
+    max_abs_uv: float = 500.0,
+    qc_window_seconds: float = 15.0,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Slice one half-open epoch from a ``preprocess_native_recording`` result.
+
+    Applies the exact normalization and invalid-channel zeroing formula from
+    ``neobert/eeg/shards.py`` (``EEGShardDataset.__getitem__``).  When
+    ``int16_roundtrip=True``, also mirrors ``ShardWriter`` int16 quantization
+    so synthetic comparisons against ``EEGShardDataset`` match bitwise (``0.0``).
+    """
+    n_channels, sig_total = qc.signal_uv.shape
+    nat_fs = float(native_sfreq)
+    tgt_fs = float(qc.sfreq)
+    drop_s = max(0.0, float(drop_initial_sec))
+    dur_s = float(len_native) / nat_fs - drop_s
+    if dur_s <= 0.0:
+        raise ValueError(f"drop_initial_sec={drop_s} leaves non-positive epoch duration")
+
+    out_len = int(round(dur_s * tgt_fs))
+    st_256 = max(0, int(round((float(start_native) / nat_fs + drop_s) * tgt_fs)))
+    en_256 = st_256 + out_len
+
+    seg = qc.signal_uv[:, st_256 : min(en_256, sig_total)]
+    if seg.shape[1] < out_len:
+        seg = np.pad(seg, ((0, 0), (0, out_len - seg.shape[1])), mode="constant")
+    else:
+        seg = np.ascontiguousarray(seg, dtype=np.float32)
+
+    if int16_roundtrip:
+        inv_scale = 32767.0 / float(max_abs_uv)
+        scale_uv_per_lsb = float(max_abs_uv) / 32767.0
+        quant = np.clip(np.rint(seg * inv_scale), -32767, 32767).astype(np.int16, copy=False)
+        seg = (quant.astype(np.float32) * scale_uv_per_lsb).astype(np.float32, copy=False)
+
+    # Intersect pretraining 15 s QC channel masks across windows overlapping [st_256, en_256).
+    qc_win_len = int(round(float(qc_window_seconds) * tgt_fs))
+    overlap_ws = [
+        w
+        for w, ws in enumerate(qc.window_starts.tolist())
+        if int(ws) < en_256 and (int(ws) + qc_win_len) > st_256
+    ]
+    if overlap_ws:
+        ch_valid = np.all(qc.channel_window_valid[overlap_ws], axis=0).astype(bool)
+    else:
+        ch_valid = np.isfinite(seg).all(axis=-1) & (seg.std(axis=-1) >= 0.1)
+    if not ch_valid.any():
+        ch_valid = np.isfinite(seg).all(axis=-1)
+        if not ch_valid.any():
+            ch_valid = np.ones(n_channels, dtype=bool)
+
+    # Epoch-level log-RMS before robust normalization (preserves slow-wave & ictal amplitude).
+    ep_rms = np.sqrt(np.mean(seg.astype(np.float64) ** 2, axis=-1) + 1e-12)
+    ep_log_rms = np.log(ep_rms + 1e-6).astype(np.float32)
+    sel_rms = ep_log_rms[ch_valid]
+    rms_feat = np.array([float(np.mean(sel_rms)), float(np.std(sel_rms))], dtype=np.float32)
+
+    # Exact shards.py:1483-1498 normalization and invalid-channel zeroing.
+    seg_norm = (seg - qc.channel_median[:, None]) / qc.channel_iqr[:, None]
+    if clamp is not None:
+        seg_norm = np.clip(seg_norm, -float(clamp), float(clamp))
+    seg_norm = np.where(ch_valid[:, None], seg_norm, 0.0).astype(np.float32, copy=False)
+    return seg_norm, ch_valid.astype(bool), rms_feat

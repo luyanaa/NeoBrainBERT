@@ -52,16 +52,23 @@ def _build_components(l1_dir: Path) -> Tuple[torch.nn.Module, torch.nn.Module, t
     mcfg_raw = yaml.safe_load((l1_dir / "model_config.yaml").read_text(encoding="utf-8"))
     tcfg = yaml.safe_load((l1_dir / "training_config.yaml").read_text(encoding="utf-8"))
     mcfg = dict(mcfg_raw)
-    model_type = str(mcfg.pop("model_type", "neobert")).lower()
-    cfg = EEGModelConfig(**mcfg)
-    if model_type == "neobert":
-        student = EEGNeoBERT(cfg)
-        teacher = EEGNeoBERT(cfg)
-    elif model_type == "luna":
-        student = LUNAEGNeoBERT(cfg)
-        teacher = LUNAEGNeoBERT(cfg)
+    model_type = str(mcfg.get("model_type", "neobert")).lower()
+    if model_type == "neobert_pilot":
+        from neobert.eeg.pilot_model import build_pilot_trunk
+
+        student, cfg = build_pilot_trunk(mcfg)
+        teacher, _ = build_pilot_trunk(mcfg)
     else:
-        raise ValueError(f"unsupported model_type: {model_type}")
+        mcfg.pop("model_type", None)
+        cfg = EEGModelConfig(**mcfg)
+        if model_type == "neobert":
+            student = EEGNeoBERT(cfg)
+            teacher = EEGNeoBERT(cfg)
+        elif model_type == "luna":
+            student = LUNAEGNeoBERT(cfg)
+            teacher = LUNAEGNeoBERT(cfg)
+        else:
+            raise ValueError(f"unsupported model_type: {model_type}")
 
     obj_cfg = tcfg["objective"]
     depths = tuple(int(d) for d in obj_cfg["depths"])

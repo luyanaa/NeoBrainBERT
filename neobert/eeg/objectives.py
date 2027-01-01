@@ -81,6 +81,11 @@ class EEGBatch:
     # Sparse reconstruction support (EEGPT mask_y).  When omitted, every
     # masked token is reconstructed.  It must be a subset of ``mask``.
     reconstruct_mask: Optional[torch.Tensor] = None
+    # S4 temporal guard gap JEPA target mask (strict subset of ``mask & valid``).
+    # When omitted, JEPA supervises all masked valid tokens.
+    jepa_mask: Optional[torch.Tensor] = None
+    # 29M v0.2 mixed temporal mask mode per sample (0=orig, 1=guard, 2=long).
+    mask_modes: Optional[torch.Tensor] = None
     patches2: Optional[torch.Tensor] = None
     coords2: Optional[torch.Tensor] = None
     subject_ids: Optional[torch.Tensor] = None
@@ -116,7 +121,99 @@ def _empty_repr_diagnostics(device: torch.device) -> Dict[str, torch.Tensor]:
         "temporal_centered_std": zero,
         "temporal_variance": zero,
         "channel_wise_variance": zero,
+        "stem_e_iso": zero,
+        "stem_pr": zero,
+        "stem_top1_energy": zero,
+        "stem_dc_share": zero,
+        "stem_mu_share": zero,
+        "stem_beta_share": zero,
+        "stem_edge_share": zero,
+        "stem_dc_gate": torch.ones((), device=device, dtype=torch.float32),
     }
+
+
+def _stem_proj_effective_weight(trunk: nn.Module) -> Tuple[Optional[torch.Tensor], Optional[nn.Module]]:
+    stem = getattr(trunk, "stem", None)
+    proj = getattr(stem, "proj", None) if stem is not None else None
+    if proj is None:
+        return None, None
+    if hasattr(proj, "effective_weight"):
+        return proj.effective_weight(), proj
+    weight = getattr(proj, "weight", None)
+    return weight, proj
+
+
+def _stem_spectral_metrics(
+    w: torch.Tensor,
+    proj: Optional[nn.Module],
+    *,
+    iso_target: float,
+    compute_diag: bool,
+    need_grad: bool,
+) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+    """Compute S2 isotropic Gram hinge penalty and Parseval stem diagnostics."""
+    ctx = torch.enable_grad() if need_grad else torch.no_grad()
+    with ctx, torch.autocast(device_type=w.device.type, enabled=False):
+        wf = w.float()
+        p_dim = int(wf.shape[1])
+        g = wf.t() @ wf
+        alpha = g.trace() / float(max(p_dim, 1))
+        eye = torch.eye(p_dim, device=wf.device, dtype=torch.float32)
+        denom = alpha * (float(p_dim) ** 0.5) + 1e-8
+        e_iso = (g - alpha * eye).norm(p="fro") / denom
+        iso_loss = F.relu(e_iso - float(iso_target)).pow(2)
+
+    diag: Dict[str, torch.Tensor] = {}
+    if compute_diag:
+        with torch.no_grad():
+            wd = wf.detach()
+            p_dim = int(wd.shape[1])
+            e_iso_d = e_iso.detach()
+            w_sq = wd.pow(2).sum().clamp_min(1e-8)
+            dc_e = wd.sum(dim=1).pow(2).sum() / float(max(p_dim, 1))
+            edge_n = min(16, p_dim // 4)
+            if edge_n > 0:
+                edge_e = wd[:, :edge_n].pow(2).sum() + wd[:, -edge_n:].pow(2).sum()
+            else:
+                edge_e = wd.new_zeros(())
+            gate_val = (
+                proj.dc_gate_value().detach().float()
+                if (proj is not None and hasattr(proj, "dc_gate_value"))
+                else wd.new_ones(())
+            )
+            diag = {
+                "stem_e_iso": e_iso_d,
+                "stem_pr": wd.new_tensor(float(p_dim)) / (1.0 + e_iso_d.pow(2)),
+                "stem_dc_share": dc_e / w_sq,
+                "stem_edge_share": edge_e / w_sq,
+                "stem_dc_gate": gate_val,
+            }
+            # Exact one-sided Parseval SVD spectrum (top-1 energy, Mu 8-13 Hz, Beta 13-30 Hz).
+            try:
+                _u, sv, vt = torch.linalg.svd(wd, full_matrices=False)
+                ev = sv.pow(2)
+                ev_sum = ev.sum().clamp_min(1e-8)
+                top1 = ev[0] / ev_sum
+                vf = torch.fft.rfft(vt, dim=-1, norm="ortho")
+                pwr = vf.abs().pow(2)
+                if p_dim > 2:
+                    if p_dim % 2 == 0:
+                        pwr[:, 1:-1] = pwr[:, 1:-1] * 2.0
+                    else:
+                        pwr[:, 1:] = pwr[:, 1:] * 2.0
+                weighted = (ev.unsqueeze(1) * pwr).sum(dim=0)
+                w_tot = weighted.sum().clamp_min(1e-8)
+                freqs = torch.fft.rfftfreq(p_dim, d=1.0 / 256.0).to(device=wd.device)
+                mu_s = weighted[(freqs >= 8.0) & (freqs < 13.0)].sum() / w_tot
+                beta_s = weighted[(freqs >= 13.0) & (freqs < 30.0)].sum() / w_tot
+            except RuntimeError:
+                top1 = wd.new_zeros(())
+                mu_s = wd.new_zeros(())
+                beta_s = wd.new_zeros(())
+            diag["stem_top1_energy"] = top1
+            diag["stem_mu_share"] = mu_s
+            diag["stem_beta_share"] = beta_s
+    return iso_loss, diag
 
 
 def _masked_axis_variance(
@@ -410,6 +507,9 @@ class EEGPretrainObjective(nn.Module):
         # path stay fp32.  EMA weight storage and updates are unaffected.
         teacher_forward_precision: str = "fp32",
         sadl_seed: int = 42,
+        # S2 mild PatchStem linear spectral isotropy hinge penalty (default off).
+        stem_iso_weight: float = 0.0,
+        stem_iso_target: float = 1.0,
     ):
         super().__init__()
         if not depths:
@@ -485,6 +585,10 @@ class EEGPretrainObjective(nn.Module):
                 raise ValueError(f"{name} must be >= 0")
         if num_quantiles < 2:
             raise ValueError("num_quantiles must be >= 2")
+        if float(stem_iso_weight) < 0.0:
+            raise ValueError("stem_iso_weight must be >= 0")
+        if float(stem_iso_target) < 0.0:
+            raise ValueError("stem_iso_target must be >= 0")
 
         self.trunk = trunk
         self.target = EMATarget(
@@ -582,6 +686,8 @@ class EEGPretrainObjective(nn.Module):
         self.teacher_mode = str(teacher_mode)
         self.teacher_forward_precision = str(teacher_forward_precision)
         self.compute_diagnostics = bool(compute_diagnostics)
+        self.stem_iso_weight = float(stem_iso_weight)
+        self.stem_iso_target = float(stem_iso_target)
 
         self.jepa_weight = float(jepa_weight)
         self.vicreg_weight = float(vicreg_weight)
@@ -1075,6 +1181,24 @@ class EEGPretrainObjective(nn.Module):
                 )
         loss_mask = mask & valid
 
+        if batch.jepa_mask is None:
+            jepa_loss_mask = loss_mask
+        else:
+            jepa_loss_mask = batch.jepa_mask
+            if jepa_loss_mask.dtype != torch.bool:
+                raise TypeError("jepa_mask must be a boolean tensor")
+            jepa_loss_mask = jepa_loss_mask.to(device=tokens.device)
+            if jepa_loss_mask.shape == (batch_size, num_times, channels):
+                jepa_loss_mask = jepa_loss_mask.reshape(batch_size, num_tokens)
+            elif jepa_loss_mask.shape != (batch_size, num_tokens):
+                raise ValueError(
+                    "jepa_mask must be (batch, time_windows, channels) or "
+                    "(batch, time_windows * channels)"
+                )
+            # S4 guard gap guarantee: supervised JEPA tokens are always a strict
+            # subset of the masked valid tokens (guard tokens stay masked).
+            jepa_loss_mask = jepa_loss_mask & loss_mask
+
         if batch.reconstruct_mask is None:
             reconstruct_mask = loss_mask
         else:
@@ -1155,30 +1279,56 @@ class EEGPretrainObjective(nn.Module):
         # Keep the zero on the graph so an all-visible batch still supports
         # backward() instead of raising "does not require grad".
         zero = next(self.predictors.parameters()).float().sum() * 0.0
-        has_mask = bool(loss_mask.any())
+        has_jepa = bool(jepa_loss_mask.any())
 
         jepa_loss = zero
         jepa_depth_losses: Dict[str, torch.Tensor] = {
             f"jepa_loss_depth_{d}": zero.detach() for d in self.depths
         }
+        mode_loss_sums = {0: zero.detach(), 1: zero.detach(), 2: zero.detach()}
+        mode_tok_counts = {0: 0, 1: 0, 2: 0}
+        modes_tok = None
+        if batch.mask_modes is not None and has_jepa:
+            m_b = batch.mask_modes.to(device=tokens.device, dtype=torch.long).reshape(batch_size)
+            modes_tok = m_b[:, None].expand(batch_size, num_tokens)[jepa_loss_mask]
+            for mid in (0, 1, 2):
+                mode_tok_counts[mid] = int((modes_tok == mid).sum().item())
         visible_loss = zero
         vicreg = zero
         predictions_by_depth = [[] for _ in self.predictors]
-        if has_mask:
+        if has_jepa:
             for index, (depth, predictor, online_tap, target_tap) in enumerate(
                 zip(self.depths, self.predictors, online_taps, target_taps)
             ):
-                prediction = predictor(online_tap.float(), loss_mask)
+                prediction = predictor(online_tap.float(), jepa_loss_mask)
                 target = F.layer_norm(
-                    target_tap[loss_mask].float(), (self.hidden_size,)
+                    target_tap[jepa_loss_mask].float(), (self.hidden_size,)
                 )
                 depth_loss = self._jepa_loss(
                     prediction, target.detach()
                 )
                 jepa_depth_losses[f"jepa_loss_depth_{depth}"] = depth_loss.detach().float()
+                if modes_tok is not None:
+                    with torch.no_grad():
+                        if self.jepa_loss_type == "mse":
+                            elem_err = F.mse_loss(prediction.float(), target.detach(), reduction="none").mean(dim=-1)
+                        else:
+                            elem_err = F.smooth_l1_loss(prediction.float(), target.detach(), reduction="none").mean(dim=-1)
+                        for mid in (0, 1, 2):
+                            if mode_tok_counts[mid] > 0:
+                                mode_loss_sums[mid] = mode_loss_sums[mid] + elem_err[modes_tok == mid].mean()
                 jepa_loss = jepa_loss + depth_loss
                 predictions_by_depth[index].append(prediction)
             jepa_loss = jepa_loss / len(self.predictors)
+        n_pred_d = float(len(self.predictors))
+        jepa_mode_metrics: Dict[str, torch.Tensor] = {
+            "jepa_loss_orig": mode_loss_sums[0] / n_pred_d if mode_tok_counts[0] > 0 else zero.detach(),
+            "jepa_loss_guard": mode_loss_sums[1] / n_pred_d if mode_tok_counts[1] > 0 else zero.detach(),
+            "jepa_loss_long": mode_loss_sums[2] / n_pred_d if mode_tok_counts[2] > 0 else zero.detach(),
+            "mask_tokens_orig": torch.tensor(float(mode_tok_counts[0]), device=zero.device, dtype=torch.float32),
+            "mask_tokens_guard": torch.tensor(float(mode_tok_counts[1]), device=zero.device, dtype=torch.float32),
+            "mask_tokens_long": torch.tensor(float(mode_tok_counts[2]), device=zero.device, dtype=torch.float32),
+        }
 
         # Visible-token auxiliary loss: LaBraM's symmetric masked/unmasked
         # objective (engine_for_pretraining.py:100-118) and TSPulse
@@ -1545,8 +1695,28 @@ class EEGPretrainObjective(nn.Module):
                 logits.float(), batch.subject_ids.to(logits.device).long()
             )
 
+        run_diag = (
+            self.compute_diagnostics
+            if compute_diagnostics is None
+            else bool(compute_diagnostics)
+        )
+        stem_iso_loss = zero
+        stem_diag: Dict[str, torch.Tensor] = {}
+        w_eff, stem_proj = _stem_proj_effective_weight(self.trunk)
+        if w_eff is not None and (self.stem_iso_weight > 0.0 or run_diag):
+            iso_val, stem_diag = _stem_spectral_metrics(
+                w_eff,
+                stem_proj,
+                iso_target=self.stem_iso_target,
+                compute_diag=run_diag,
+                need_grad=(self.stem_iso_weight > 0.0),
+            )
+            if self.stem_iso_weight > 0.0:
+                stem_iso_loss = iso_val
+
         total = (
             weights["jepa"] * jepa_loss
+            + self.stem_iso_weight * stem_iso_loss
             + weights["sadl"] * sadl_loss_value
             + weights["vicreg"] * vicreg
             + weights["sigreg"] * sigreg
@@ -1562,15 +1732,11 @@ class EEGPretrainObjective(nn.Module):
             + weights["subject"] * subject_loss
         )
 
-        run_diag = (
-            self.compute_diagnostics
-            if compute_diagnostics is None
-            else bool(compute_diagnostics)
-        )
         if run_diag:
             diag = representation_diagnostics(
                 online_taps[-1], target_taps[-1], valid=valid, grid=grid
             )
+            diag.update(stem_diag)
             if self.sadl_diagnostics:
                 valid3 = valid.reshape(batch_size, num_times, channels)
                 diag.update(
@@ -1587,7 +1753,9 @@ class EEGPretrainObjective(nn.Module):
         return {
             "loss": total,
             "jepa_loss": jepa_loss,
+            "stem_iso_loss": stem_iso_loss,
             **jepa_depth_losses,
+            **jepa_mode_metrics,
             "vicreg_loss": vicreg,
             "sigreg_loss": sigreg,
             "sadl_loss": sadl_loss_value,
@@ -1623,10 +1791,19 @@ class EEGPretrainObjective(nn.Module):
                     "temporal_centered_std",
                     "temporal_variance",
                     "channel_wise_variance",
+                    "stem_e_iso",
+                    "stem_pr",
+                    "stem_top1_energy",
+                    "stem_dc_share",
+                    "stem_mu_share",
+                    "stem_beta_share",
+                    "stem_edge_share",
+                    "stem_dc_gate",
                 )
             },
             "weights": weights,
             "mask": loss_mask,
+            "jepa_mask": jepa_loss_mask,
             "reconstruct_mask": reconstruct_mask,
             "valid": valid,
         }

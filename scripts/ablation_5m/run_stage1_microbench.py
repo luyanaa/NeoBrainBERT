@@ -58,7 +58,7 @@ def _query_gpu_mib() -> List[int]:
         out = subprocess.check_output(
             ["mthreads-gmi"], stderr=subprocess.DEVNULL, text=True, timeout=10
         )
-        vals = [int(m) for m in re.findall(r"(\d+)\s*MiB\s*/\s*\d+\s*MiB", out)]
+        vals = [int(m) for m in re.findall(r"(\d+)\s*MiB\s*[/\(]\s*\d+\s*MiB\)?", out)]
         return vals
     except Exception:
         return []

@@ -13,8 +13,11 @@ from .block import (
 )
 from .benchmark import (
     NEURALBENCH_DEVICES,
+    PROTOCOL_EVAL_DATASETS,
     PROTOCOLS,
+    apply_confound_filter,
     brain_age_metrics,
+    classification_metrics,
     count_parameter_budget,
     event_sens_at_fa_auc,
     expand_heldout,
@@ -23,6 +26,10 @@ from .benchmark import (
     make_random_init_reference,
     neuralbench_command,
     normalized_balanced_accuracy,
+    regression_metrics,
+    sleep_cohort_hypnogram_metrics,
+    sleep_hypnogram_metrics,
+    szcore_event_metrics,
 )
 from .ema import EMATarget
 from .heads import (
@@ -72,15 +79,20 @@ from .preprocess import (
 from .probe import (
     AttentiveProbe,
     ConstrainedLinear,
+    EEGLinearRegressionProbe,
     EEGProbe,
     evaluate_attentive_probe,
     evaluate_probe,
+    evaluate_regression_probe,
     extract_features,
     extract_token_features,
     fit_attentive_probe,
     fit_probe,
+    fit_regression_probe,
+    fit_sklearn_linear_probe,
     loso_attentive_probe,
     loso_probe,
+    loso_regression_probe,
     pool_features,
 )
 from .rope import AxisRoPE, apply_rotary
@@ -182,6 +194,7 @@ __all__ = [
     "ConstrainedLinear",
     "EEGProbe",
     "AttentiveProbe",
+    "EEGLinearRegressionProbe",
     "pool_features",
     "extract_features",
     "extract_token_features",
@@ -191,6 +204,10 @@ __all__ = [
     "fit_attentive_probe",
     "evaluate_attentive_probe",
     "loso_attentive_probe",
+    "fit_sklearn_linear_probe",
+    "fit_regression_probe",
+    "evaluate_regression_probe",
+    "loso_regression_probe",
     "StimulusHead",
     "stimulus_loss",
     "sigreg_loss",
@@ -198,6 +215,7 @@ __all__ = [
     "dict_loss",
     "PROTOCOLS",
     "NEURALBENCH_DEVICES",
+    "PROTOCOL_EVAL_DATASETS",
     "heldout_registry",
     "expand_heldout",
     "neuralbench_command",
@@ -205,6 +223,12 @@ __all__ = [
     "make_random_init_reference",
     "lodo_splits",
     "event_sens_at_fa_auc",
+    "szcore_event_metrics",
     "normalized_balanced_accuracy",
+    "classification_metrics",
+    "regression_metrics",
     "brain_age_metrics",
+    "sleep_hypnogram_metrics",
+    "sleep_cohort_hypnogram_metrics",
+    "apply_confound_filter",
 ]
