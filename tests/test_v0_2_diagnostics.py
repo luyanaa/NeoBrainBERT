@@ -30,6 +30,10 @@ from scripts.v0_2_29m.eval_gram_band_and_surrogate import (
     phase_randomize_independent,
     phase_randomize_shared,
 )
+from scripts.v0_2_29m.eval_w2_adjacent_and_w4 import (
+    compute_w2_interval_audit,
+    compute_w4_singular_activation,
+)
 
 
 class TestSeizureApDiagnostics(unittest.TestCase):
@@ -153,6 +157,51 @@ class TestPhaseSurrogates(unittest.TestCase):
         np.testing.assert_allclose(cov_shr, cov_orig, rtol=1e-3, atol=1e-3)
         off = ~np.eye(4, dtype=bool)
         self.assertLess(float(np.mean(np.abs(cov_ind[off]))), 0.3 * float(np.mean(np.abs(cov_orig[off]))))
+
+
+class TestW2AdjacentAndW4(unittest.TestCase):
+    def test_w2_interval_audit_additivity(self) -> None:
+        rng = np.random.default_rng(31)
+        w0 = rng.normal(0.0, 0.1, size=(64, 128))
+        dw1 = rng.normal(0.0, 0.03, size=(64, 128))
+        dw2 = rng.normal(0.0, 0.02, size=(64, 128))
+        w1 = w0 + dw1
+        w2 = w1 + dw2
+
+        np.testing.assert_allclose((w2 - w0), (w1 - w0) + (w2 - w1), atol=1e-12)
+        u01 = compute_w2_interval_audit(w1, w0)
+        u12 = compute_w2_interval_audit(w2, w1)
+        u02 = compute_w2_interval_audit(w2, w0)
+        for u in (u01, u12, u02):
+            self.assertFalse(u["zero_diff"])
+            for k in ("dc_0Hz", "edge_share", "mu_plus_beta", "high_gt45", "pr", "energy", "alpha"):
+                self.assertIn(k, u)
+                self.assertTrue(np.isfinite(u[k]))
+        uz = compute_w2_interval_audit(w0, w0)
+        self.assertTrue(uz["zero_diff"])
+
+    def test_w4_edge_vs_interior_activation_separation(self) -> None:
+        # Construct W where top singular direction (sigma=10) lives strictly on edge [0:16],
+        # and second direction (sigma=1) lives strictly in interior [32:48].
+        w = np.zeros((2, 128), dtype=np.float64)
+        w[0, :16] = 10.0 / np.sqrt(16.0)
+        w[1, 32:48] = 1.0 / np.sqrt(16.0)
+
+        # Case A: input lives strictly on edge [0:16] -> E_edge_act == 1.0
+        p_edge = np.zeros((2, 2, 2, 128), dtype=np.float32)
+        p_edge[..., :16] = 1.0
+        v_all = np.ones((2, 2, 2), dtype=bool)
+        ra = compute_w4_singular_activation(w, p_edge, v_all, edge_n=16)
+        self.assertAlmostEqual(ra["E_edge_act"], 1.0, places=8)
+        self.assertGreater(ra["E_edge_weight"], 0.99)
+
+        # Case B: input lives strictly in interior [32:48] -> E_edge_act == 0.0 despite E_edge_weight > 0.99!
+        p_int = np.zeros((2, 2, 2, 128), dtype=np.float32)
+        p_int[..., 32:48] = 1.0
+        rb = compute_w4_singular_activation(w, p_int, v_all, edge_n=16)
+        self.assertAlmostEqual(rb["E_edge_act"], 0.0, places=8)
+        self.assertGreater(rb["E_edge_weight"], 0.99)
+        self.assertAlmostEqual(rb["top5_activation_energy_share"], 1.0, places=8)
 
 
 if __name__ == "__main__":
