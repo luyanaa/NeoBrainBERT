@@ -1,0 +1,185 @@
+{
+  "b_target": 1000000000,
+  "locked_lrs": {
+    "A0_TS": 0.001,
+    "A1_CONV": 0.00015
+  },
+  "max_steps": 5045,
+  "milestones": [
+    0,
+    100000000,
+    250000000,
+    500000000,
+    750000000,
+    1000000000
+  ],
+  "runs": {
+    "seed_42__A0_TS": {
+      "actual_steps": 5045,
+      "arm_id": "A0_TS",
+      "eval_exit_code": 0,
+      "eval_wall_seconds": 209.45,
+      "exit_code": 0,
+      "exported_milestones": [
+        "CN5_A0_TS_S42_000000M",
+        "CN5_A0_TS_S42_000100M",
+        "CN5_A0_TS_S42_000250M",
+        "CN5_A0_TS_S42_000500M",
+        "CN5_A0_TS_S42_000750M",
+        "CN5_A0_TS_S42_001000M",
+        "CN5_A0_TS_S42_FINAL"
+      ],
+      "final_l1_dir": "/root/autodl-tmp/NeoBERT_archive/ablation_5m_v1/stage2_5_lr_cross/seed_42/a0_ts/CN5_A0_TS_S42_FINAL",
+      "finished_utc": "2027-01-01T00:28:06.634192+00:00",
+      "fixed_jepa_val": {
+        "health_gate_passed": true,
+        "mean_j1_j4_smooth_l1": 0.20815614,
+        "panel_b_health": {
+          "all_finite": true,
+          "batches_evaluated": 345,
+          "channel_wise_variance": 1.27791599,
+          "global_mean_pairwise_cosine": 0.112136,
+          "global_repr_eff_rank": 153.546768,
+          "global_subsample_tokens": 4096,
+          "mean_pairwise_cosine": 0.12743131,
+          "online_target_cos": 0.68923341,
+          "repr_eff_rank": 147.15747897,
+          "repr_std_mean": 1.19318978,
+          "repr_std_min": 0.78815682,
+          "student_feature_norm": 17.84315521,
+          "teacher_feature_norm": 17.54833441,
+          "teacher_std_mean": 1.14473923,
+          "teacher_std_min": 0.75273116,
+          "temporal_centered_std": 0.84849842,
+          "temporal_variance": 0.75910466
+        },
+        "strict_load_ok": true
+      },
+      "fresh_valid_tokens": 888424530,
+      "l1_archive_dir": "/root/autodl-tmp/NeoBERT_archive/ablation_5m_v1/stage2_5_lr_cross/seed_42/a0_ts",
+      "last_log": {
+        "eff_rank": 170.2,
+        "loss": 0.1394,
+        "max_steps": 5045,
+        "skip": 0,
+        "step": 5040,
+        "tok_s": 39442.0
+      },
+      "lr": 0.001,
+      "max_steps": 5045,
+      "milestones": [
+        0,
+        100000000,
+        250000000,
+        500000000,
+        750000000,
+        1000000000
+      ],
+      "peak_vram_max_mib": 7964,
+      "peak_vram_per_gpu_mib": [
+        7843,
+        7964,
+        7887,
+        7797
+      ],
+      "prefix": "CN5_A0_TS_S42",
+      "sdpa_fp32_warnings": 0,
+      "seed": 42,
+      "skipped_steps": 0,
+      "status": "ok",
+      "steady_state_tok_s": 39547.09,
+      "valid_tokens": 1000392810,
+      "wall_seconds": 6492.88,
+      "warmup_steps": 252
+    },
+    "seed_42__A1_CONV": {
+      "actual_steps": 5045,
+      "arm_id": "A1_CONV",
+      "eval_exit_code": 0,
+      "eval_wall_seconds": 186.18,
+      "exit_code": 0,
+      "exported_milestones": [
+        "CN5_A1_CONV_S42_000000M",
+        "CN5_A1_CONV_S42_000100M",
+        "CN5_A1_CONV_S42_000250M",
+        "CN5_A1_CONV_S42_000500M",
+        "CN5_A1_CONV_S42_000750M",
+        "CN5_A1_CONV_S42_001000M",
+        "CN5_A1_CONV_S42_FINAL"
+      ],
+      "final_l1_dir": "/root/autodl-tmp/NeoBERT_archive/ablation_5m_v1/stage2_5_lr_cross/seed_42/a1_conv/CN5_A1_CONV_S42_FINAL",
+      "finished_utc": "2027-01-01T02:04:00.514291+00:00",
+      "fixed_jepa_val": {
+        "health_gate_passed": true,
+        "mean_j1_j4_smooth_l1": 0.27582804,
+        "panel_b_health": {
+          "all_finite": true,
+          "batches_evaluated": 345,
+          "channel_wise_variance": 0.90986172,
+          "global_mean_pairwise_cosine": 0.128748,
+          "global_repr_eff_rank": 91.211044,
+          "global_subsample_tokens": 4096,
+          "mean_pairwise_cosine": 0.12256448,
+          "online_target_cos": 0.97503167,
+          "repr_eff_rank": 87.22844928,
+          "repr_std_mean": 1.0225528,
+          "repr_std_min": 0.723053,
+          "student_feature_norm": 15.25627835,
+          "teacher_feature_norm": 15.13943938,
+          "teacher_std_mean": 1.01187212,
+          "teacher_std_min": 0.71370812,
+          "temporal_centered_std": 0.96763772,
+          "temporal_variance": 0.98598852
+        },
+        "strict_load_ok": true
+      },
+      "fresh_valid_tokens": 888424530,
+      "l1_archive_dir": "/root/autodl-tmp/NeoBERT_archive/ablation_5m_v1/stage2_5_lr_cross/seed_42/a1_conv",
+      "last_log": {
+        "eff_rank": 130.6,
+        "loss": 0.241,
+        "max_steps": 5045,
+        "skip": 0,
+        "step": 5040,
+        "tok_s": 45983.0
+      },
+      "lr": 0.00015,
+      "max_steps": 5045,
+      "milestones": [
+        0,
+        100000000,
+        250000000,
+        500000000,
+        750000000,
+        1000000000
+      ],
+      "peak_vram_max_mib": 7670,
+      "peak_vram_per_gpu_mib": [
+        7468,
+        7670,
+        7624,
+        7397
+      ],
+      "prefix": "CN5_A1_CONV_S42",
+      "sdpa_fp32_warnings": 0,
+      "seed": 42,
+      "skipped_steps": 0,
+      "status": "ok",
+      "steady_state_tok_s": 46354.47,
+      "valid_tokens": 1000392810,
+      "wall_seconds": 5544.38,
+      "warmup_steps": 252
+    }
+  },
+  "schema": "neobrainbert-5m-stage2-main/1",
+  "seeds": [
+    42,
+    43,
+    44
+  ],
+  "source_commit": "457d28c",
+  "started_utc": "2026-12-31T22:39:53.704559+00:00",
+  "tokens_per_step_assumed": 198229.42,
+  "updated_utc": "2027-01-01T02:07:06.695016+00:00",
+  "warmup_steps": 252
+}

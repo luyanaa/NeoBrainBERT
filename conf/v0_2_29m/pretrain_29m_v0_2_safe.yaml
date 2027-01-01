@@ -108,7 +108,10 @@ trainer:
   eval_interval: 500
   eval_max_batches: 50
   save_steps: 500
-  max_checkpoints: 3
+  max_checkpoints: 32
+  strict_resume: true
+  step_telemetry: true
+  update_norm_interval: 100
   seed: 42
   verbose: true
   log_with: tensorboard

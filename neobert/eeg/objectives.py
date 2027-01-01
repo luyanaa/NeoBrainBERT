@@ -129,7 +129,85 @@ def _empty_repr_diagnostics(device: torch.device) -> Dict[str, torch.Tensor]:
         "stem_beta_share": zero,
         "stem_edge_share": zero,
         "stem_dc_gate": torch.ones((), device=device, dtype=torch.float32),
+        "stem_linear_rms": zero,
+        "stem_conv_rms": zero,
+        "stem_spectral_rms": zero,
     }
+
+
+@torch.no_grad()
+def _stem_branch_rms(
+    trunk: nn.Module,
+    tokens: torch.Tensor,
+    valid: torch.Tensor,
+    max_tokens: int = 2048,
+) -> Dict[str, torch.Tensor]:
+    """Read-only per-branch output RMS on up to ``max_tokens`` valid tokens."""
+    zero = torch.zeros((), device=tokens.device, dtype=torch.float32)
+    out = {
+        "stem_linear_rms": zero,
+        "stem_conv_rms": zero,
+        "stem_spectral_rms": zero,
+    }
+    stem = getattr(trunk, "stem", None)
+    if stem is None:
+        return out
+    flat_valid = valid.reshape(-1)
+    flat_tok = tokens.reshape(-1, tokens.shape[-1])
+    if not bool(flat_valid.any()):
+        return out
+    with torch.autocast(device_type=tokens.device.type, enabled=False):
+        x = flat_tok[flat_valid].float()
+        if x.shape[0] > max_tokens:
+            stride = max(1, x.shape[0] // max_tokens)
+            x = x[::stride][:max_tokens]
+        if getattr(stem, "patch_norm", False):
+            x = F.layer_norm(x, (x.shape[-1],))
+
+        proj = getattr(stem, "proj", None)
+        if proj is not None:
+            if hasattr(proj, "effective_weight"):
+                w = proj.effective_weight().detach().float()
+                b = proj.bias.detach().float() if getattr(proj, "bias", None) is not None else None
+            else:
+                w = proj.weight.detach().float()
+                b = proj.bias.detach().float() if getattr(proj, "bias", None) is not None else None
+            h_lin = F.linear(x, w, b)
+            out["stem_linear_rms"] = h_lin.pow(2).mean().sqrt().detach()
+
+        conv_branches = getattr(stem, "conv_branches", None)
+        conv_proj = getattr(stem, "conv_proj", None)
+        if conv_branches is not None and conv_proj is not None:
+            xc = x.unsqueeze(1)
+            pooled = []
+            for br in conv_branches:
+                bw = br.weight.detach().float()
+                bb = br.bias.detach().float() if br.bias is not None else None
+                feat = F.gelu(F.conv1d(xc, bw, bb, stride=br.stride, padding=br.padding, dilation=br.dilation, groups=br.groups))
+                pooled.append(feat.mean(dim=-1))
+                pooled.append(feat.amax(dim=-1))
+            cf = torch.cat(pooled, dim=-1)
+            cw = conv_proj.weight.detach().float()
+            cb = conv_proj.bias.detach().float() if conv_proj.bias is not None else None
+            h_conv = F.linear(cf, cw, cb)
+            out["stem_conv_rms"] = h_conv.pow(2).mean().sqrt().detach()
+
+        spec_proj = getattr(stem, "spec_proj", None)
+        spec_norm = getattr(stem, "spec_norm", None)
+        if spec_proj is not None and spec_norm is not None:
+            spec = torch.log1p(torch.fft.rfft(x, dim=-1).abs())
+            sn = F.layer_norm(
+                spec,
+                spec_norm.normalized_shape,
+                spec_norm.weight.detach().float() if spec_norm.weight is not None else None,
+                spec_norm.bias.detach().float() if spec_norm.bias is not None else None,
+                spec_norm.eps,
+            )
+            sw = spec_proj.weight.detach().float()
+            sb = spec_proj.bias.detach().float() if spec_proj.bias is not None else None
+            h_spec = F.linear(sn, sw, sb)
+            out["stem_spectral_rms"] = h_spec.pow(2).mean().sqrt().detach()
+    return out
 
 
 def _stem_proj_effective_weight(trunk: nn.Module) -> Tuple[Optional[torch.Tensor], Optional[nn.Module]]:
@@ -1737,6 +1815,7 @@ class EEGPretrainObjective(nn.Module):
                 online_taps[-1], target_taps[-1], valid=valid, grid=grid
             )
             diag.update(stem_diag)
+            diag.update(_stem_branch_rms(self.trunk, online_tokens, valid))
             if self.sadl_diagnostics:
                 valid3 = valid.reshape(batch_size, num_times, channels)
                 diag.update(
@@ -1799,6 +1878,9 @@ class EEGPretrainObjective(nn.Module):
                     "stem_beta_share",
                     "stem_edge_share",
                     "stem_dc_gate",
+                    "stem_linear_rms",
+                    "stem_conv_rms",
+                    "stem_spectral_rms",
                 )
             },
             "weights": weights,

@@ -197,6 +197,12 @@ class EEGMasker(nn.Module):
         self.last_visible_ratio = 0.0
         self.last_guard_fallback_ratio = 0.0
         self.last_fully_masked_time_ratio = 0.0
+        self.last_mode_sample_fractions: Tuple[float, float, float] = (1.0, 0.0, 0.0)
+        self.last_mode_target_fractions: Tuple[float, float, float] = (1.0, 0.0, 0.0)
+        self.last_effective_target_tokens: int = 0
+        self.last_guard_min_context_dist_min: float = 0.0
+        self.last_guard_min_context_dist_mean: float = 0.0
+        self.last_guard_has_rows: bool = False
         # Set by the channel-context mode; ``None`` means the reconstruction
         # objective should use the ordinary mask.
         self.last_reconstruct_mask: Optional[torch.Tensor] = None
@@ -630,6 +636,12 @@ class EEGMasker(nn.Module):
         self.last_actual_jepa_target_ratio = 0.0
         self.last_visible_ratio = 0.0
         self.last_guard_fallback_ratio = 0.0
+        self.last_mode_sample_fractions = (1.0, 0.0, 0.0)
+        self.last_mode_target_fractions = (1.0, 0.0, 0.0)
+        self.last_effective_target_tokens = 0
+        self.last_guard_min_context_dist_min = 0.0
+        self.last_guard_min_context_dist_mean = 0.0
+        self.last_guard_has_rows = False
         # Which strategy produced this batch (0 span, 1 channel, 2 bilateral,
         # 3 spatial, None for the forced span / channel-context paths).
         self.last_choice = None
@@ -781,8 +793,40 @@ class EEGMasker(nn.Module):
             )
             denom_rows = float(max(int(guard_rows.sum().item()), 1)) if apply_guard_mixed else float(max(batch, 1))
             self.last_guard_fallback_ratio = float(fallbacks) / denom_rows
+            if bool(guard_rows.any()):
+                vis_t_stat = (valid & ~mask).any(dim=-1)
+                tgt_t_stat = jepa_mask.any(dim=-1)
+                min_dists = []
+                for b in torch.nonzero(guard_rows, as_tuple=False).squeeze(-1).tolist():
+                    v_pos = torch.nonzero(vis_t_stat[b], as_tuple=False).squeeze(-1).float()
+                    t_pos = torch.nonzero(tgt_t_stat[b], as_tuple=False).squeeze(-1).float()
+                    if v_pos.numel() > 0 and t_pos.numel() > 0:
+                        d = (t_pos[:, None] - v_pos[None, :]).abs().min(dim=-1).values.min()
+                        min_dists.append(float(d.item()))
+                if min_dists:
+                    self.last_guard_has_rows = True
+                    self.last_guard_min_context_dist_min = float(min(min_dists))
+                    self.last_guard_min_context_dist_mean = float(sum(min_dists) / len(min_dists))
         else:
             self.last_actual_jepa_target_ratio = self.last_actual_mask_ratio
+        eff_mask = self.last_jepa_mask if self.last_jepa_mask is not None else (mask & valid)
+        eff_total = int(eff_mask.sum().item())
+        self.last_effective_target_tokens = eff_total
+        if mixed_modes is not None:
+            s_fracs = tuple(float((mixed_modes == m).float().mean().item()) for m in (0, 1, 2))
+            self.last_mode_sample_fractions = s_fracs
+            denom_eff = float(max(eff_total, 1))
+            t_fracs = tuple(
+                float(eff_mask[mixed_modes == m].sum().item()) / denom_eff if eff_total > 0 else 0.0
+                for m in (0, 1, 2)
+            )
+            self.last_mode_target_fractions = t_fracs
+        elif apply_guard_all:
+            self.last_mode_sample_fractions = (0.0, 1.0, 0.0)
+            self.last_mode_target_fractions = (0.0, 1.0, 0.0) if eff_total > 0 else (0.0, 0.0, 0.0)
+        else:
+            self.last_mode_sample_fractions = (1.0, 0.0, 0.0)
+            self.last_mode_target_fractions = (1.0, 0.0, 0.0) if eff_total > 0 else (0.0, 0.0, 0.0)
         valid_per_t = valid.sum(dim=-1)
         has_valid_t = valid_per_t > 0
         fully_masked_t = ((mask & valid).sum(dim=-1) == valid_per_t) & has_valid_t

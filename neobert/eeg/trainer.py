@@ -197,6 +197,12 @@ class EEGTrainer:
         milestone_exporter: Optional[MilestoneExporter] = None,
         stop_request_path: Optional[str] = None,
         schedule_revision: Optional[Mapping[str, Any]] = None,
+        strict_resume: bool = False,
+        stop_after_step: Optional[int] = None,
+        step_telemetry: bool = False,
+        step_telemetry_every_step: bool = False,
+        update_norm_interval: int = 100,
+        warmup_steps_hint: int = 0,
     ):
         if max_steps < 1:
             raise ValueError("max_steps must be >= 1")
@@ -326,6 +332,17 @@ class EEGTrainer:
         self._optimizer_step_start: Optional[float] = None
         self.exited_preempted = False
         self.stop_request_path = stop_request_path
+        self.strict_resume = bool(strict_resume)
+        self.stop_after_step = None if stop_after_step is None else int(stop_after_step)
+        self.step_telemetry = bool(step_telemetry)
+        self.step_telemetry_every_step = bool(step_telemetry_every_step)
+        self.update_norm_interval = int(update_norm_interval)
+        self.warmup_steps_hint = int(warmup_steps_hint)
+        self._resumed_from_step: Optional[int] = None
+        self._interval_target_tokens = 0
+        self._step_window_uids: list = []
+        self._step_mask_rng_sha256: Optional[str] = None
+        self._last_update_rel_norms: Dict[str, float] = {}
         self._exposure_stop_reason_text: Optional[str] = None  # unmerged per-step valid tokens, all ranks unknown — used only for the cheap scalar check
         self.exited_paused = False
         self.milestone_exporter = milestone_exporter
@@ -602,6 +619,9 @@ class EEGTrainer:
             "stem_beta_share",
             "stem_edge_share",
             "stem_dc_gate",
+            "stem_linear_rms",
+            "stem_conv_rms",
+            "stem_spectral_rms",
             "sadl_demand",
             "sadl_raw_demand",
             "sadl_calibrated_demand",
@@ -623,11 +643,12 @@ class EEGTrainer:
         # Global throughput: sum valid/padded tokens across ranks over the
         # wall-clock interval.  samples/tokens_per_sec above stay rank-local.
         counts = torch.tensor(
-            [self._interval_tokens, self._interval_padded_tokens], dtype=torch.int64,
+            [self._interval_tokens, self._interval_padded_tokens, self._interval_target_tokens],
+            dtype=torch.int64,
             device=self.accelerator.device,
         )
         counts = self.accelerator.reduce(counts, reduction="sum")
-        global_valid, global_padded = float(counts[0]), float(counts[1])
+        global_valid, global_padded, global_target = float(counts[0]), float(counts[1]), float(counts[2])
         self.last_diagnostics = {
             name: payload[name] for name in diag_names
         }
@@ -638,6 +659,9 @@ class EEGTrainer:
         gn_max = max(self._interval_grad_norms) if n_gn else 0.0
         clip_ratio = float(self._interval_clipped_steps) / n_gn if n_gn else 0.0
         skipped_interval = int(self._interval_skipped_steps)
+        s_fracs = getattr(self.masker, "last_mode_sample_fractions", (1.0, 0.0, 0.0))
+        t_fracs = getattr(self.masker, "last_mode_target_fractions", (1.0, 0.0, 0.0))
+        steps_in_interval = max(n_gn, 1)
         payload.update(
             {
                 "lr": float(self.optimizer.param_groups[0]["lr"]),
@@ -654,6 +678,24 @@ class EEGTrainer:
                 ),
                 "guard_fallback_ratio": float(
                     getattr(self.masker, "last_guard_fallback_ratio", 0.0)
+                ),
+                "mask/mode_sample_frac_orig": float(s_fracs[0]),
+                "mask/mode_sample_frac_guard": float(s_fracs[1]),
+                "mask/mode_sample_frac_long": float(s_fracs[2]),
+                "mask/mode_target_frac_orig": float(t_fracs[0]),
+                "mask/mode_target_frac_guard": float(t_fracs[1]),
+                "mask/mode_target_frac_long": float(t_fracs[2]),
+                "mask/effective_target_tokens": float(
+                    getattr(self.masker, "last_effective_target_tokens", 0)
+                ),
+                "mask/guard_fallback_rate": float(
+                    getattr(self.masker, "last_guard_fallback_ratio", 0.0)
+                ),
+                "mask/guard_min_context_dist_min": float(
+                    getattr(self.masker, "last_guard_min_context_dist_min", 0.0)
+                ),
+                "mask/guard_min_context_dist_mean": float(
+                    getattr(self.masker, "last_guard_min_context_dist_mean", 0.0)
                 ),
                 "fully_masked_time_ratio": float(
                     getattr(self.masker, "last_fully_masked_time_ratio", 0.0)
@@ -672,6 +714,8 @@ class EEGTrainer:
                 ) / dt,
                 "performance/global_valid_tokens_per_sec": global_valid / dt,
                 "performance/global_padded_tokens_per_sec": global_padded / dt,
+                "performance/global_target_tokens_per_sec": global_target / dt,
+                "performance/effective_target_tokens_per_step": global_target / float(steps_in_interval),
                 "performance/loader_wait_seconds": self._interval_loader_wait,
                 "performance/step_seconds_p50": (
                     sorted(self._interval_step_times)[len(self._interval_step_times) // 2]
@@ -689,17 +733,18 @@ class EEGTrainer:
                 ),
             }
         )
-        for gidx, gscale in self.group_lr_scales.items():
-            if gscale != 1.0 and gidx < len(self.optimizer.param_groups):
-                gname = self.group_names.get(gidx, f"group_{gidx}")
-                pg = self.optimizer.param_groups[gidx]
-                glr = float(pg["lr"])
-                gwd = float(pg.get("weight_decay", 0.0))
-                payload[f"lr/{gname}"] = glr
-                payload[f"optim/eff_wd_{gname}"] = glr * gwd
+        for gidx, pg in enumerate(self.optimizer.param_groups):
+            gname = self.group_names.get(gidx, f"group_{gidx}")
+            glr = float(pg["lr"])
+            gwd = float(pg.get("weight_decay", 0.0))
+            payload[f"lr/{gname}"] = glr
+            payload[f"optim/eff_wd_{gname}"] = glr * gwd
+        for gname, uval in self._last_update_rel_norms.items():
+            payload[f"optim/update_rel_norm_{gname}"] = float(uval)
         self._interval_samples = 0
         self._interval_tokens = 0
         self._interval_padded_tokens = 0
+        self._interval_target_tokens = 0
         self._interval_step_times = []
         self._interval_loader_wait = 0.0
         self._interval_grad_norms = []
@@ -962,6 +1007,172 @@ class EEGTrainer:
         checkpoint._main(self.accelerator, acknowledge)
         self.exited_preempted = True
         return True
+
+    def _stop_after_step_if_due(self) -> bool:
+        if self.stop_after_step is None or self.global_step < self.stop_after_step:
+            return False
+        self._fresh_tokens_total += int(self._first_exposure_tokens())
+        self._save_state()
+        if self.accelerator.num_processes > 1:
+            self.accelerator.wait_for_everyone()
+
+        def acknowledge():
+            path = os.path.join(self.output_dir, "preempted.json")
+            payload = {
+                "state": "preempted",
+                "reason": "stop_after_step",
+                "step": int(self.global_step),
+                "checkpoint": os.path.realpath(
+                    os.path.join(self.output_dir, "latest_checkpoint")
+                ),
+                "config_fingerprint": self.config_fingerprint,
+            }
+            with open(path + ".tmp", "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, sort_keys=True)
+            os.replace(path + ".tmp", path)
+
+        checkpoint._main(self.accelerator, acknowledge)
+        self.exited_preempted = True
+        return True
+
+    def _key_schedule_steps(self) -> set:
+        w = max(0, self.warmup_steps_hint)
+        steps = {1, max(1, self.max_steps // 2), self.max_steps}
+        if w > 0:
+            steps.add(max(1, w // 2))
+            steps.add(w)
+        if self._resumed_from_step is not None:
+            steps.add(self._resumed_from_step + 1)
+        return steps
+
+    def _should_capture_update_norm(self, next_step: int) -> bool:
+        if not self.step_telemetry:
+            return False
+        if next_step in self._key_schedule_steps():
+            return True
+        return self.update_norm_interval > 0 and next_step % self.update_norm_interval == 0
+
+    def _snapshot_fp32_by_group(self) -> Optional[Dict[str, list]]:
+        """Collect FP32 parameter tensors grouped by semantic optimizer group.
+
+        All ranks MUST call this together under DeepSpeed ZeRO-2. Only rank 0
+        keeps CPU clones so memory stays bounded.
+        """
+        unwrapped = self.accelerator.unwrap_model(self.objective)
+        trunk_params = None
+        pred_params = None
+        if self.accelerator.distributed_type == DistributedType.DEEPSPEED:
+            try:
+                trunk_params = self._deepspeed_fp32_params(unwrapped.trunk)
+                pred_params = self._deepspeed_fp32_params(unwrapped.predictors)
+            except RuntimeError:
+                if self.global_step > 0:
+                    raise
+                return None
+        if not self.accelerator.is_main_process:
+            return None
+        id_to_fp32: Dict[int, torch.Tensor] = {}
+        if trunk_params is not None:
+            for p_live, p_fp32 in zip(unwrapped.trunk.parameters(), trunk_params):
+                id_to_fp32[id(p_live)] = p_fp32.detach().float().cpu().clone()
+        if pred_params is not None:
+            for p_live, p_fp32 in zip(unwrapped.predictors.parameters(), pred_params):
+                id_to_fp32[id(p_live)] = p_fp32.detach().float().cpu().clone()
+        grouped: Dict[str, list] = {}
+        for gidx, pg in enumerate(self.optimizer.param_groups):
+            gname = self.group_names.get(gidx, f"group_{gidx}")
+            tensors = []
+            for p in pg["params"]:
+                if p.requires_grad:
+                    t = id_to_fp32.get(id(p))
+                    if t is None:
+                        t = p.detach().float().cpu().clone()
+                    tensors.append(t)
+            grouped[gname] = tensors
+        return grouped
+
+    @staticmethod
+    def _compute_update_rel_norms(
+        pre_snap: Optional[Dict[str, list]],
+        post_snap: Optional[Dict[str, list]],
+    ) -> Dict[str, float]:
+        if pre_snap is None or post_snap is None:
+            return {}
+        out: Dict[str, float] = {}
+        for gname, pre_list in pre_snap.items():
+            post_list = post_snap.get(gname, [])
+            if len(pre_list) != len(post_list) or not pre_list:
+                continue
+            sq_diff = 0.0
+            sq_base = 0.0
+            for a, b in zip(pre_list, post_list):
+                diff = b - a
+                sq_diff += float(diff.pow(2).sum().item())
+                sq_base += float(a.pow(2).sum().item())
+            out[gname] = (sq_diff ** 0.5) / ((sq_base ** 0.5) + 1e-12)
+        return out
+
+    def _write_step_telemetry(
+        self,
+        out: Dict[str, torch.Tensor],
+        *,
+        lrs_for_step: Dict[str, float],
+        eff_wd_for_step: Dict[str, float],
+        update_rel_norms: Dict[str, float],
+    ) -> None:
+        if not self.step_telemetry or not self.accelerator.is_main_process:
+            return
+        should_write = (
+            self.step_telemetry_every_step
+            or self.global_step in self._key_schedule_steps()
+            or self.global_step % self.log_interval == 0
+            or bool(update_rel_norms)
+        )
+        if not should_write:
+            return
+        import hashlib
+
+        uids_blob = ",".join(str(int(u)) for u in self._step_window_uids).encode("ascii")
+        uids_sha = hashlib.sha256(uids_blob).hexdigest()
+        s_fracs = getattr(self.masker, "last_mode_sample_fractions", (1.0, 0.0, 0.0))
+        t_fracs = getattr(self.masker, "last_mode_target_fractions", (1.0, 0.0, 0.0))
+        rec = {
+            "step": int(self.global_step),
+            "epoch": int(self.epoch),
+            "epoch_step": int(self.epoch_step),
+            "first_window_uids": [int(u) for u in self._step_window_uids[:8]],
+            "step_window_uids_sha256": uids_sha,
+            "mask_rng_sha256": self._step_mask_rng_sha256,
+            "ema_momentum": float(self.last_momentum),
+            "valid_tokens": int(max(int(self._exposure.get("valid_tokens", 0)), int(self._logged_tokens))),
+            "fresh_valid_tokens": int(self._fresh_tokens_total),
+            "loss": float(out["loss"].detach().item()),
+            "jepa_loss": float(out["jepa_loss"].detach().item()),
+            "sigreg_loss": float(out["sigreg_loss"].detach().item()),
+            "jepa_loss_orig": float(out["jepa_loss_orig"].detach().item()) if "jepa_loss_orig" in out else 0.0,
+            "jepa_loss_guard": float(out["jepa_loss_guard"].detach().item()) if "jepa_loss_guard" in out else 0.0,
+            "jepa_loss_long": float(out["jepa_loss_long"].detach().item()) if "jepa_loss_long" in out else 0.0,
+            "lr_by_group": lrs_for_step,
+            "eff_wd_by_group": eff_wd_for_step,
+            "update_rel_norm_by_group": update_rel_norms,
+            "branch_rms": {
+                k: float(out[k].detach().item())
+                for k in ("stem_linear_rms", "stem_conv_rms", "stem_spectral_rms")
+                if k in out
+            },
+            "mask_metrics": {
+                "mode_sample_frac": [float(x) for x in s_fracs],
+                "mode_target_frac": [float(x) for x in t_fracs],
+                "effective_target_tokens": int(getattr(self.masker, "last_effective_target_tokens", 0)),
+                "guard_fallback_rate": float(getattr(self.masker, "last_guard_fallback_ratio", 0.0)),
+                "guard_has_rows": bool(getattr(self.masker, "last_guard_has_rows", False)),
+                "guard_min_context_dist_min": float(getattr(self.masker, "last_guard_min_context_dist_min", 0.0)),
+                "guard_min_context_dist_mean": float(getattr(self.masker, "last_guard_min_context_dist_mean", 0.0)),
+            },
+        }
+        path = os.path.join(self.output_dir, "step_telemetry.jsonl")
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, sort_keys=True) + "\n")
 
     def _write_paused_for_data(self) -> None:
         consumer = self.stream_consumer
@@ -1263,7 +1474,12 @@ class EEGTrainer:
         state = None
         if self.resume:
             state = self._load_state(resume_root)
+            if state is None and self.strict_resume:
+                raise FileNotFoundError(
+                    f"strict_resume=True but no committed checkpoint in {self.output_dir}"
+                )
             if state is not None:
+                self._resumed_from_step = int(self.global_step)
                 # Training-schedule revision: re-anchor the cosine LR
                 # and EMA momentum AFTER load_state has restored the
                 # original long-horizon scheduler state, so the resume
@@ -1381,6 +1597,12 @@ class EEGTrainer:
                 self._interval_padded_tokens += int(batch.valid.numel())
                 if self._optimizer_step_start is None:
                     self._optimizer_step_start = time.perf_counter()
+                    if self.step_telemetry and self.accelerator.is_main_process:
+                        import hashlib
+                        self._step_mask_rng_sha256 = hashlib.sha256(
+                            self.generator.get_state().cpu().numpy().tobytes()
+                        ).hexdigest()
+                        self._step_window_uids = []
                 if raw_uids is not None:
                     if raw_valid_counts is not None:
                         per_draw = raw_valid_counts.numpy()
@@ -1402,6 +1624,8 @@ class EEGTrainer:
                     if raw_gens is not None and streaming:
                         fresh = raw_gens.detach().cpu().numpy() == self.stream_consumer.generation
                     uids = raw_uids.detach().cpu().numpy()
+                    if self.step_telemetry and self.accelerator.is_main_process:
+                        self._step_window_uids.extend(int(u) for u in uids.tolist())
                     if (streaming and self.stream_consumer.growing) or self.milestone_exporter is not None:
                         for uid, count in zip(uids, per_draw):
                             self._interval_draws.setdefault(int(uid), int(count))
@@ -1448,11 +1672,18 @@ class EEGTrainer:
                     self.masker.last_ratio,
                     self.masker.last_channel_ratio,
                 )
+                eff_tgt_mask = batch.jepa_mask if batch.jepa_mask is not None else (batch.mask & batch.valid)
+                self._interval_target_tokens += int(eff_tgt_mask.sum().item())
 
                 with self.accelerator.accumulate(self.objective):
-                    need_diag = (
-                        self.accelerator.sync_gradients
-                        and (self.global_step + 1) % self.log_interval == 0
+                    next_step_idx = self.global_step + 1
+                    is_key_or_upd = self._should_capture_update_norm(next_step_idx)
+                    need_diag = self.accelerator.sync_gradients and (
+                        next_step_idx % self.log_interval == 0
+                        or (
+                            self.step_telemetry
+                            and (self.step_telemetry_every_step or is_key_or_upd)
+                        )
                     )
                     if self.autocast_dtype is None:
                         out = self.objective(
@@ -1541,6 +1772,16 @@ class EEGTrainer:
                                     flush=True,
                                 )
                         else:
+                            lrs_for_step = {
+                                self.group_names.get(gidx, f"group_{gidx}"): float(pg["lr"])
+                                for gidx, pg in enumerate(self.optimizer.param_groups)
+                            }
+                            eff_wd_for_step = {
+                                self.group_names.get(gidx, f"group_{gidx}"): float(pg["lr"]) * float(pg.get("weight_decay", 0.0))
+                                for gidx, pg in enumerate(self.optimizer.param_groups)
+                            }
+                            capture_upd = self._should_capture_update_norm(self.global_step + 1)
+                            pre_snap = self._snapshot_fp32_by_group() if capture_upd else None
                             self.optimizer.step()
                             if grad_norm is None:
                                 get_gn = getattr(self.objective, "get_global_grad_norm", None)
@@ -1553,7 +1794,14 @@ class EEGTrainer:
                                     False,
                                 )
                             )
+                            update_rel_norms: Dict[str, float] = {}
                             if not step_skipped:
+                                if capture_upd:
+                                    post_snap = self._snapshot_fp32_by_group()
+                                    update_rel_norms = self._compute_update_rel_norms(pre_snap, post_snap)
+                                    if update_rel_norms:
+                                        self._last_update_rel_norms = dict(update_rel_norms)
+                                pre_snap = None
                                 if grad_norm is not None:
                                     gn_val = float(grad_norm)
                                     if math.isfinite(gn_val):
@@ -1569,6 +1817,15 @@ class EEGTrainer:
                                     )
                                     self._optimizer_step_start = None
                                 self.last_momentum = self._update_ema()
+                                if self.step_telemetry:
+                                    self._write_step_telemetry(
+                                        out,
+                                        lrs_for_step=lrs_for_step,
+                                        eff_wd_for_step=eff_wd_for_step,
+                                        update_rel_norms=update_rel_norms,
+                                    )
+                            else:
+                                pre_snap = None
                         if step_skipped:
                             self._interval_skipped_steps += 1
                             self._total_skipped_steps += 1
@@ -1576,7 +1833,7 @@ class EEGTrainer:
 
                 self.micro_step += 1
                 self.epoch_step += 1
-                if synced and self._preempt_if_requested():
+                if synced and (self._preempt_if_requested() or self._stop_after_step_if_due()):
                     terminal = True
                     break
                 if synced and not step_skipped:
@@ -2008,9 +2265,15 @@ def build_trainer(
             "subject_warmup_steps",
             "verbose",
             "stop_request_path",
+            "strict_resume",
+            "stop_after_step",
+            "step_telemetry",
+            "step_telemetry_every_step",
+            "update_norm_interval",
         )
         if key in trainer_cfg
     }
+    kwargs["warmup_steps_hint"] = int(_as_dict(_get(cfg, "scheduler")).get("warmup_steps", 0))
     kwargs["head_lr_scale"] = head_lr_scale
     kwargs["head_group_indices"] = head_group_indices
     kwargs["group_lr_scales"] = group_lr_scales

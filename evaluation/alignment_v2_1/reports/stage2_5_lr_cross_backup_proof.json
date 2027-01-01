@@ -1,0 +1,65 @@
+{
+  "finished_utc": "2027-01-01T02:26:16.206994+00:00",
+  "prefix": "stage2_5_lr_cross",
+  "previous_29m_private_repo_untouched": true,
+  "privacy_after_upload": {
+    "anonymous_http": {
+      "metadata": 404,
+      "tree": 404
+    },
+    "visibility_value": 1
+  },
+  "privacy_before_upload": {
+    "anonymous_http": {
+      "metadata": 404,
+      "tree": 404
+    },
+    "visibility_value": 1
+  },
+  "readback_verification": {
+    "bundle": "seed_42/a0_ts/CN5_A0_TS_S42_FINAL",
+    "files_verified": 10,
+    "mismatches": 0,
+    "parity": {
+      "predictor": {
+        "keys": 18,
+        "sha256_match": true,
+        "tensor_max_abs": 0.0
+      },
+      "student": {
+        "forward_max_abs": 0.0,
+        "strict_load": true
+      },
+      "teacher_ema": {
+        "forward_max_abs": 0.0,
+        "strict_load": true
+      }
+    },
+    "revision": "fe767389870de1e2e618e84ea83b71a95f75c460"
+  },
+  "remote_digest_mismatches": 0,
+  "remote_files_verified": 149,
+  "repo_id": "luyanaa/NeoBrainBERT-5M-Ablation-v1-private",
+  "revision": "fe767389870de1e2e618e84ea83b71a95f75c460",
+  "schema": "neobrainbert-5m-stage2_5_lr_cross-backup-proof/1",
+  "stage_summary": {
+    "free_gib_before_stage": 397.08,
+    "n_bundles": 14,
+    "n_runs": 2,
+    "n_safetensors": 42,
+    "n_staged_files_excl_root_manifest": 148,
+    "root_path_leaks": 0,
+    "root_sha256sums_digest": "28b160fccf717815e3904d9e5e196c7b08de44e9e0513df9e1c9d6cc74d8e4d4",
+    "sanitization": {
+      "dataset_manifest_identity_cleared": 14,
+      "exposure_npz_omitted": 14,
+      "validation_panel_stripped": 14
+    },
+    "top_meta_copied": [
+      "cross_lrs.json",
+      "summary.json"
+    ],
+    "total_bytes_excl_root_manifest": 612556373
+  },
+  "started_utc": "2027-01-01T02:25:11.820124+00:00"
+}

@@ -1,0 +1,11 @@
+{
+  "killed_pids": [],
+  "paused_utc": "2027-01-01T02:07:15.671410+00:00",
+  "reason": "User directive: pause all 5M ablations after seed_42/a1_conv completes; dedicate GPUs to NeoBrainBERT-29M v0.2",
+  "removed_partial_dirs": [
+    "/root/autodl-tmp/NeoBERT_logs/ablation_5m_v1/stage2_5_lr_cross/seed_43",
+    "/root/autodl-tmp/NeoBERT_archive/ablation_5m_v1/stage2_5_lr_cross/seed_43"
+  ],
+  "seed_42_a1_conv_status": "ok",
+  "seed_42_a1_conv_val_l1": 0.27582804
+}
