@@ -340,6 +340,12 @@ class EEGTrainer:
         self.warmup_steps_hint = int(warmup_steps_hint)
         self._resumed_from_step: Optional[int] = None
         self._interval_target_tokens = 0
+        self._total_effective_target_tokens = 0
+        self._unflushed_target_tokens = 0
+        self._step_target_tokens = 0
+        self._last_global_target_tok_per_step = 0.0
+        self._wall_seconds_base = 0.0
+        self._fit_start_monotonic: Optional[float] = None
         self._step_window_uids: list = []
         self._step_mask_rng_sha256: Optional[str] = None
         self._last_update_rel_norms: Dict[str, float] = {}
@@ -649,6 +655,9 @@ class EEGTrainer:
         )
         counts = self.accelerator.reduce(counts, reduction="sum")
         global_valid, global_padded, global_target = float(counts[0]), float(counts[1]), float(counts[2])
+        eff_target_total = self._flush_effective_target_tokens()
+        wall_total = self._wall_seconds_total()
+        gpu_hours_total = (wall_total * float(max(self.accelerator.num_processes, 1))) / 3600.0
         self.last_diagnostics = {
             name: payload[name] for name in diag_names
         }
@@ -662,6 +671,7 @@ class EEGTrainer:
         s_fracs = getattr(self.masker, "last_mode_sample_fractions", (1.0, 0.0, 0.0))
         t_fracs = getattr(self.masker, "last_mode_target_fractions", (1.0, 0.0, 0.0))
         steps_in_interval = max(n_gn, 1)
+        self._last_global_target_tok_per_step = global_target / float(steps_in_interval)
         payload.update(
             {
                 "lr": float(self.optimizer.param_groups[0]["lr"]),
@@ -715,7 +725,10 @@ class EEGTrainer:
                 "performance/global_valid_tokens_per_sec": global_valid / dt,
                 "performance/global_padded_tokens_per_sec": global_padded / dt,
                 "performance/global_target_tokens_per_sec": global_target / dt,
-                "performance/effective_target_tokens_per_step": global_target / float(steps_in_interval),
+                "performance/effective_target_tokens_per_step": self._last_global_target_tok_per_step,
+                "performance/wall_seconds_total": wall_total,
+                "performance/gpu_hours_total": gpu_hours_total,
+                "exposure/effective_target_tokens_total": float(eff_target_total),
                 "performance/loader_wait_seconds": self._interval_loader_wait,
                 "performance/step_seconds_p50": (
                     sorted(self._interval_step_times)[len(self._interval_step_times) // 2]
@@ -1136,6 +1149,9 @@ class EEGTrainer:
         uids_sha = hashlib.sha256(uids_blob).hexdigest()
         s_fracs = getattr(self.masker, "last_mode_sample_fractions", (1.0, 0.0, 0.0))
         t_fracs = getattr(self.masker, "last_mode_target_fractions", (1.0, 0.0, 0.0))
+        wall_total = self._wall_seconds_total()
+        world = max(int(self.accelerator.num_processes), 1)
+        mb_eff_tgt = int(getattr(self.masker, "last_effective_target_tokens", 0))
         rec = {
             "step": int(self.global_step),
             "epoch": int(self.epoch),
@@ -1146,6 +1162,10 @@ class EEGTrainer:
             "ema_momentum": float(self.last_momentum),
             "valid_tokens": int(max(int(self._exposure.get("valid_tokens", 0)), int(self._logged_tokens))),
             "fresh_valid_tokens": int(self._fresh_tokens_total),
+            "global_effective_target_tokens_total": int(self._total_effective_target_tokens),
+            "global_effective_target_tokens_per_step_interval": float(self._last_global_target_tok_per_step),
+            "wall_seconds_total": float(wall_total),
+            "gpu_hours_total": float((wall_total * float(world)) / 3600.0),
             "loss": float(out["loss"].detach().item()),
             "jepa_loss": float(out["jepa_loss"].detach().item()),
             "sigreg_loss": float(out["sigreg_loss"].detach().item()),
@@ -1163,7 +1183,10 @@ class EEGTrainer:
             "mask_metrics": {
                 "mode_sample_frac": [float(x) for x in s_fracs],
                 "mode_target_frac": [float(x) for x in t_fracs],
-                "effective_target_tokens": int(getattr(self.masker, "last_effective_target_tokens", 0)),
+                "effective_target_tokens": mb_eff_tgt,
+                "rank0_last_microbatch_effective_target_tokens": mb_eff_tgt,
+                "rank0_step_effective_target_tokens": int(self._step_target_tokens),
+                "global_step_effective_target_tokens_interval_mean": float(self._last_global_target_tok_per_step),
                 "guard_fallback_rate": float(getattr(self.masker, "last_guard_fallback_ratio", 0.0)),
                 "guard_has_rows": bool(getattr(self.masker, "last_guard_has_rows", False)),
                 "guard_min_context_dist_min": float(getattr(self.masker, "last_guard_min_context_dist_min", 0.0)),
@@ -1173,6 +1196,25 @@ class EEGTrainer:
         path = os.path.join(self.output_dir, "step_telemetry.jsonl")
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, sort_keys=True) + "\n")
+
+    def _flush_effective_target_tokens(self) -> int:
+        if self.accelerator.num_processes > 1:
+            t = torch.tensor(
+                [int(self._unflushed_target_tokens)],
+                dtype=torch.int64,
+                device=self.accelerator.device,
+            )
+            t = self.accelerator.reduce(t, reduction="sum")
+            self._total_effective_target_tokens += int(t[0].item())
+        else:
+            self._total_effective_target_tokens += int(self._unflushed_target_tokens)
+        self._unflushed_target_tokens = 0
+        return int(self._total_effective_target_tokens)
+
+    def _wall_seconds_total(self) -> float:
+        if self._fit_start_monotonic is None:
+            return float(self._wall_seconds_base)
+        return float(self._wall_seconds_base) + max(0.0, time.monotonic() - self._fit_start_monotonic)
 
     def _write_paused_for_data(self) -> None:
         consumer = self.stream_consumer
@@ -1323,11 +1365,15 @@ class EEGTrainer:
         # record BEFORE anything reads it — the checkpoint must carry exact
         # exposure, and the merge is collective so every rank participates.
         exposure_summary = self._merge_exposure()
+        eff_target_total = self._flush_effective_target_tokens()
+        wall_total = self._wall_seconds_total()
         state = dict(step=self.global_step, micro_step=self.micro_step, epoch=self.epoch,
                      epoch_step=self.epoch_step, mask_ratio=self.last_ratios[0],
                      channel_ratio=self.last_ratios[1], ema_momentum=self.last_momentum,
                      config_fingerprint=self.config_fingerprint, exposure=exposure_summary,
                      fresh_tokens_total=int(self._fresh_tokens_total),
+                     effective_target_tokens_total=int(eff_target_total),
+                     wall_seconds_total=float(wall_total),
                      total_skipped_steps=int(self._total_skipped_steps))
         if self.milestone_exporter is not None:
             state["milestone_state"] = self.milestone_exporter.state_dict()
@@ -1415,6 +1461,10 @@ class EEGTrainer:
         self.epoch = int(state.get("epoch", 0))
         self.epoch_step = int(state.get("epoch_step", 0))
         self._fresh_tokens_total = int(state.get("fresh_tokens_total", 0))
+        self._total_effective_target_tokens = int(state.get("effective_target_tokens_total", 0))
+        self._unflushed_target_tokens = 0
+        self._step_target_tokens = 0
+        self._wall_seconds_base = float(state.get("wall_seconds_total", 0.0))
         self._total_skipped_steps = int(state.get("total_skipped_steps", 0))
         if self.milestone_exporter is not None and state.get("milestone_state"):
             self.milestone_exporter.load_state_dict(state["milestone_state"])
@@ -1422,6 +1472,7 @@ class EEGTrainer:
 
     def fit(self, dataloader, val_dataloader=None, *, resume_root=None) -> int:
         """Run until ``max_steps`` optimizer steps have completed."""
+        self._fit_start_monotonic = time.monotonic()
         bucket_sampler = getattr(dataloader, "batch_sampler", None)
         is_bucket_sampler = bool(
             getattr(bucket_sampler, "is_distributed_bucket_sampler", False)
@@ -1673,7 +1724,10 @@ class EEGTrainer:
                     self.masker.last_channel_ratio,
                 )
                 eff_tgt_mask = batch.jepa_mask if batch.jepa_mask is not None else (batch.mask & batch.valid)
-                self._interval_target_tokens += int(eff_tgt_mask.sum().item())
+                n_tgt_mb = int(eff_tgt_mask.sum().item())
+                self._interval_target_tokens += n_tgt_mb
+                self._unflushed_target_tokens += n_tgt_mb
+                self._step_target_tokens += n_tgt_mb
 
                 with self.accelerator.accumulate(self.objective):
                     next_step_idx = self.global_step + 1
@@ -1833,11 +1887,14 @@ class EEGTrainer:
                                         eff_wd_for_step=eff_wd_for_step,
                                         update_rel_norms=update_rel_norms,
                                     )
+                                self._step_target_tokens = 0
                             else:
                                 pre_snap = None
+                                self._step_target_tokens = 0
                         if step_skipped:
                             self._interval_skipped_steps += 1
                             self._total_skipped_steps += 1
+                            self._step_target_tokens = 0
                         self.optimizer.zero_grad(set_to_none=True)
 
                 self.micro_step += 1
@@ -1921,6 +1978,7 @@ class EEGTrainer:
             and self.global_step % self.save_steps != 0
         ):
             self._save_state()
+        self._flush_effective_target_tokens()
         if self.milestone_exporter is not None and not self.exited_paused and not self.exited_preempted:
             summary = self._merge_exposure()
             if self._interval_draws:

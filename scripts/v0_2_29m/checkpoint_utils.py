@@ -64,12 +64,16 @@ def read_l2_trainer_state(ckpt_dir: Path, *, verify: bool = False) -> Dict[str, 
     stream_state = ts.get("stream_state")
     if stream_state is not None and not isinstance(stream_state, dict):
         raise TypeError(f"stream_state in {ctx} must be dict or None")
+    eff_tgt = ts.get("effective_target_tokens_total")
+    wall_s = ts.get("wall_seconds_total")
     return {
         "ckpt_dir": str(ckpt_dir),
         "step": step,
         "valid_tokens": valid_tokens,
         "fresh_tokens_total": fresh_tokens_total,
         "total_skipped_steps": total_skipped_steps,
+        "effective_target_tokens_total": None if eff_tgt is None else int(eff_tgt),
+        "wall_seconds_total": None if wall_s is None else float(wall_s),
         "committed_sha256": committed_path.read_text(encoding="utf-8").strip(),
         "config_fingerprint": ts.get("config_fingerprint"),
         "stream_state": stream_state,

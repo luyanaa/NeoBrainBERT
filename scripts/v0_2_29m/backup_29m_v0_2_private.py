@@ -2,6 +2,7 @@
 """Throttled private off-site backup & independent readback verification for 29M v0.2.
 
 Targets dedicated private ModelScope repo ``luyanaa/NeoBrainBERT-29M-v0-2-private``.
+Covers BOTH L1 research milestone bundles and optional pinned L2 recovery checkpoints.
 STRICTLY forbids touching ``luyanaa/NeoBrainBERT-29M-v0-1-private`` or any public repo.
 """
 
@@ -15,7 +16,7 @@ import re
 import shutil
 import sys
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import requests
 import torch
@@ -113,7 +114,45 @@ def _strip_prefix(sd: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
     return sd
 
 
-def _stage_bundle_tree(arch_dir: Path, stage_root: Path) -> Dict[str, object]:
+def _stage_pinned_l2(pinned_l2_dir: Path, stage_root: Path) -> Dict[str, object]:
+    """Copy verified pinned L2 recovery checkpoints intact (preserving COMMITTED hashes)."""
+    if not pinned_l2_dir.is_dir():
+        raise FileNotFoundError(f"pinned_l2_dir not found: {pinned_l2_dir}")
+    repo_root = Path(__file__).resolve().parents[2]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+    from neobert.eeg.checkpoint import validate as validate_l2_checkpoint
+
+    dst_base = stage_root / "pinned_l2"
+    dst_base.mkdir(parents=True, exist_ok=True)
+    l2_dirs = sorted(p for p in pinned_l2_dir.iterdir() if p.is_dir() and p.name.startswith("l2_"))
+    staged_names: List[str] = []
+    l2_bytes = 0
+    for pdir in l2_dirs:
+        validate_l2_checkpoint(pdir)
+        out_dir = dst_base / pdir.name
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for item in sorted(pdir.rglob("*")):
+            rel = item.relative_to(pdir)
+            target = out_dir / rel
+            if item.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif item.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(item, target)
+                l2_bytes += target.stat().st_size
+        # Verify trainer_state.json contains zero host /root/ paths without altering COMMITTED files.
+        ts_text = (out_dir / "trainer_state.json").read_text(encoding="utf-8")
+        if "/root/" in ts_text:
+            raise RuntimeError(f"ABORT: unsanitized /root/ path inside {out_dir / 'trainer_state.json'}")
+        staged_names.append(pdir.name)
+    mf_src = pinned_l2_dir / "pinned_l2_manifest.json"
+    if mf_src.is_file():
+        _copy_sanitized_file(mf_src, dst_base / "pinned_l2_manifest.json")
+    return {"n_pinned_l2": len(staged_names), "pinned_l2_names": staged_names, "pinned_l2_bytes": l2_bytes}
+
+
+def _stage_bundle_tree(arch_dir: Path, stage_root: Path, *, pinned_l2_dir: Optional[Path] = None) -> Dict[str, object]:
     if stage_root.exists():
         shutil.rmtree(stage_root)
     stage_root.mkdir(parents=True, exist_ok=True)
@@ -145,6 +184,10 @@ def _stage_bundle_tree(arch_dir: Path, stage_root: Path) -> Dict[str, object]:
         b_rows = [f"{_sha256(p)}  {p.name}" for p in sorted(bdst.iterdir()) if p.is_file() and p.name != "SHA256SUMS"]
         (bdst / "SHA256SUMS").write_text("\n".join(b_rows) + "\n", encoding="utf-8")
 
+    l2_summary: Dict[str, object] = {"n_pinned_l2": 0, "pinned_l2_names": [], "pinned_l2_bytes": 0}
+    if pinned_l2_dir is not None:
+        l2_summary = _stage_pinned_l2(pinned_l2_dir, stage_root)
+
     leaks = sum(
         1 for p in stage_root.rglob("*")
         if p.is_file() and p.suffix in (".json", ".yaml", ".yml", ".txt", ".log", ".md")
@@ -160,6 +203,7 @@ def _stage_bundle_tree(arch_dir: Path, stage_root: Path) -> Dict[str, object]:
         "total_bytes_excl_root_manifest": total_bytes,
         "root_sha256sums_digest": root_sha,
         "sanitization": sanitized,
+        "pinned_l2": l2_summary,
         "root_path_leaks": leaks,
         "readback_bundle": final_name,
     }
@@ -209,6 +253,7 @@ def _verify_readback(api: HubApi, prefix: str, arch_dir: Path, readback_root: Pa
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch-dir", type=Path, required=True)
+    parser.add_argument("--pinned-l2-dir", type=Path, default=None)
     parser.add_argument("--prefix", type=str, required=True)
     parser.add_argument("--proof-path", type=Path, required=True)
     parser.add_argument("--stage-only", action="store_true")
@@ -217,11 +262,19 @@ def main() -> int:
 
     assert REPO_ID != FORBIDDEN_REPO
     t0 = datetime.datetime.now(datetime.timezone.utc)
-    stage_root = args.arch_dir.parent / f"{args.prefix}_upload_stage"
-    readback_root = args.arch_dir.parent / f"{args.prefix}_readback_verify"
-    stage_info = _stage_bundle_tree(args.arch_dir, stage_root)
-    print(f"[backup:{args.prefix}] staged {stage_info['n_bundles']} bundles / {stage_info['n_safetensors']} safetensors / {stage_info['n_staged_files_excl_root_manifest']} files", flush=True)
+    safe_prefix = args.prefix.replace("/", "_")
+    stage_root = args.arch_dir.parent / f"{safe_prefix}_upload_stage"
+    readback_root = args.arch_dir.parent / f"{safe_prefix}_readback_verify"
+    stage_info = _stage_bundle_tree(args.arch_dir, stage_root, pinned_l2_dir=args.pinned_l2_dir)
+    print(
+        f"[backup:{args.prefix}] staged {stage_info['n_bundles']} L1 bundles / "
+        f"{stage_info['pinned_l2']['n_pinned_l2']} L2 pins / "
+        f"{stage_info['n_staged_files_excl_root_manifest']} files",
+        flush=True,
+    )
     if args.stage_only:
+        if args.cleanup_stage:
+            shutil.rmtree(stage_root, ignore_errors=True)
         return 0
 
     api = HubApi()
@@ -238,7 +291,7 @@ def main() -> int:
         api.uploader._create_repo_fn = None
     api.upload_folder(
         repo_id=REPO_ID, folder_path=str(stage_root), path_in_repo=args.prefix,
-        commit_message=f"Archive 29M v0.2 {args.prefix} ({stage_info['n_bundles']} bundles, sanitized)",
+        commit_message=f"Archive 29M v0.2 {args.prefix} ({stage_info['n_bundles']} L1 + {stage_info['pinned_l2']['n_pinned_l2']} L2, sanitized)",
         repo_type="model", disable_tqdm=True, use_cache=False, sync_remote_repo=False, max_workers=2,
     )
     revs = api.list_repo_revisions(REPO_ID, "model")

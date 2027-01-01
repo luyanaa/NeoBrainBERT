@@ -374,12 +374,11 @@ def test_p0_1_strict_l1_and_l2_readers_and_pinning(tmp_path: Path):
 def test_p0_2_v0_2_yaml_configs_and_max_checkpoints():
     safe = yaml.safe_load((REPO_ROOT / "conf" / "v0_2_29m" / "pretrain_29m_v0_2_safe.yaml").read_text(encoding="utf-8"))
     guard = yaml.safe_load((REPO_ROOT / "conf" / "v0_2_29m" / "pretrain_29m_v0_2_guard.yaml").read_text(encoding="utf-8"))
-    for data in (safe, guard):
+    unscaled = yaml.safe_load((REPO_ROOT / "conf" / "v0_2_29m" / "pretrain_29m_v0_2_unscaled.yaml").read_text(encoding="utf-8"))
+    for data in (safe, guard, unscaled):
         assert data["model"]["hidden_size"] == 448
         assert data["model"]["num_hidden_layers"] == 12
         assert data["model"]["num_attention_heads"] == 7
-        assert data["optimizer"]["stem_linear_lr_scale"] == 0.25
-        assert data["optimizer"]["stem_spectral_lr_scale"] == 0.5
         assert data["scheduler"]["decay_steps"] == data["trainer"]["max_steps"]
         assert data["trainer"]["max_checkpoints"] == 32
         assert data["trainer"]["save_steps"] == 500
@@ -387,8 +386,14 @@ def test_p0_2_v0_2_yaml_configs_and_max_checkpoints():
         assert data["trainer"]["step_telemetry"] is True
         assert data["data"]["data_seed"] == 42 and data["data"]["augment_seed"] == 42
         assert len(data["trainer"]["milestones"]["thresholds"]) == 28
+    assert safe["optimizer"]["stem_linear_lr_scale"] == 0.25 and safe["optimizer"]["stem_spectral_lr_scale"] == 0.5
+    assert guard["optimizer"]["stem_linear_lr_scale"] == 0.25 and guard["optimizer"]["stem_spectral_lr_scale"] == 0.5
+    assert unscaled["optimizer"]["stem_linear_lr_scale"] == 1.0
+    assert unscaled["optimizer"]["stem_conv_lr_scale"] == 1.0
+    assert unscaled["optimizer"]["stem_spectral_lr_scale"] == 1.0
     assert safe["masking"]["guard_span_prob"] == 0.0 and safe["masking"]["long_span_prob"] == 0.0
     assert guard["masking"]["guard_span_prob"] == 0.20 and guard["masking"]["long_span_prob"] == 0.10
+    assert unscaled["masking"]["guard_span_prob"] == 0.0 and unscaled["masking"]["long_span_prob"] == 0.0
     assert required_max_checkpoints(11000, 500) == 26
 
 
@@ -580,6 +585,34 @@ def test_p0_5_true_interrupt_resume_equivalence_and_telemetry(tmp_path: Path):
     assert equiv["param_diffs"]["student.safetensors"]["max_abs"] < 1e-5
     assert equiv["param_diffs"]["teacher_ema.safetensors"]["max_abs"] < 1e-5
     assert equiv["param_diffs"]["predictor.safetensors"]["max_abs"] < 1e-5
+    # Verify 3-budget telemetry & exact cumulative effective target tokens across resume.
+    assert t_rows[0]["mask_metrics"]["rank0_step_effective_target_tokens"] > 0
+    assert t_rows[-1]["gpu_hours_total"] > 0.0
+    cont_l2 = read_l2_trainer_state(Path((cont_dir / "latest_checkpoint").resolve()), verify=True)
+    res_l2 = read_l2_trainer_state(Path((res_dir / "latest_checkpoint").resolve()), verify=True)
+    assert cont_l2["effective_target_tokens_total"] > 0
+    assert cont_l2["effective_target_tokens_total"] == res_l2["effective_target_tokens_total"]
+    assert cont_l2["wall_seconds_total"] > 0.0
+
+
+def test_backup_stage_only_slash_prefix_and_pinned_l2(tmp_path: Path):
+    from scripts.v0_2_29m.backup_29m_v0_2_private import _stage_bundle_tree
+
+    arch_dir = tmp_path / "l1_safe"
+    _write_fake_l1_final(arch_dir, step=10, valid_tokens=2000)
+    pinned_dir = tmp_path / "pinned_l2"
+    _write_fake_l2(pinned_dir / "l2_FINAL", step=10, valid_tokens=2000)
+    (pinned_dir / "pinned_l2_manifest.json").write_text(
+        json.dumps({"pins": {"FINAL": {"source_ckpt_dir": "/root/autodl-tmp/x"}}}),
+        encoding="utf-8",
+    )
+    stage_root = tmp_path / "v0.2_safe_s42_upload_stage"
+    info = _stage_bundle_tree(arch_dir, stage_root, pinned_l2_dir=pinned_dir)
+    assert info["root_path_leaks"] == 0
+    assert info["pinned_l2"]["n_pinned_l2"] == 1
+    assert (stage_root / "pinned_l2" / "l2_FINAL" / "COMMITTED").is_file()
+    mf_txt = (stage_root / "pinned_l2" / "pinned_l2_manifest.json").read_text(encoding="utf-8")
+    assert "/root/" not in mf_txt
 
 
 def test_export_spectral_variants_roundtrip(tmp_path: Path):
