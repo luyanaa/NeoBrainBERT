@@ -182,16 +182,21 @@ def _collect_endpoints(
         ("eegmmidb", "P3_clean_4_40/valid_mean_last/inner_cv", _eegm_extract("P3_clean_4_40", "valid_mean_last", "inner_cv")),
     ]
     specs_conf = [
-        ("sleep_edf", "chunk_15s/valid_mean_mid_last/rms_0", _sleep_extract("chunk_15s", "valid_mean_mid_last", "rms_0")),
-        ("sleep_edf", "native/valid_mean_mid_last/rms_0", _sleep_extract("native", "valid_mean_mid_last", "rms_0")),
-        ("sleep_edf", "chunk_15s/valid_mean_mid_last/rms_1", _sleep_extract("chunk_15s", "valid_mean_mid_last", "rms_1")),
-        ("chb_mit", "valid_mean_mid_last/rms_0", _seizure_extract("chb_mit", "valid_mean_mid_last", "rms_0")),
-        ("siena", "valid_mean_mid_last/rms_0", _seizure_extract("siena", "valid_mean_mid_last", "rms_0")),
+        ("confirmation", "sleep_edf", "chunk_15s/valid_mean_mid_last/rms_0", _sleep_extract("chunk_15s", "valid_mean_mid_last", "rms_0")),
+        ("confirmation", "sleep_edf", "native/valid_mean_mid_last/rms_0", _sleep_extract("native", "valid_mean_mid_last", "rms_0")),
+        ("confirmation", "sleep_edf", "chunk_15s/valid_mean_mid_last/rms_1", _sleep_extract("chunk_15s", "valid_mean_mid_last", "rms_1")),
+        ("confirmation_pilot", "chb_mit", "valid_mean_mid_last/rms_0", _seizure_extract("chb_mit", "valid_mean_mid_last", "rms_0")),
+        ("confirmation_pilot", "siena", "valid_mean_mid_last/rms_0", _seizure_extract("siena", "valid_mean_mid_last", "rms_0")),
     ]
 
-    def _build_native_rows(specs, role: str) -> List[Dict[str, Any]]:
+    def _build_native_rows(specs, default_role: Optional[str] = None) -> List[Dict[str, Any]]:
         rows: List[Dict[str, Any]] = []
-        for ds_name, ep_name, ext_fn in specs:
+        for item in specs:
+            if default_role is not None:
+                ds_name, ep_name, ext_fn = item
+                role = default_role
+            else:
+                role, ds_name, ep_name, ext_fn = item
             rnd_map = _get_random_agg_subj_map(baselines, ext_fn)
             rnd_ba = _subj_mean_pct(rnd_map)
             for variant, by_mk in sorted(variants_data.items()):
@@ -230,13 +235,13 @@ def _collect_endpoints(
                         rows.append(row)
         return rows
 
-    dev_rows = _build_native_rows(specs_dev, "development")
-    conf_rows = _build_native_rows(specs_conf, "confirmation")
+    dev_rows = _build_native_rows(specs_dev, default_role="development")
+    conf_rows = _build_native_rows(specs_conf, default_role=None)
 
     # Strictly separated post-hoc counterfactual rows (W_gamma - native)
     posthoc_rows: List[Dict[str, Any]] = []
-    for role, specs in (("development", specs_dev), ("confirmation", specs_conf)):
-        for ds_name, ep_name, ext_fn in specs:
+    ph_specs = [("development", d, e, fn) for d, e, fn in specs_dev] + list(specs_conf)
+    for role, ds_name, ep_name, ext_fn in ph_specs:
             for variant, by_mk in sorted(variants_data.items()):
                 for mk in sorted(by_mk, key=_milestone_sort_key):
                     pl = by_mk[mk]
@@ -280,8 +285,8 @@ def _collect_guard_minus_safe(variants_data: Dict[str, Dict[str, Dict[str, Any]]
         ("development", "eegmmidb", "P2_native/valid_mean_last/inner_cv", _eegm_extract("P2_native", "valid_mean_last", "inner_cv")),
         ("development", "eegmmidb", "P2_native/lateralized_mid/inner_cv", _eegm_extract("P2_native", "lateralized_mid", "inner_cv")),
         ("confirmation", "sleep_edf", "chunk_15s/valid_mean_mid_last/rms_0", _sleep_extract("chunk_15s", "valid_mean_mid_last", "rms_0")),
-        ("confirmation", "chb_mit", "valid_mean_mid_last/rms_0", _seizure_extract("chb_mit", "valid_mean_mid_last", "rms_0")),
-        ("confirmation", "siena", "valid_mean_mid_last/rms_0", _seizure_extract("siena", "valid_mean_mid_last", "rms_0")),
+        ("confirmation_pilot", "chb_mit", "valid_mean_mid_last/rms_0", _seizure_extract("chb_mit", "valid_mean_mid_last", "rms_0")),
+        ("confirmation_pilot", "siena", "valid_mean_mid_last/rms_0", _seizure_extract("siena", "valid_mean_mid_last", "rms_0")),
     ]
     out: List[Dict[str, Any]] = []
     for mk in shared_mks:
@@ -368,7 +373,8 @@ def render_markdown(summary: Dict[str, Any]) -> str:
         "> **Governance & Provenance Banner**",
         "> - `overlap_status = unresolved` (see `evaluation/v0_2_29m/OVERLAP_AUDIT_29M_V0_2.md`; **never** claim `OOD-Unseen`).",
         "> - **Development benchmarks**: `BNCI2014_001`, `EEGMMIDB` (used repeatedly in design diagnostics).",
-        "> - **Confirmation benchmarks**: `Sleep-EDF-20`, `CHB-MIT`, `Siena` (reserved for transfer confirmation).",
+        "> - **Confirmation benchmark**: `Sleep-EDF-20` (`confirmation`).",
+        "> - **Confirmation pilots**: 3-patient `CHB-MIT` (`chb01,02,03`) and 3-patient `Siena` (`PN00,05,09`) are tagged `confirmation_pilot`; remaining patients are reserved for true independent confirmation.",
         "> - **Strict separation**: Native (`gamma=1.0`) tables NEVER mix with post-hoc counterfactual `W_gamma < 1.0` interventions.",
         "",
     ]
@@ -397,7 +403,7 @@ def render_markdown(summary: Dict[str, Any]) -> str:
 
     for heading, key in (
         ("## 2. Development Benchmarks (`BNCI2014_001`, `EEGMMIDB`) — Native Only", "development_native"),
-        ("## 3. Confirmation Benchmarks (`Sleep-EDF-20`, `CHB-MIT`, `Siena`) — Native Only", "confirmation_native"),
+        ("## 3. Confirmation (`Sleep-EDF-20`) & Confirmation Pilots (3-pat `CHB-MIT`, `Siena`) — Native Only", "confirmation_native"),
     ):
         lines += [
             heading,
