@@ -34,6 +34,11 @@ from scripts.v0_2_29m.eval_w2_adjacent_and_w4 import (
     compute_w2_interval_audit,
     compute_w4_singular_activation,
 )
+from scripts.v0_2_29m.eval_w5_sv_functional_matching import (
+    analyze_w5a_morphology,
+    compute_w5b_cross_matching,
+    compute_w5c_per_band_activation,
+)
 
 
 class TestSeizureApDiagnostics(unittest.TestCase):
@@ -202,6 +207,100 @@ class TestW2AdjacentAndW4(unittest.TestCase):
         self.assertAlmostEqual(rb["E_edge_act"], 0.0, places=8)
         self.assertGreater(rb["E_edge_weight"], 0.99)
         self.assertAlmostEqual(rb["top5_activation_energy_share"], 1.0, places=8)
+
+
+class TestW5SingularFunctionalMatching(unittest.TestCase):
+    def test_w5a_morphology_identities(self) -> None:
+        p = 128
+        v1 = np.zeros(p, dtype=np.float64)
+        v1[:16] = 1.0 / np.sqrt(16.0)
+        v2 = v1[::-1].copy()
+        v3 = np.ones(p, dtype=np.float64) / np.sqrt(float(p))
+        t_norm = np.linspace(-1.0, 1.0, p, dtype=np.float64)
+        v4 = t_norm / np.linalg.norm(t_norm)
+        # Orthonormalize v1..v4 (v3/v4 aren't strictly orthogonal to v1/v2, so put on distinct scales
+        # only after Gram-Schmidt; better yet, verify exact orthogonality on crafted basis!).
+        v_const_int = np.zeros(p, dtype=np.float64)
+        v_const_int[16:-16] = 1.0 / np.sqrt(float(p - 32))
+        # Use exact Gram-Schmidt on [v3, v4] first so v3=const, v4=linear exactly, and separate
+        # test verifies v1/v2 left/right edge mirror!
+        u_edge = np.zeros((2, p), dtype=np.float64)
+        u_edge[0] = v1
+        u_edge[1] = v2
+        w_edge = np.diag([10.0, 8.0]) @ u_edge
+        patches = np.random.default_rng(7).normal(size=(4, 2, 2, p)).astype(np.float32)
+        valid = np.ones((4, 2, 2), dtype=bool)
+        re = analyze_w5a_morphology(w_edge, patches, valid, patches, valid, top_k=2, fs=256.0, edge_n=16)
+        sv1, sv2 = re["vectors"][0], re["vectors"][1]
+        self.assertAlmostEqual(sv1["left_edge_energy"], 1.0, places=8)
+        self.assertAlmostEqual(sv1["lr_edge_asymmetry"], 1.0, places=8)
+        self.assertAlmostEqual(sv2["right_edge_energy"], 1.0, places=8)
+        self.assertAlmostEqual(sv2["lr_edge_asymmetry"], -1.0, places=8)
+        self.assertAlmostEqual(re["sv1_sv2_pair_check"]["mirror_abs_cos"], 1.0, places=8)
+        self.assertTrue(re["sv1_sv2_pair_check"]["opposing_edge_sides"])
+
+        w_poly = np.diag([10.0, 8.0]) @ np.stack([v3, v4], axis=0)
+        rp = analyze_w5a_morphology(w_poly, patches, valid, patches, valid, top_k=2, fs=256.0, edge_n=16)
+        p_const, p_lin = rp["vectors"][0], rp["vectors"][1]
+        self.assertAlmostEqual(p_const["poly_const_r2"], 1.0, places=8)
+        self.assertAlmostEqual(p_const["even_energy"], 1.0, places=8)
+        self.assertAlmostEqual(p_const["diff1_operator_energy"], 0.0, places=8)
+        self.assertAlmostEqual(p_lin["poly_linear_r2"], 1.0, places=8)
+        self.assertAlmostEqual(p_lin["odd_energy"], 1.0, places=8)
+        for v in re["vectors"] + rp["vectors"]:
+            self.assertAlmostEqual(float(np.sum(v["power_spectrum_onesided"])), 1.0, places=8)
+            self.assertAlmostEqual(v["even_energy"] + v["odd_energy"], 1.0, places=8)
+
+    def test_w5b_degenerate_subspace_rotation_invariance(self) -> None:
+        rng = np.random.default_rng(42)
+        q, _ = np.linalg.qr(rng.normal(size=(128, 6)))
+        va = q.T  # (6, 128)
+        sa = np.array([10.01, 10.0, 7.0, 5.0, 3.0, 1.0], dtype=np.float64)
+        w_a = np.diag(sa) @ va
+
+        # Rotate near-degenerate SV1-2 subspace by 45 deg and swap SV5 into SV3 position
+        ang = np.pi / 4.0
+        rot = np.array([[np.cos(ang), -np.sin(ang)], [np.sin(ang), np.cos(ang)]], dtype=np.float64)
+        vb = va.copy()
+        vb[:2] = rot @ va[:2]
+        vb[2] = va[4]
+        vb[4] = va[2]
+        sb = np.array([10.01, 10.0, 7.5, 5.0, 3.0, 1.0], dtype=np.float64)
+        w_b = np.diag(sb) @ vb
+
+        res = compute_w5b_cross_matching(w_a, w_b, top_k=6, clusters=((0, 2), (0, 6)), degen_ratio=1.15)
+        sv12 = res["subspace_fixed"]["SV1_2"]
+        self.assertAlmostEqual(sv12["proj_overlap"], 1.0, places=8)
+        self.assertLess(sv12["max_angle_deg"], 1e-4)
+        self.assertAlmostEqual(res["hungarian_matches"][0]["abs_cos"], np.cos(ang), places=6)
+        self.assertAlmostEqual(res["sv5_a_vs_sv3_b"], 1.0, places=8)
+        self.assertEqual(res["hungarian_matches"][4]["b_k"], 3)
+        self.assertIn([1, 2], res["auto_degenerate_clusters_a"])
+
+    def test_w5c_additive_and_cross_term_identity(self) -> None:
+        rng = np.random.default_rng(55)
+        n, t, c, p = 4, 2, 3, 128
+        base = rng.normal(size=(n, t, c, p))
+        x_b1 = base + 0.3 * rng.normal(size=(n, t, c, p))
+        x_b2 = 0.8 * base + 0.4 * rng.normal(size=(n, t, c, p))
+        x_res = 0.2 * rng.normal(size=(n, t, c, p))
+        x_nat = x_b1 + x_b2 + x_res
+        band_data = {
+            "native": x_nat,
+            "b1": x_b1,
+            "b2": x_b2,
+            "residual": x_res,
+            "eog_regressed_shared_scale": 0.5 * x_nat,
+            "eog_regressed_self_scale": x_nat,
+            "valid": np.ones((n, t, c), dtype=bool),
+        }
+        w = rng.normal(0.0, 0.1, size=(16, p))
+        res = compute_w5c_per_band_activation(w, band_data, decomp_keys=("b1", "b2", "residual"), top_k=4)
+        for v in res["vectors"]:
+            self.assertAlmostEqual(v["diag_sum_share"] + v["cross_term_share"], 1.0, places=8)
+            self.assertGreater(abs(v["cross_term_share"]), 0.05)
+            self.assertAlmostEqual(v["eog_shared_retention"], 0.25, places=8)
+            self.assertAlmostEqual(v["eog_self_ratio"], 1.0, places=8)
 
 
 if __name__ == "__main__":
