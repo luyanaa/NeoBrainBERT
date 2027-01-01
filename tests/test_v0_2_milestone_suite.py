@@ -20,11 +20,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from neobert.eeg.eval_suite.schema import EvalEpochDataset, subject_grouped_kfold_splits
 from neobert.eeg.model import EEGModelConfig, EEGNeoBERT
 from scripts.ablation_5m.eval_covariance_depth_decomp import _extract_d0b_raw_patch_grams
+from scripts.run_alignment_v2_29m import _probe_linear_oof
 from scripts.v0_2_29m.compare_v0_2_arms import build_comparison, render_markdown
 from scripts.v0_2_29m.eval_v0_2_milestone_suite import (
     _load_step0_proj_weight,
+    _probe_linear_oof_ncg,
     apply_spectral_gamma,
     compute_w123_module,
     extract_gram_depth_profile,
@@ -242,6 +245,72 @@ class TestCompareV02Arms(unittest.TestCase):
             self.assertIn("overlap_status = unresolved", md)
             self.assertIn("Counterfactual Only", md)
             self.assertIn("Guard − Safe", md)
+
+
+class TestNewtonCGParity(unittest.TestCase):
+    def test_probe_linear_oof_ncg_matches_sklearn(self) -> None:
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.preprocessing import StandardScaler
+        from scripts.ablation_5m.eval_bnci_eog_and_fewshot import _fit_newton_cg_mps
+
+        rng = np.random.default_rng(7)
+        n_subj = 6
+        n_per_subj = 40
+        n_cls = 5
+        d_feat = 16
+        centers = rng.normal(0.0, 1.5, size=(n_cls, d_feat))
+        xs, ys, subjs, recs = [], [], [], []
+        for s in range(n_subj):
+            y_s = np.tile(np.arange(n_cls, dtype=np.int64), n_per_subj // n_cls)
+            x_s = centers[y_s] + rng.normal(0.0, 1.0, size=(n_per_subj, d_feat))
+            xs.append(x_s)
+            ys.append(y_s)
+            subjs.extend([f"SC4{s:02d}"] * n_per_subj)
+            recs.extend([f"SC4{s:02d}1"] * n_per_subj)
+        feats = np.concatenate(xs, axis=0).astype(np.float32)
+        labels = np.concatenate(ys, axis=0)
+        ds = EvalEpochDataset(
+            signals_uv=np.zeros((len(labels), 2, 16), dtype=np.float32),
+            channel_names=["EEG Fpz-Cz", "EEG Pz-Oz"],
+            sfreq=100.0,
+            reference_type="bipolar",
+            labels=labels,
+            subject_ids=subjs,
+            recording_ids=recs,
+            starts_sec=np.arange(len(labels), dtype=np.float64),
+            ends_sec=np.arange(len(labels), dtype=np.float64) + 1.0,
+            task_type="classification",
+            num_classes=n_cls,
+            dataset_id="sleep_edf_synth",
+            overlap_status="unresolved",
+            split_protocol="subject_grouped_3fold",
+            metadata={},
+        )
+        splits = subject_grouped_kfold_splits(subjs, n_folds=3, seed=42, val_frac=0.0)
+
+        # Fixed C=0.1 exact probability parity check
+        for sp in splits:
+            sc = StandardScaler().fit(feats[sp.train_idx])
+            clf = LogisticRegression(penalty="l2", C=0.1, solver="lbfgs", max_iter=5000, tol=1e-8)
+            clf.fit(sc.transform(feats[sp.train_idx]), labels[sp.train_idx])
+            p_sk = clf.predict_proba(sc.transform(feats[sp.test_idx]))
+            _pr, _lg, p_ncg = _fit_newton_cg_mps(
+                feats[sp.train_idx], labels[sp.train_idx], feats[sp.test_idx], (0.1,),
+                torch.device("cpu"), sample_weight=None, max_newton=15, max_cg=16, newton_tol=1e-4, n_cls_force=n_cls,
+            )
+            self.assertLess(float(np.max(np.abs(p_sk - p_ncg[0]))), 5e-3)
+
+        # End-to-end OOF comparison (single-C grid ensures identical C selection)
+        r_sk = _probe_linear_oof(feats, ds, splits, seed=42, c_grid=(0.1,), inner_folds=3, max_iter=5000)
+        r_ncg = _probe_linear_oof_ncg(feats, ds, splits, torch.device("cpu"), c_grid=(0.1,), inner_folds=3)
+        self.assertEqual(r_ncg["solver"], "newton_cg_torch")
+        self.assertLess(
+            abs(r_sk["metrics"]["balanced_accuracy"] - r_ncg["metrics"]["balanced_accuracy"]),
+            1e-3,
+        )
+        # Verify inner-CV multi-C selection executes cleanly
+        r_cv = _probe_linear_oof_ncg(feats, ds, splits, torch.device("cpu"), c_grid=(0.01, 0.1, 1.0), inner_folds=3)
+        self.assertEqual(len(r_cv["best_cs"]), len(splits))
 
 
 if __name__ == "__main__":

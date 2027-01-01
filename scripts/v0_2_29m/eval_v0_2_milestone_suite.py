@@ -49,6 +49,8 @@ if str(REPO_ROOT) not in sys.path:
 import numpy as np
 import torch
 from safetensors.torch import load_file
+from sklearn.metrics import balanced_accuracy_score
+from sklearn.model_selection import GroupKFold
 from torch.nn import functional as F
 
 from neobert.eeg.benchmark import make_random_init_reference
@@ -73,6 +75,7 @@ from scripts.ablation_5m.eval_bnci2014_001_matrix import (
     _build_bnci_track_inputs,
     _load_bnci_sessions,
 )
+from scripts.ablation_5m.eval_bnci_eog_and_fewshot import _fit_newton_cg_mps
 from scripts.ablation_5m.eval_covariance_depth_decomp import (
     _extract_d0b_raw_patch_grams,
     _gram_effective_rank,
@@ -643,6 +646,81 @@ def _extract_sleep_or_seizure(
     )
 
 
+def _probe_linear_oof_ncg(
+    feats: np.ndarray,
+    ds: EvalEpochDataset,
+    splits: Sequence[Any],
+    dev: torch.device,
+    *,
+    c_grid: Sequence[float] = (0.01, 0.1, 1.0),
+    inner_folds: int = 3,
+    max_newton: int = 15,
+    max_cg: int = 16,
+    newton_tol: float = 1e-4,
+) -> Dict[str, Any]:
+    """Exact unweighted L2 multinomial logistic probe via batched Newton-CG on torch/MPS."""
+    x_all = np.asarray(feats, dtype=np.float32)
+    y_all = np.asarray(ds.labels, dtype=np.int64)
+    subjs = np.asarray(ds.subject_ids)
+    n = int(len(ds))
+    n_cls = int(ds.num_classes)
+    grid = [float(c) for c in c_grid]
+    oof = np.zeros((n, n_cls), dtype=np.float64)
+    cov = np.zeros(n, dtype=bool)
+    best_cs: List[float] = []
+
+    for sp in splits:
+        tr = sp.train_idx
+        te = sp.test_idx
+        x_tr, y_tr, s_tr = x_all[tr], y_all[tr], subjs[tr]
+        best_c = grid[0]
+        uniq_s = np.unique(s_tr)
+        if len(grid) > 1 and uniq_s.size >= 2:
+            n_sp = min(int(inner_folds), int(uniq_s.size))
+            scores: Dict[float, List[float]] = {c: [] for c in grid}
+            for ti, vi in GroupKFold(n_splits=n_sp).split(x_tr, y_tr, s_tr):
+                if np.unique(y_tr[ti]).size < n_cls:
+                    continue
+                preds_m, _lg, _pr = _fit_newton_cg_mps(
+                    x_tr[ti], y_tr[ti], x_tr[vi], grid, dev,
+                    sample_weight=None,
+                    max_newton=max_newton,
+                    max_cg=max_cg,
+                    newton_tol=newton_tol,
+                    n_cls_force=n_cls,
+                )
+                svi = s_tr[vi]
+                yvi = y_tr[vi]
+                u_svi = np.unique(svi)
+                for m_idx, c_val in enumerate(grid):
+                    pm = preds_m[m_idx]
+                    scores[c_val].append(
+                        float(np.mean([balanced_accuracy_score(yvi[svi == g], pm[svi == g]) for g in u_svi]))
+                    )
+            best_sc = -float("inf")
+            for c_val in grid:
+                ms = float(np.mean(scores[c_val])) if scores[c_val] else -float("inf")
+                if ms > best_sc + 1e-12:
+                    best_sc = ms
+                    best_c = c_val
+        _preds_te, _lg_te, probs_te = _fit_newton_cg_mps(
+            x_tr, y_tr, x_all[te], (best_c,), dev,
+            sample_weight=None,
+            max_newton=max_newton,
+            max_cg=max_cg,
+            newton_tol=newton_tol,
+            n_cls_force=n_cls,
+        )
+        oof[te] = probs_te[0]
+        cov[te] = True
+        best_cs.append(best_c)
+
+    scored = _score_oof(ds, oof, cov)
+    scored["best_cs"] = best_cs
+    scored["solver"] = "newton_cg_torch"
+    return scored
+
+
 def run_sleep_edf_eval(
     model: torch.nn.Module,
     sleep_cache: Dict[str, Any],
@@ -672,8 +750,8 @@ def run_sleep_edf_eval(
                 f = ext["readouts"][rname]
                 if use_rms:
                     f = np.concatenate([f, ext["rms"]], axis=-1)
-                sc = _probe_linear_oof(
-                    f, ds, splits, seed=42, c_grid=sleep_c_grid, inner_folds=3, max_iter=500
+                sc = _probe_linear_oof_ncg(
+                    f, ds, splits, dev, c_grid=sleep_c_grid, inner_folds=3
                 )
                 r_entry[f"rms_{int(use_rms)}"] = _strip_subj_map(sc)
             wm_out[rname] = r_entry
