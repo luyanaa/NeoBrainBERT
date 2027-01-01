@@ -65,7 +65,7 @@ def _write_json_atomic(path: Path, payload: dict) -> None:
 def _query_gpu_mib() -> List[int]:
     try:
         out = subprocess.check_output(
-            ["mthreads-gmi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            ["mthreads-gmi", "--query-gpu=memory.used", "--format=csv,noheader"],
             stderr=subprocess.DEVNULL,
             text=True,
             timeout=10,
@@ -699,6 +699,7 @@ def main() -> int:
                 "projected_32x_gb": round(single_gb * 32.0, 2),
                 "free_gb": _query_free_gb(args.logs_root),
             }
+        _write_json_atomic(args.logs_root / "pilot_29m_v0_2_report.json", report)
 
     if "P1B" in only:
         _record_simple(

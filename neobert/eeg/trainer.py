@@ -1712,7 +1712,17 @@ class EEGTrainer:
                         finite = self.accelerator.reduce(
                             finite.long(), reduction="sum"
                         ) == self.accelerator.num_processes
+                    capture_upd = False
+                    pre_snap = None
                     if bool(finite):
+                        # Under Accelerate + DeepSpeed ZeRO-2, DeepSpeedOptimizerWrapper.step()
+                        # is a no-op and the actual optimizer update executes inside
+                        # accelerator.backward() on sync_gradients=True. Capture pre_snap here.
+                        capture_upd = bool(self.accelerator.sync_gradients) and self._should_capture_update_norm(
+                            self.global_step + 1
+                        )
+                        if capture_upd:
+                            pre_snap = self._snapshot_fp32_by_group()
                         self.accelerator.backward(out["loss"])
                     elif self.verbose and self.accelerator.is_main_process:
                         print(
@@ -1750,6 +1760,7 @@ class EEGTrainer:
                                 > 0.0
                             )
                         if nonfinite:
+                            pre_snap = None
                             step_skipped = True
                             if self.verbose and self.accelerator.is_main_process:
                                 bad_params = [
@@ -1780,8 +1791,6 @@ class EEGTrainer:
                                 self.group_names.get(gidx, f"group_{gidx}"): float(pg["lr"]) * float(pg.get("weight_decay", 0.0))
                                 for gidx, pg in enumerate(self.optimizer.param_groups)
                             }
-                            capture_upd = self._should_capture_update_norm(self.global_step + 1)
-                            pre_snap = self._snapshot_fp32_by_group() if capture_upd else None
                             self.optimizer.step()
                             if grad_norm is None:
                                 get_gn = getattr(self.objective, "get_global_grad_norm", None)

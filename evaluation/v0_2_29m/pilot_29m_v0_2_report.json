@@ -1,0 +1,1400 @@
+{
+  "all_ok": true,
+  "calibration": {
+    "2.0B": {
+      "max_steps": 10000,
+      "overhead_hours": 11.13,
+      "pure_hours": 10.31,
+      "target_tokens": 2000000000,
+      "warmup_steps": 900
+    },
+    "2.2B": {
+      "max_steps": 11000,
+      "overhead_hours": 12.25,
+      "pure_hours": 11.34,
+      "target_tokens": 2200000000,
+      "warmup_steps": 990
+    },
+    "2.4B": {
+      "max_steps": 12000,
+      "overhead_hours": 13.36,
+      "pure_hours": 12.37,
+      "target_tokens": 2400000000,
+      "warmup_steps": 1080
+    },
+    "2.6B": {
+      "max_steps": 13000,
+      "overhead_hours": 14.47,
+      "pure_hours": 13.4,
+      "target_tokens": 2600000000,
+      "warmup_steps": 1170
+    }
+  },
+  "finished_utc": "2027-01-01T03:34:52.016276+00:00",
+  "l2_disk_budget": {
+    "free_gb": 395.99,
+    "projected_32x_gb": 19.79,
+    "single_l2_bytes": 663943417,
+    "single_l2_gb": 0.618,
+    "single_l2_mib": 633.19
+  },
+  "p4_variant": "safe",
+  "pilots": {
+    "P1_v01_reg": {
+      "acceptance_checks": {
+        "branch_lr_schedule_ok": true,
+        "diagnostics_finite": true,
+        "has_log_rows": true,
+        "l1_final_valid": true,
+        "l1_step_exact": true,
+        "l1_valid_tokens_positive": true,
+        "l2_skips_zero": true,
+        "l2_step_exact": true,
+        "l2_valid": true,
+        "no_anomaly_lines": true,
+        "no_nonfinite_log_lines": true,
+        "parsed_skips_zero": true,
+        "rc_zero": true
+      },
+      "anomaly_lines": [],
+      "desc": "v0.1 regression (scales=1.0, orig mask)",
+      "exit_code": 0,
+      "global_valid_tok_per_step": 200000.1,
+      "l1_error": null,
+      "l2_bytes": 663943417,
+      "l2_error": null,
+      "last_diagnostics": {
+        "cap_energy_spatial": 0.4491967558860779,
+        "cap_energy_temporal": 0.7488909363746643,
+        "cap_exc_last": 0.2593703866004944,
+        "cap_exc_spatial": 0.3157379627227783,
+        "cap_exc_temporal": 0.28797996044158936,
+        "cap_exc_temporal_relative": 0.2476750910282135,
+        "cap_transmission": 0.35716933012008667,
+        "channel_wise_variance": 0.4645184576511383,
+        "mean_pairwise_cosine": 0.2082049399614334,
+        "online_target_cos": 0.4313561022281647,
+        "repr_eff_rank": 109.98666381835938,
+        "repr_std_mean": 0.8755573034286499,
+        "repr_std_min": 0.4973476529121399,
+        "sadl_active_fraction": 0.0,
+        "sadl_calibrated_demand": 0.0,
+        "sadl_demand": 0.0,
+        "sadl_raw_demand": 0.0,
+        "sadl_supply": 0.0,
+        "stem_beta_share": 0.1311120241880417,
+        "stem_conv_rms": 0.25370004773139954,
+        "stem_dc_gate": 1.0,
+        "stem_dc_share": 0.01413778681308031,
+        "stem_e_iso": 0.5647274255752563,
+        "stem_edge_share": 0.25458285212516785,
+        "stem_linear_rms": 0.3541986346244812,
+        "stem_mu_share": 0.05901090055704117,
+        "stem_pr": 97.04931640625,
+        "stem_spectral_rms": 0.1550786793231964,
+        "stem_top1_energy": 0.020551109686493874,
+        "student_feature_norm": 21.256860733032227,
+        "teacher_feature_norm": 21.17066764831543,
+        "teacher_std_mean": 0.6931285262107849,
+        "teacher_std_min": 0.4126186966896057,
+        "temporal_centered_std": 0.8506258130073547,
+        "temporal_variance": 0.7813823223114014
+      },
+      "lr": 0.0003,
+      "lr_check": {
+        "checked_steps": [
+          1,
+          10,
+          20,
+          40,
+          50,
+          60,
+          80,
+          100
+        ],
+        "mismatches": [],
+        "ok": true
+      },
+      "max_gn": 0.171,
+      "nonfinite_log_lines": [],
+      "peak_vram_max_mib": null,
+      "sec_per_step": 3.711,
+      "status": "ok",
+      "steps": 100,
+      "telemetry_snapshots": [
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.2416275441646576,
+            "stem_linear_rms": 0.23824761807918549,
+            "stem_spectral_rms": 0.16176289319992065
+          },
+          "jepa_loss_guard": 0.0,
+          "jepa_loss_long": 0.0,
+          "jepa_loss_orig": 0.0,
+          "lr_by_group": {
+            "encoder_decay": 3e-08,
+            "no_decay": 3e-08
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 12139,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": false,
+            "guard_min_context_dist_mean": 0.0,
+            "guard_min_context_dist_min": 0.0,
+            "mode_sample_frac": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "mode_target_frac": [
+              1.0,
+              0.0,
+              0.0
+            ]
+          },
+          "step": 1,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "no_decay": 0.0
+          }
+        },
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.2209024578332901,
+            "stem_linear_rms": 0.22030742466449738,
+            "stem_spectral_rms": 0.16326306760311127
+          },
+          "jepa_loss_guard": 0.0,
+          "jepa_loss_long": 0.0,
+          "jepa_loss_orig": 0.0,
+          "lr_by_group": {
+            "encoder_decay": 0.0001350165,
+            "no_decay": 0.0001350165
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 11221,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": false,
+            "guard_min_context_dist_mean": 0.0,
+            "guard_min_context_dist_min": 0.0,
+            "mode_sample_frac": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "mode_target_frac": [
+              1.0,
+              0.0,
+              0.0
+            ]
+          },
+          "step": 10,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "no_decay": 0.0
+          }
+        },
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.27974700927734375,
+            "stem_linear_rms": 0.29224684834480286,
+            "stem_spectral_rms": 0.16504217684268951
+          },
+          "jepa_loss_guard": 0.0,
+          "jepa_loss_long": 0.0,
+          "jepa_loss_orig": 0.0,
+          "lr_by_group": {
+            "encoder_decay": 0.0002850015,
+            "no_decay": 0.0002850015
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 7279,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": false,
+            "guard_min_context_dist_mean": 0.0,
+            "guard_min_context_dist_min": 0.0,
+            "mode_sample_frac": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "mode_target_frac": [
+              1.0,
+              0.0,
+              0.0
+            ]
+          },
+          "step": 20,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "no_decay": 0.0
+          }
+        },
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.22832417488098145,
+            "stem_linear_rms": 0.313459187746048,
+            "stem_spectral_rms": 0.15729789435863495
+          },
+          "jepa_loss_guard": 0.0,
+          "jepa_loss_long": 0.0,
+          "jepa_loss_orig": 0.0,
+          "lr_by_group": {
+            "encoder_decay": 0.00026413353877381804,
+            "no_decay": 0.00026413353877381804
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 11200,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": false,
+            "guard_min_context_dist_mean": 0.0,
+            "guard_min_context_dist_min": 0.0,
+            "mode_sample_frac": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "mode_target_frac": [
+              1.0,
+              0.0,
+              0.0
+            ]
+          },
+          "step": 40,
+          "update_rel_norm_by_group": {}
+        },
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.25511297583580017,
+            "stem_linear_rms": 0.35200849175453186,
+            "stem_spectral_rms": 0.1555589735507965
+          },
+          "jepa_loss_guard": 0.0,
+          "jepa_loss_long": 0.0,
+          "jepa_loss_orig": 0.0,
+          "lr_by_group": {
+            "encoder_decay": 0.0002215190645675532,
+            "no_decay": 0.0002215190645675532
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 7501,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": false,
+            "guard_min_context_dist_mean": 0.0,
+            "guard_min_context_dist_min": 0.0,
+            "mode_sample_frac": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "mode_target_frac": [
+              1.0,
+              0.0,
+              0.0
+            ]
+          },
+          "step": 50,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "no_decay": 0.0
+          }
+        },
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.25252076983451843,
+            "stem_linear_rms": 0.3396816551685333,
+            "stem_spectral_rms": 0.15509888529777527
+          },
+          "jepa_loss_guard": 0.0,
+          "jepa_loss_long": 0.0,
+          "jepa_loss_orig": 0.0,
+          "lr_by_group": {
+            "encoder_decay": 3.0104080107502407e-05,
+            "no_decay": 3.0104080107502407e-05
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 10629,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": false,
+            "guard_min_context_dist_mean": 0.0,
+            "guard_min_context_dist_min": 0.0,
+            "mode_sample_frac": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "mode_target_frac": [
+              1.0,
+              0.0,
+              0.0
+            ]
+          },
+          "step": 100,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "no_decay": 0.0
+          }
+        }
+      ],
+      "total_skips": 0,
+      "valid_tokens": 20000010,
+      "wall_seconds": 371.06,
+      "warmup": 20
+    },
+    "P1b_lr5e4_unscaled": {
+      "acceptance_checks": {
+        "branch_lr_schedule_ok": true,
+        "diagnostics_finite": true,
+        "has_log_rows": true,
+        "l1_final_valid": true,
+        "l1_step_exact": true,
+        "l1_valid_tokens_positive": true,
+        "l2_skips_zero": true,
+        "l2_step_exact": true,
+        "l2_valid": true,
+        "no_anomaly_lines": true,
+        "no_nonfinite_log_lines": true,
+        "parsed_skips_zero": true,
+        "rc_zero": true
+      },
+      "anomaly_lines": [],
+      "desc": "LR-matched control (5e-4, scales=1.0, orig mask)",
+      "exit_code": 0,
+      "global_valid_tok_per_step": 198075.75,
+      "l1_error": null,
+      "l2_bytes": 663943720,
+      "l2_error": null,
+      "last_diagnostics": {
+        "cap_energy_spatial": 0.4780121445655823,
+        "cap_energy_temporal": 0.8088781833648682,
+        "cap_exc_last": 0.2998097538948059,
+        "cap_exc_spatial": 0.3424898684024811,
+        "cap_exc_temporal": 0.31855952739715576,
+        "cap_exc_temporal_relative": 0.28571420907974243,
+        "cap_transmission": 0.3855416774749756,
+        "channel_wise_variance": 0.5057249069213867,
+        "mean_pairwise_cosine": 0.13794788718223572,
+        "online_target_cos": 0.4041866064071655,
+        "repr_eff_rank": 118.0375747680664,
+        "repr_std_mean": 0.9289078712463379,
+        "repr_std_min": 0.5939773917198181,
+        "sadl_active_fraction": 0.0,
+        "sadl_calibrated_demand": 0.0,
+        "sadl_demand": 0.0,
+        "sadl_raw_demand": 0.0,
+        "sadl_supply": 0.0,
+        "stem_beta_share": 0.13804766535758972,
+        "stem_conv_rms": 0.2412598580121994,
+        "stem_dc_gate": 1.0,
+        "stem_dc_share": 0.014830857515335083,
+        "stem_e_iso": 0.6137781143188477,
+        "stem_edge_share": 0.2740612328052521,
+        "stem_linear_rms": 0.30153849720954895,
+        "stem_mu_share": 0.0663006529211998,
+        "stem_pr": 92.974365234375,
+        "stem_spectral_rms": 0.1777573823928833,
+        "stem_top1_energy": 0.028277959674596786,
+        "student_feature_norm": 21.568553924560547,
+        "teacher_feature_norm": 21.211570739746094,
+        "teacher_std_mean": 0.7620518207550049,
+        "teacher_std_min": 0.4539586305618286,
+        "temporal_centered_std": 0.9004950523376465,
+        "temporal_variance": 0.8689019680023193
+      },
+      "lr": 0.0005,
+      "lr_check": {
+        "checked_steps": [
+          1,
+          20,
+          40,
+          60,
+          80,
+          100,
+          120,
+          140,
+          160,
+          180,
+          200
+        ],
+        "mismatches": [],
+        "ok": true
+      },
+      "max_gn": 0.173,
+      "nonfinite_log_lines": [],
+      "peak_vram_max_mib": null,
+      "sec_per_step": 3.247,
+      "status": "ok",
+      "steps": 200,
+      "telemetry_snapshots": [
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.2416275441646576,
+            "stem_linear_rms": 0.23824761807918549,
+            "stem_spectral_rms": 0.16176289319992065
+          },
+          "jepa_loss_guard": 0.0,
+          "jepa_loss_long": 0.0,
+          "jepa_loss_orig": 0.0,
+          "lr_by_group": {
+            "encoder_decay": 5.0000000000000004e-08,
+            "no_decay": 5.0000000000000004e-08
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 12139,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": false,
+            "guard_min_context_dist_mean": 0.0,
+            "guard_min_context_dist_min": 0.0,
+            "mode_sample_frac": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "mode_target_frac": [
+              1.0,
+              0.0,
+              0.0
+            ]
+          },
+          "step": 1,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "no_decay": 0.0
+          }
+        },
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.2764742076396942,
+            "stem_linear_rms": 0.2856762111186981,
+            "stem_spectral_rms": 0.16453014314174652
+          },
+          "jepa_loss_guard": 0.0,
+          "jepa_loss_long": 0.0,
+          "jepa_loss_orig": 0.0,
+          "lr_by_group": {
+            "encoder_decay": 0.00023752625,
+            "no_decay": 0.00023752625
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 7279,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": false,
+            "guard_min_context_dist_mean": 0.0,
+            "guard_min_context_dist_min": 0.0,
+            "mode_sample_frac": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "mode_target_frac": [
+              1.0,
+              0.0,
+              0.0
+            ]
+          },
+          "step": 20,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "no_decay": 0.0
+          }
+        },
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.22314563393592834,
+            "stem_linear_rms": 0.3157646358013153,
+            "stem_spectral_rms": 0.15489736199378967
+          },
+          "jepa_loss_guard": 0.0,
+          "jepa_loss_long": 0.0,
+          "jepa_loss_orig": 0.0,
+          "lr_by_group": {
+            "encoder_decay": 0.00048750125000000013,
+            "no_decay": 0.00048750125000000013
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 11200,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": false,
+            "guard_min_context_dist_mean": 0.0,
+            "guard_min_context_dist_min": 0.0,
+            "mode_sample_frac": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "mode_target_frac": [
+              1.0,
+              0.0,
+              0.0
+            ]
+          },
+          "step": 40,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "no_decay": 0.0
+          }
+        },
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.2562562823295593,
+            "stem_linear_rms": 0.316463828086853,
+            "stem_spectral_rms": 0.1662023365497589
+          },
+          "jepa_loss_guard": 0.0,
+          "jepa_loss_long": 0.0,
+          "jepa_loss_orig": 0.0,
+          "lr_by_group": {
+            "encoder_decay": 0.0003651684874482062,
+            "no_decay": 0.0003651684874482062
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 10629,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": false,
+            "guard_min_context_dist_mean": 0.0,
+            "guard_min_context_dist_min": 0.0,
+            "mode_sample_frac": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "mode_target_frac": [
+              1.0,
+              0.0,
+              0.0
+            ]
+          },
+          "step": 100,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "no_decay": 0.0
+          }
+        },
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.23900282382965088,
+            "stem_linear_rms": 0.2786976099014282,
+            "stem_spectral_rms": 0.17856170237064362
+          },
+          "jepa_loss_guard": 0.0,
+          "jepa_loss_long": 0.0,
+          "jepa_loss_orig": 0.0,
+          "lr_by_group": {
+            "encoder_decay": 5.0043370891535415e-05,
+            "no_decay": 5.0043370891535415e-05
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 11439,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": false,
+            "guard_min_context_dist_mean": 0.0,
+            "guard_min_context_dist_min": 0.0,
+            "mode_sample_frac": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "mode_target_frac": [
+              1.0,
+              0.0,
+              0.0
+            ]
+          },
+          "step": 200,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "no_decay": 0.0
+          }
+        }
+      ],
+      "total_skips": 0,
+      "valid_tokens": 39615150,
+      "wall_seconds": 649.38,
+      "warmup": 40
+    },
+    "P2_peak_lr": {
+      "acceptance_checks": {
+        "branch_lr_schedule_ok": true,
+        "diagnostics_finite": true,
+        "has_log_rows": true,
+        "l1_final_valid": true,
+        "l1_step_exact": true,
+        "l1_valid_tokens_positive": true,
+        "l2_skips_zero": true,
+        "l2_step_exact": true,
+        "l2_valid": true,
+        "no_anomaly_lines": true,
+        "no_nonfinite_log_lines": true,
+        "parsed_skips_zero": true,
+        "rc_zero": true
+      },
+      "anomaly_lines": [],
+      "desc": "branch LR (5e-4, 0.25/1.0/0.5, orig mask)",
+      "exit_code": 0,
+      "global_valid_tok_per_step": 198075.75,
+      "l1_error": null,
+      "l2_bytes": 663968600,
+      "l2_error": null,
+      "last_diagnostics": {
+        "cap_energy_spatial": 0.47773703932762146,
+        "cap_energy_temporal": 0.807689905166626,
+        "cap_exc_last": 0.31470149755477905,
+        "cap_exc_spatial": 0.361961305141449,
+        "cap_exc_temporal": 0.33526134490966797,
+        "cap_exc_temporal_relative": 0.3001578152179718,
+        "cap_transmission": 0.39819806814193726,
+        "channel_wise_variance": 0.5059238076210022,
+        "mean_pairwise_cosine": 0.13949696719646454,
+        "online_target_cos": 0.4242841303348541,
+        "repr_eff_rank": 122.36264038085938,
+        "repr_std_mean": 0.930072546005249,
+        "repr_std_min": 0.5907542705535889,
+        "sadl_active_fraction": 0.0,
+        "sadl_calibrated_demand": 0.0,
+        "sadl_demand": 0.0,
+        "sadl_raw_demand": 0.0,
+        "sadl_supply": 0.0,
+        "stem_beta_share": 0.13026829063892365,
+        "stem_conv_rms": 0.22286254167556763,
+        "stem_dc_gate": 1.0,
+        "stem_dc_share": 0.009631172753870487,
+        "stem_e_iso": 0.5483499765396118,
+        "stem_edge_share": 0.25553497672080994,
+        "stem_linear_rms": 0.2591109573841095,
+        "stem_mu_share": 0.05158962681889534,
+        "stem_pr": 98.40948486328125,
+        "stem_spectral_rms": 0.16219472885131836,
+        "stem_top1_energy": 0.018603187054395676,
+        "student_feature_norm": 21.579504013061523,
+        "teacher_feature_norm": 21.212066650390625,
+        "teacher_std_mean": 0.7609394788742065,
+        "teacher_std_min": 0.4551379382610321,
+        "temporal_centered_std": 0.9017910361289978,
+        "temporal_variance": 0.8685017228126526
+      },
+      "lr": 0.0005,
+      "lr_check": {
+        "checked_steps": [
+          1,
+          20,
+          40,
+          60,
+          80,
+          100,
+          120,
+          140,
+          160,
+          180,
+          200
+        ],
+        "mismatches": [],
+        "ok": true
+      },
+      "max_gn": 0.173,
+      "nonfinite_log_lines": [],
+      "peak_vram_max_mib": null,
+      "sec_per_step": 3.259,
+      "status": "ok",
+      "steps": 200,
+      "telemetry_snapshots": [
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.2416275441646576,
+            "stem_linear_rms": 0.23824761807918549,
+            "stem_spectral_rms": 0.16176289319992065
+          },
+          "jepa_loss_guard": 0.0,
+          "jepa_loss_long": 0.0,
+          "jepa_loss_orig": 0.0,
+          "lr_by_group": {
+            "encoder_decay": 5.0000000000000004e-08,
+            "head_decay": 5.0000000000000004e-08,
+            "no_decay": 5.0000000000000004e-08,
+            "stem_conv_decay": 5.0000000000000004e-08,
+            "stem_linear_decay": 1.2500000000000001e-08,
+            "stem_spectral_decay": 2.5000000000000002e-08
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 12139,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": false,
+            "guard_min_context_dist_mean": 0.0,
+            "guard_min_context_dist_min": 0.0,
+            "mode_sample_frac": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "mode_target_frac": [
+              1.0,
+              0.0,
+              0.0
+            ]
+          },
+          "step": 1,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "head_decay": 0.0,
+            "no_decay": 0.0,
+            "stem_conv_decay": 0.0,
+            "stem_linear_decay": 0.0,
+            "stem_spectral_decay": 0.0
+          }
+        },
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.2765697240829468,
+            "stem_linear_rms": 0.26758167147636414,
+            "stem_spectral_rms": 0.16215182840824127
+          },
+          "jepa_loss_guard": 0.0,
+          "jepa_loss_long": 0.0,
+          "jepa_loss_orig": 0.0,
+          "lr_by_group": {
+            "encoder_decay": 0.00023752625,
+            "head_decay": 0.00023752625,
+            "no_decay": 0.00023752625,
+            "stem_conv_decay": 0.00023752625,
+            "stem_linear_decay": 5.93815625e-05,
+            "stem_spectral_decay": 0.000118763125
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 7279,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": false,
+            "guard_min_context_dist_mean": 0.0,
+            "guard_min_context_dist_min": 0.0,
+            "mode_sample_frac": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "mode_target_frac": [
+              1.0,
+              0.0,
+              0.0
+            ]
+          },
+          "step": 20,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "head_decay": 0.0,
+            "no_decay": 0.0,
+            "stem_conv_decay": 0.0,
+            "stem_linear_decay": 0.0,
+            "stem_spectral_decay": 0.0
+          }
+        },
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.22205685079097748,
+            "stem_linear_rms": 0.24971632659435272,
+            "stem_spectral_rms": 0.15410521626472473
+          },
+          "jepa_loss_guard": 0.0,
+          "jepa_loss_long": 0.0,
+          "jepa_loss_orig": 0.0,
+          "lr_by_group": {
+            "encoder_decay": 0.00048750125000000013,
+            "head_decay": 0.00048750125000000013,
+            "no_decay": 0.00048750125000000013,
+            "stem_conv_decay": 0.00048750125000000013,
+            "stem_linear_decay": 0.00012187531250000003,
+            "stem_spectral_decay": 0.00024375062500000007
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 11200,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": false,
+            "guard_min_context_dist_mean": 0.0,
+            "guard_min_context_dist_min": 0.0,
+            "mode_sample_frac": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "mode_target_frac": [
+              1.0,
+              0.0,
+              0.0
+            ]
+          },
+          "step": 40,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "head_decay": 0.0,
+            "no_decay": 0.0,
+            "stem_conv_decay": 0.0,
+            "stem_linear_decay": 0.0,
+            "stem_spectral_decay": 0.0
+          }
+        },
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.23558665812015533,
+            "stem_linear_rms": 0.27247098088264465,
+            "stem_spectral_rms": 0.15620307624340057
+          },
+          "jepa_loss_guard": 0.0,
+          "jepa_loss_long": 0.0,
+          "jepa_loss_orig": 0.0,
+          "lr_by_group": {
+            "encoder_decay": 0.0003651684874482062,
+            "head_decay": 0.0003651684874482062,
+            "no_decay": 0.0003651684874482062,
+            "stem_conv_decay": 0.0003651684874482062,
+            "stem_linear_decay": 9.129212186205156e-05,
+            "stem_spectral_decay": 0.0001825842437241031
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 10629,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": false,
+            "guard_min_context_dist_mean": 0.0,
+            "guard_min_context_dist_min": 0.0,
+            "mode_sample_frac": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "mode_target_frac": [
+              1.0,
+              0.0,
+              0.0
+            ]
+          },
+          "step": 100,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "head_decay": 0.0,
+            "no_decay": 0.0,
+            "stem_conv_decay": 0.0,
+            "stem_linear_decay": 0.0,
+            "stem_spectral_decay": 0.0
+          }
+        },
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.2200728803873062,
+            "stem_linear_rms": 0.24241958558559418,
+            "stem_spectral_rms": 0.16274866461753845
+          },
+          "jepa_loss_guard": 0.0,
+          "jepa_loss_long": 0.0,
+          "jepa_loss_orig": 0.0,
+          "lr_by_group": {
+            "encoder_decay": 5.0043370891535415e-05,
+            "head_decay": 5.0043370891535415e-05,
+            "no_decay": 5.0043370891535415e-05,
+            "stem_conv_decay": 5.0043370891535415e-05,
+            "stem_linear_decay": 1.2510842722883854e-05,
+            "stem_spectral_decay": 2.5021685445767708e-05
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 11439,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": false,
+            "guard_min_context_dist_mean": 0.0,
+            "guard_min_context_dist_min": 0.0,
+            "mode_sample_frac": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "mode_target_frac": [
+              1.0,
+              0.0,
+              0.0
+            ]
+          },
+          "step": 200,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "head_decay": 0.0,
+            "no_decay": 0.0,
+            "stem_conv_decay": 0.0,
+            "stem_linear_decay": 0.0,
+            "stem_spectral_decay": 0.0
+          }
+        }
+      ],
+      "total_skips": 0,
+      "valid_tokens": 39615150,
+      "wall_seconds": 651.88,
+      "warmup": 40
+    },
+    "P3_guard_mix": {
+      "acceptance_checks": {
+        "branch_lr_schedule_ok": true,
+        "diagnostics_finite": true,
+        "has_log_rows": true,
+        "l1_final_valid": true,
+        "l1_step_exact": true,
+        "l1_valid_tokens_positive": true,
+        "l2_skips_zero": true,
+        "l2_step_exact": true,
+        "l2_valid": true,
+        "no_anomaly_lines": true,
+        "no_nonfinite_log_lines": true,
+        "parsed_skips_zero": true,
+        "rc_zero": true
+      },
+      "anomaly_lines": [],
+      "desc": "branch LR + 70/20/10 guard mask",
+      "exit_code": 0,
+      "global_valid_tok_per_step": 198075.75,
+      "l1_error": null,
+      "l2_bytes": 663968599,
+      "l2_error": null,
+      "last_diagnostics": {
+        "cap_energy_spatial": 0.4614545404911041,
+        "cap_energy_temporal": 0.7917039394378662,
+        "cap_exc_last": 0.30865201354026794,
+        "cap_exc_spatial": 0.3593582510948181,
+        "cap_exc_temporal": 0.33115044236183167,
+        "cap_exc_temporal_relative": 0.2939636707305908,
+        "cap_transmission": 0.3949010968208313,
+        "channel_wise_variance": 0.48859795928001404,
+        "mean_pairwise_cosine": 0.15514208376407623,
+        "online_target_cos": 0.4353595972061157,
+        "repr_eff_rank": 118.75900268554688,
+        "repr_std_mean": 0.9200890064239502,
+        "repr_std_min": 0.5626250505447388,
+        "sadl_active_fraction": 0.0,
+        "sadl_calibrated_demand": 0.0,
+        "sadl_demand": 0.0,
+        "sadl_raw_demand": 0.0,
+        "sadl_supply": 0.0,
+        "stem_beta_share": 0.13013522326946259,
+        "stem_conv_rms": 0.21895825862884521,
+        "stem_dc_gate": 1.0,
+        "stem_dc_share": 0.00902536977082491,
+        "stem_e_iso": 0.5472697615623474,
+        "stem_edge_share": 0.2546727657318115,
+        "stem_linear_rms": 0.25848445296287537,
+        "stem_mu_share": 0.051530856639146805,
+        "stem_pr": 98.49910736083984,
+        "stem_spectral_rms": 0.16175420582294464,
+        "stem_top1_energy": 0.018440812826156616,
+        "student_feature_norm": 21.575984954833984,
+        "teacher_feature_norm": 21.21211051940918,
+        "teacher_std_mean": 0.7603446245193481,
+        "teacher_std_min": 0.45508116483688354,
+        "temporal_centered_std": 0.8913484811782837,
+        "temporal_variance": 0.8510395288467407
+      },
+      "lr": 0.0005,
+      "lr_check": {
+        "checked_steps": [
+          1,
+          20,
+          40,
+          60,
+          80,
+          100,
+          120,
+          140,
+          160,
+          180,
+          200
+        ],
+        "mismatches": [],
+        "ok": true
+      },
+      "max_gn": 0.173,
+      "nonfinite_log_lines": [],
+      "peak_vram_max_mib": null,
+      "sec_per_step": 3.461,
+      "status": "ok",
+      "steps": 200,
+      "telemetry_snapshots": [
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.2416275441646576,
+            "stem_linear_rms": 0.23824761807918549,
+            "stem_spectral_rms": 0.16176289319992065
+          },
+          "jepa_loss_guard": 0.4331463575363159,
+          "jepa_loss_long": 0.43299031257629395,
+          "jepa_loss_orig": 0.43382617831230164,
+          "lr_by_group": {
+            "encoder_decay": 5.0000000000000004e-08,
+            "head_decay": 5.0000000000000004e-08,
+            "no_decay": 5.0000000000000004e-08,
+            "stem_conv_decay": 5.0000000000000004e-08,
+            "stem_linear_decay": 1.2500000000000001e-08,
+            "stem_spectral_decay": 2.5000000000000002e-08
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 11721,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": true,
+            "guard_min_context_dist_mean": 2.0,
+            "guard_min_context_dist_min": 2.0,
+            "mode_sample_frac": [
+              0.8125,
+              0.0625,
+              0.125
+            ],
+            "mode_target_frac": [
+              0.8457469499189489,
+              0.03523590137360293,
+              0.11901714870744817
+            ]
+          },
+          "step": 1,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "head_decay": 0.0,
+            "no_decay": 0.0,
+            "stem_conv_decay": 0.0,
+            "stem_linear_decay": 0.0,
+            "stem_spectral_decay": 0.0
+          }
+        },
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.2765149474143982,
+            "stem_linear_rms": 0.26750317215919495,
+            "stem_spectral_rms": 0.16214337944984436
+          },
+          "jepa_loss_guard": 0.3048742413520813,
+          "jepa_loss_long": 0.29900243878364563,
+          "jepa_loss_orig": 0.30434104800224304,
+          "lr_by_group": {
+            "encoder_decay": 0.00023752625,
+            "head_decay": 0.00023752625,
+            "no_decay": 0.00023752625,
+            "stem_conv_decay": 0.00023752625,
+            "stem_linear_decay": 5.93815625e-05,
+            "stem_spectral_decay": 0.000118763125
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 7739,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": true,
+            "guard_min_context_dist_mean": 2.0,
+            "guard_min_context_dist_min": 2.0,
+            "mode_sample_frac": [
+              0.7083333730697632,
+              0.1666666716337204,
+              0.125
+            ],
+            "mode_target_frac": [
+              0.7435069130378602,
+              0.11086703708489469,
+              0.14562604987724512
+            ]
+          },
+          "step": 20,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "head_decay": 0.0,
+            "no_decay": 0.0,
+            "stem_conv_decay": 0.0,
+            "stem_linear_decay": 0.0,
+            "stem_spectral_decay": 0.0
+          }
+        },
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.22193022072315216,
+            "stem_linear_rms": 0.24940480291843414,
+            "stem_spectral_rms": 0.15407775342464447
+          },
+          "jepa_loss_guard": 0.2402818202972412,
+          "jepa_loss_long": 0.20806407928466797,
+          "jepa_loss_orig": 0.22608022391796112,
+          "lr_by_group": {
+            "encoder_decay": 0.00048750125000000013,
+            "head_decay": 0.00048750125000000013,
+            "no_decay": 0.00048750125000000013,
+            "stem_conv_decay": 0.00048750125000000013,
+            "stem_linear_decay": 0.00012187531250000003,
+            "stem_spectral_decay": 0.00024375062500000007
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 9336,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": true,
+            "guard_min_context_dist_mean": 2.0,
+            "guard_min_context_dist_min": 2.0,
+            "mode_sample_frac": [
+              0.6875,
+              0.125,
+              0.1875
+            ],
+            "mode_target_frac": [
+              0.7049057412167952,
+              0.07540702656383891,
+              0.2196872322193659
+            ]
+          },
+          "step": 40,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "head_decay": 0.0,
+            "no_decay": 0.0,
+            "stem_conv_decay": 0.0,
+            "stem_linear_decay": 0.0,
+            "stem_spectral_decay": 0.0
+          }
+        },
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.24474960565567017,
+            "stem_linear_rms": 0.2738274335861206,
+            "stem_spectral_rms": 0.15505987405776978
+          },
+          "jepa_loss_guard": 0.2882646322250366,
+          "jepa_loss_long": 0.22566436231136322,
+          "jepa_loss_orig": 0.2292174994945526,
+          "lr_by_group": {
+            "encoder_decay": 0.0003651684874482062,
+            "head_decay": 0.0003651684874482062,
+            "no_decay": 0.0003651684874482062,
+            "stem_conv_decay": 0.0003651684874482062,
+            "stem_linear_decay": 9.129212186205156e-05,
+            "stem_spectral_decay": 0.0001825842437241031
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 10401,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": true,
+            "guard_min_context_dist_mean": 2.0,
+            "guard_min_context_dist_min": 2.0,
+            "mode_sample_frac": [
+              0.625,
+              0.125,
+              0.25
+            ],
+            "mode_target_frac": [
+              0.6408037688683781,
+              0.07537736756081145,
+              0.2838188635708105
+            ]
+          },
+          "step": 100,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "head_decay": 0.0,
+            "no_decay": 0.0,
+            "stem_conv_decay": 0.0,
+            "stem_linear_decay": 0.0,
+            "stem_spectral_decay": 0.0
+          }
+        },
+        {
+          "branch_rms": {
+            "stem_conv_rms": 0.21629074215888977,
+            "stem_linear_rms": 0.24293145537376404,
+            "stem_spectral_rms": 0.16225303709506989
+          },
+          "jepa_loss_guard": 0.2324811816215515,
+          "jepa_loss_long": 0.26386380195617676,
+          "jepa_loss_orig": 0.2394299954175949,
+          "lr_by_group": {
+            "encoder_decay": 5.0043370891535415e-05,
+            "head_decay": 5.0043370891535415e-05,
+            "no_decay": 5.0043370891535415e-05,
+            "stem_conv_decay": 5.0043370891535415e-05,
+            "stem_linear_decay": 1.2510842722883854e-05,
+            "stem_spectral_decay": 2.5021685445767708e-05
+          },
+          "mask_metrics": {
+            "effective_target_tokens": 9820,
+            "guard_fallback_rate": 0.0,
+            "guard_has_rows": true,
+            "guard_min_context_dist_mean": 2.0,
+            "guard_min_context_dist_min": 2.0,
+            "mode_sample_frac": [
+              0.6875,
+              0.1875,
+              0.125
+            ],
+            "mode_target_frac": [
+              0.7614052953156822,
+              0.14083503054989815,
+              0.09775967413441955
+            ]
+          },
+          "step": 200,
+          "update_rel_norm_by_group": {
+            "encoder_decay": 0.0,
+            "head_decay": 0.0,
+            "no_decay": 0.0,
+            "stem_conv_decay": 0.0,
+            "stem_linear_decay": 0.0,
+            "stem_spectral_decay": 0.0
+          }
+        }
+      ],
+      "total_skips": 0,
+      "valid_tokens": 39615150,
+      "wall_seconds": 692.19,
+      "warmup": 40
+    },
+    "P4_resume_equiv": {
+      "desc": "50 cont vs 25->stop->strict resume->50 (safe)",
+      "exit_code": 0,
+      "global_valid_tok_per_step": 198309.6,
+      "lr": 0.0005,
+      "max_gn": 0.145,
+      "peak_vram_max_mib": null,
+      "resume_checks": {
+        "checks": {
+          "all_group_lrs_match": true,
+          "ema_momentum_match": true,
+          "final_step_exact": true,
+          "fresh_tokens_exact_match": true,
+          "params_within_tol": true,
+          "phase_a_step_exact": true,
+          "rc_all_zero": true,
+          "skips_zero": true,
+          "step_26_data_and_rng_exact": true,
+          "valid_tokens_exact_match": true
+        },
+        "ema_checks": {
+          "25": {
+            "cont": 0.99795,
+            "ok": true,
+            "res": 0.99795
+          },
+          "26": {
+            "cont": 0.9980724415130822,
+            "ok": true,
+            "res": 0.9980724415130822
+          },
+          "50": {
+            "cont": 0.9999,
+            "ok": true,
+            "res": 0.9999
+          }
+        },
+        "lr_checks": {
+          "25": {
+            "cont": {
+              "encoder_decay": 0.00037714786244139796,
+              "head_decay": 0.00037714786244139796,
+              "no_decay": 0.00037714786244139796,
+              "stem_conv_decay": 0.00037714786244139796,
+              "stem_linear_decay": 9.428696561034949e-05,
+              "stem_spectral_decay": 0.00018857393122069898
+            },
+            "ok": true,
+            "res": {
+              "encoder_decay": 0.00037714786244139796,
+              "head_decay": 0.00037714786244139796,
+              "no_decay": 0.00037714786244139796,
+              "stem_conv_decay": 0.00037714786244139796,
+              "stem_linear_decay": 9.428696561034949e-05,
+              "stem_spectral_decay": 0.00018857393122069898
+            }
+          },
+          "26": {
+            "cont": {
+              "encoder_decay": 0.0003611037722821452,
+              "head_decay": 0.0003611037722821452,
+              "no_decay": 0.0003611037722821452,
+              "stem_conv_decay": 0.0003611037722821452,
+              "stem_linear_decay": 9.02759430705363e-05,
+              "stem_spectral_decay": 0.0001805518861410726
+            },
+            "ok": true,
+            "res": {
+              "encoder_decay": 0.0003611037722821452,
+              "head_decay": 0.0003611037722821452,
+              "no_decay": 0.0003611037722821452,
+              "stem_conv_decay": 0.0003611037722821452,
+              "stem_linear_decay": 9.02759430705363e-05,
+              "stem_spectral_decay": 0.0001805518861410726
+            }
+          },
+          "50": {
+            "cont": {
+              "encoder_decay": 5.069359991004621e-05,
+              "head_decay": 5.069359991004621e-05,
+              "no_decay": 5.069359991004621e-05,
+              "stem_conv_decay": 5.069359991004621e-05,
+              "stem_linear_decay": 1.2673399977511553e-05,
+              "stem_spectral_decay": 2.5346799955023105e-05
+            },
+            "ok": true,
+            "res": {
+              "encoder_decay": 5.069359991004621e-05,
+              "head_decay": 5.069359991004621e-05,
+              "no_decay": 5.069359991004621e-05,
+              "stem_conv_decay": 5.069359991004621e-05,
+              "stem_linear_decay": 1.2673399977511553e-05,
+              "stem_spectral_decay": 2.5346799955023105e-05
+            }
+          }
+        },
+        "ok": true,
+        "param_diffs": {
+          "predictor.safetensors": {
+            "max_abs": 0.0,
+            "ok": true,
+            "rel_l2": 0.0
+          },
+          "student.safetensors": {
+            "max_abs": 0.0,
+            "ok": true,
+            "rel_l2": 0.0
+          },
+          "teacher_ema.safetensors": {
+            "max_abs": 0.0,
+            "ok": true,
+            "rel_l2": 0.0
+          }
+        },
+        "phase_a_saved": {
+          "step": 25,
+          "valid_tokens": 4986000
+        },
+        "step_26_detail": {
+          "cont_first_uids": [
+            1296604,
+            685747,
+            255936,
+            180956,
+            390881,
+            1304364,
+            1293746,
+            405689
+          ],
+          "epoch_match": true,
+          "epoch_step_match": true,
+          "mask_rng_sha_match": true,
+          "res_first_uids": [
+            1296604,
+            685747,
+            255936,
+            180956,
+            390881,
+            1304364,
+            1293746,
+            405689
+          ],
+          "window_uids_sha_match": true
+        },
+        "step_50_tokens": {
+          "cont_l1_fresh": 9906420,
+          "cont_l1_valid": 9915480,
+          "cont_l2_valid": 9915480,
+          "res_l1_fresh": 9906420,
+          "res_l1_valid": 9915480,
+          "res_l2_valid": 9915480
+        }
+      },
+      "sec_per_step": 24.728,
+      "status": "ok",
+      "steps": 50,
+      "total_skips": 0,
+      "wall_seconds": 1716.18,
+      "warmup": 10
+    }
+  },
+  "schema": "neobrainbert-29m-v0-2-pilot/2",
+  "started_utc": "2027-01-01T02:26:45.129318+00:00"
+}
