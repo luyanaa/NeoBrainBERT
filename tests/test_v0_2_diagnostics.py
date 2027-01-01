@@ -39,6 +39,17 @@ from scripts.v0_2_29m.eval_w5_sv_functional_matching import (
     compute_w5b_cross_matching,
     compute_w5c_per_band_activation,
 )
+from scripts.v0_2_29m.eval_w6_endpoint_and_edge_audit import (
+    compute_w6a_kernel_audit,
+    compute_w6b_boundary_audit,
+    compute_w6c_edge_subspace_pr,
+)
+from scripts.v0_2_29m.eval_s0_s8_svd_subspace_intervention import (
+    apply_svd_subspace_intervention,
+    build_intervened_weight,
+    identify_secondary_edge_sv_indices,
+    identify_slow_sv_index,
+)
 
 
 class TestSeizureApDiagnostics(unittest.TestCase):
@@ -301,6 +312,174 @@ class TestW5SingularFunctionalMatching(unittest.TestCase):
             self.assertGreater(abs(v["cross_term_share"]), 0.05)
             self.assertAlmostEqual(v["eog_shared_retention"], 0.25, places=8)
             self.assertAlmostEqual(v["eog_self_ratio"], 1.0, places=8)
+
+
+class TestW6EndpointAndEdgeAudit(unittest.TestCase):
+    def test_w6a_rho_lr_and_diag_norm(self) -> None:
+        p = 128
+        w_diff = np.zeros((1, p), dtype=np.float64)
+        w_diff[0, 0], w_diff[0, -1] = 1.0, -1.0
+        a_diff = compute_w6a_kernel_audit(w_diff)
+        self.assertAlmostEqual(a_diff["W"]["rho_LR"], -1.0, places=8)
+        self.assertAlmostEqual(float(np.sum(a_diff["W"]["diag_norm"])), 1.0, places=10)
+        self.assertIsNone(a_diff["dW"])
+
+        w_sum = np.zeros((1, p), dtype=np.float64)
+        w_sum[0, 0], w_sum[0, -1] = 1.0, 1.0
+        a_sum = compute_w6a_kernel_audit(w_sum, w0=w_diff)
+        self.assertAlmostEqual(a_sum["W"]["rho_LR"], 1.0, places=8)
+        self.assertIsNotNone(a_sum["dW"])
+        self.assertIsNotNone(a_sum["W_minus_alpha_W0"])
+
+        w_pair = np.concatenate([w_diff, w_sum], axis=0)
+        a_pair = compute_w6a_kernel_audit(w_pair)
+        self.assertAlmostEqual(a_pair["W"]["rho_LR"], 0.0, places=8)
+        self.assertAlmostEqual(float(np.sum(a_pair["W"]["diag_norm"])), 1.0, places=10)
+
+    def test_w6b_qr_incremental_and_span_completeness(self) -> None:
+        p = 128
+        w_d1 = np.zeros((1, p), dtype=np.float64)
+        w_d1[0, 0], w_d1[0, 1] = -1.0 / np.sqrt(2.0), 1.0 / np.sqrt(2.0)
+        res = compute_w6b_boundary_audit(w_d1, top_k=1, edge_n=16)
+        self.assertTrue(res["d03_exact_8d_verified"])
+        sv1 = res["top_sv"][0]
+        self.assertAlmostEqual(sv1["raw_canonical"]["D1"]["abs_cos_L"], 1.0, places=8)
+
+        steps_a = {s["group"]: s for s in sv1["qr_diff_first"]["steps"]}
+        self.assertAlmostEqual(steps_a["D1"]["cum_energy"], 1.0, places=8)
+        self.assertEqual(steps_a["Mean4"]["added_dim"], 0)
+        self.assertAlmostEqual(steps_a["Mean4"]["delta_energy"], 0.0, places=10)
+
+        rng = np.random.default_rng(77)
+        w_rand = rng.normal(size=(32, p))
+        res_r = compute_w6b_boundary_audit(w_rand, top_k=3, edge_n=16)
+        fa = res_r["full_W"]["qr_diff_first"]
+        fb = res_r["full_W"]["qr_smooth_first"]
+        self.assertAlmostEqual(fa["total_explained_energy"], fb["total_explained_energy"], places=8)
+        self.assertEqual(fa["total_dim"], fb["total_dim"])
+        mean4_a = next(s for s in fa["steps"] if s["group"] == "Mean4")
+        self.assertEqual(mean4_a["added_dim"], 0)
+        self.assertAlmostEqual(mean4_a["delta_energy"], 0.0, places=10)
+
+    def test_w6c_edge_interior_partition_and_pr(self) -> None:
+        w_eye = np.eye(128, dtype=np.float64)
+        ci = compute_w6c_edge_subspace_pr(w_eye, edge_n=16)
+        self.assertAlmostEqual(ci["PR_full"], 128.0, places=8)
+        self.assertAlmostEqual(ci["PR_E"], 32.0, places=8)
+        self.assertAlmostEqual(ci["PR_I"], 96.0, places=8)
+        self.assertAlmostEqual(ci["edge_interior_cross_fro"], 0.0, places=10)
+        self.assertAlmostEqual(
+            ci["endpoint_only_energy_share"] + ci["edge_non_endpoint_energy_share"] + ci["interior_energy_share"],
+            1.0,
+            places=10,
+        )
+
+        w_ep = np.zeros((2, 128), dtype=np.float64)
+        w_ep[0, 0] = 1.0
+        w_ep[1, 127] = 1.0
+        ce = compute_w6c_edge_subspace_pr(w_ep, edge_n=16)
+        self.assertAlmostEqual(ce["PR_E"], 2.0, places=8)
+        self.assertAlmostEqual(ce["endpoint_only_energy_share"], 1.0, places=10)
+        self.assertAlmostEqual(ce["edge_non_endpoint_energy_share"], 0.0, places=10)
+        self.assertAlmostEqual(ce["interior_energy_share"], 0.0, places=10)
+
+
+class TestS0S8SvdSubspaceIntervention(unittest.TestCase):
+    def _tiny_model(self) -> EEGNeoBERT:
+        torch.manual_seed(11)
+        cfg = EEGModelConfig(
+            hidden_size=32, num_hidden_layers=2, num_attention_heads=2,
+            intermediate_size=64, patch_len=128, stem_type="hybrid",
+            layer_types=("t", "s"), qk_norm=True, layer_scale_init=0.1,
+        )
+        return EEGNeoBERT(cfg).eval()
+
+    def test_s0_s8_mathematical_identities_and_rms_match(self) -> None:
+        rng = np.random.default_rng(101)
+        p = 128
+        # Build orthonormal right singular vectors with planted constant (SV3) and secondary edge pair (SV4, SV5)
+        v_ep1 = np.zeros(p); v_ep1[0], v_ep1[-1] = 1.0 / np.sqrt(2.0), -1.0 / np.sqrt(2.0)
+        v_ep2 = np.zeros(p); v_ep2[0], v_ep2[-1] = 1.0 / np.sqrt(2.0), 1.0 / np.sqrt(2.0)
+        v_const = np.zeros(p); v_const[16:-16] = 1.0 / np.sqrt(float(p - 32))
+        v_e3 = np.zeros(p); v_e3[2:10] = 1.0 / np.sqrt(8.0)
+        v_e4 = np.zeros(p); v_e4[-10:-2] = 1.0 / np.sqrt(8.0)
+        basis = [v_ep1, v_ep2, v_const, v_e3, v_e4]
+        for _ in range(11):
+            u = rng.normal(size=p)
+            for b in basis:
+                u -= np.dot(u, b) * b
+            basis.append(u / np.linalg.norm(u))
+        vt = np.stack(basis, axis=0)
+        u_q, _ = np.linalg.qr(rng.normal(size=(32, 16)))
+        s = np.array([10.0, 9.0, 6.0, 5.5, 5.0, 2.0, 1.8, 1.6, 1.4, 1.2, 1.0, 0.9, 0.8, 0.7, 0.6, 0.5])
+        w = (u_q * s[None, :]) @ vt
+        cal_p = rng.normal(size=(64, p)).astype(np.float64)
+
+        w0, m0 = build_intervened_weight(w, "S0_orig")
+        np.testing.assert_allclose(w0, w, atol=1e-12)
+        self.assertFalse(m0["posthoc_counterfactual_intervention"])
+
+        w1, m1 = build_intervened_weight(w, "S1_rm_sv12")
+        self.assertAlmostEqual(m1["removed_frob_sq_raw"], 10.0 ** 2 + 9.0 ** 2, places=6)
+        self.assertTrue(m1["posthoc_counterfactual_intervention"])
+
+        w2, _ = build_intervened_weight(w, "S2_atten50_sv12")
+        s2 = np.linalg.svd(w2, compute_uv=False)
+        np.testing.assert_allclose(s2[:2], np.array([6.0, 5.5]), atol=1e-6)  # 10*0.5=5.0, 9*0.5=4.5 -> below 6.0,5.5
+        np.testing.assert_allclose(sorted(s2[:4], reverse=True), [6.0, 5.5, 5.0, 5.0], atol=1e-6)
+
+        sel_slow = identify_slow_sv_index(w)
+        self.assertEqual(sel_slow["k_0idx"], 2)
+        w3, m3 = build_intervened_weight(w, "S3_rm_slow")
+        self.assertAlmostEqual(m3["removed_frob_sq_raw"], 6.0 ** 2, places=6)
+
+        sel_e2 = identify_secondary_edge_sv_indices(w)
+        self.assertEqual(sel_e2["indices_0idx"], [3, 4])
+        w4, m4 = build_intervened_weight(w, "S4_rm_edge2")
+        self.assertAlmostEqual(m4["removed_frob_sq_raw"], 5.5 ** 2 + 5.0 ** 2, places=6)
+
+        w5, _ = build_intervened_weight(w, "S5_cap_top5")
+        s5 = np.linalg.svd(w5, compute_uv=False)
+        np.testing.assert_allclose(s5[:6], np.full(6, 2.0), atol=1e-6)
+
+        w6, m6 = build_intervened_weight(w, "S6_rand_energy_matched", rand_seed=123)
+        self.assertAlmostEqual(
+            float(np.sum(w * w) - np.sum(w6 * w6)),
+            float(10.0 ** 2 + 9.0 ** 2),
+            places=6,
+        )
+        self.assertGreater(m6["random_prefix_dim"], 2)
+
+        w7, _ = build_intervened_weight(w, "S7_rm_ideal_endpoints")
+        self.assertAlmostEqual(float(np.linalg.norm(w7[:, 0])), 0.0, places=12)
+        self.assertAlmostEqual(float(np.linalg.norm(w7[:, -1])), 0.0, places=12)
+
+        w8, _ = build_intervened_weight(w, "S8_eq_gamma0")
+        s8 = np.linalg.svd(w8, compute_uv=False)
+        np.testing.assert_allclose(s8, np.full(s8.size, s8[0]), atol=1e-6)
+        self.assertAlmostEqual(float(np.linalg.norm(w8, "fro")), float(np.linalg.norm(w, "fro")), places=6)
+
+        # RMS-matched mode restores exact calibration Linear-branch RMS
+        w1_rms, m1_rms = build_intervened_weight(w, "S1_rm_sv12", cal_patches=cal_p, scale_mode="rms_matched")
+        rms_orig = float(np.sqrt(np.mean(np.sum((cal_p @ w.T) ** 2, axis=1))))
+        rms_new = float(np.sqrt(np.mean(np.sum((cal_p @ w1_rms.T) ** 2, axis=1))))
+        self.assertAlmostEqual(rms_new, rms_orig, places=6)
+        self.assertGreater(m1_rms["rms_scale_factor"], 1.0)
+
+    def test_s0_s8_context_manager_bit_exact_restore(self) -> None:
+        model = self._tiny_model()
+        w_orig = model.stem.proj.weight.data.clone()
+        cal_p = np.random.default_rng(19).normal(size=(16, 128)).astype(np.float32)
+
+        with apply_svd_subspace_intervention(model, "S1_rm_sv12", cal_patches=cal_p, scale_mode="rms_matched") as meta:
+            self.assertTrue(meta["posthoc_counterfactual_intervention"])
+            self.assertFalse(torch.equal(model.stem.proj.weight.data, w_orig))
+        self.assertTrue(torch.equal(model.stem.proj.weight.data, w_orig))
+
+        with self.assertRaises(RuntimeError):
+            with apply_svd_subspace_intervention(model, "S7_rm_ideal_endpoints"):
+                raise RuntimeError("forced error")
+        self.assertTrue(torch.equal(model.stem.proj.weight.data, w_orig))
 
 
 if __name__ == "__main__":
