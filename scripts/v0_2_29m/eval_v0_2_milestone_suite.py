@@ -121,8 +121,8 @@ BENCHMARK_ROLES: Dict[str, str] = {
     "bnci2014_001": "development",
     "eegmmidb": "development",
     "sleep_edf": "confirmation",
-    "chb_mit": "confirmation",
-    "siena": "confirmation",
+    "chb_mit": "confirmation_pilot",
+    "siena": "confirmation_pilot",
 }
 
 DEFAULT_DATA_ROOT = REPO_ROOT / "evaluation" / "alignment_v2" / "data"
@@ -268,6 +268,53 @@ def _load_step0_proj_weight(
     return None, None
 
 
+def _load_prev_proj_weight(
+    prev_bundle: Optional[Path], component: str
+) -> Tuple[Optional[torch.Tensor], Optional[str]]:
+    if prev_bundle is None:
+        return None, None
+    cand_ema = prev_bundle / "teacher_ema.safetensors"
+    cand_stu = prev_bundle / "student.safetensors"
+    p_path = cand_ema if (component == "teacher_ema" and cand_ema.is_file()) else cand_stu
+    if not p_path.is_file():
+        raise FileNotFoundError(f"missing weight file in --prev-bundle: {prev_bundle}")
+    sd = load_file(str(p_path), device="cpu")
+    k_proj = [k for k in sd if k.endswith("stem.proj.weight")]
+    if len(k_proj) != 1:
+        raise RuntimeError(f"expected 1 stem.proj.weight in {p_path}, got {k_proj}")
+    return sd[k_proj[0]].float().clone(), str(p_path)
+
+
+def _missing_tracks_for_module(
+    bucket: Dict[str, Any],
+    mod_name: str,
+    requested_tracks: Sequence[str],
+    track_map: Dict[str, Any],
+) -> List[str]:
+    existing = bucket.get(mod_name)
+    if not isinstance(existing, dict) or not isinstance(existing.get("tracks"), dict):
+        return list(requested_tracks)
+    present = existing["tracks"]
+    missing: List[str] = []
+    for t in requested_tracks:
+        spec = track_map[t]
+        tname = spec[0] if isinstance(spec, tuple) else spec
+        if tname not in present:
+            missing.append(t)
+    return missing
+
+
+def _merge_track_module_result(existing: Dict[str, Any], new_res: Dict[str, Any]) -> Dict[str, Any]:
+    merged = dict(existing)
+    tracks = dict(existing.get("tracks", {}))
+    tracks.update(new_res.get("tracks", {}))
+    for k, v in new_res.items():
+        if k != "tracks":
+            merged[k] = v
+    merged["tracks"] = tracks
+    return merged
+
+
 def _select_stratified_indices(subjs: np.ndarray, labels: np.ndarray, max_n: int, seed: int = 42) -> np.ndarray:
     n = int(len(labels))
     if n <= max_n:
@@ -306,6 +353,8 @@ def compute_w123_module(
     w3_max_id_err: Optional[float],
     dev: torch.device,
     run_w3b_nonlinear: bool = False,
+    w_prev_proj: Optional[torch.Tensor] = None,
+    w_prev_source: Optional[str] = None,
 ) -> Dict[str, Any]:
     wt = model.stem.proj.weight.detach().float().cpu().numpy().astype(np.float64)
     w1 = _parseval_weight_audit(wt)
@@ -336,7 +385,20 @@ def compute_w123_module(
                 if float(np.sum(w_res ** 2)) <= 1e-24
                 else _parseval_weight_audit(w_res)
             )
+    if w_prev_proj is not None:
+        # Lazy import avoids circular import with eval_w2_adjacent_and_w4.py
+        from scripts.v0_2_29m.eval_w2_adjacent_and_w4 import compute_w2_interval_audit
+
+        wp_np = w_prev_proj.detach().float().cpu().numpy().astype(np.float64)
+        out["w2_prev_source"] = w_prev_source
+        out["w2_prev_delta"] = compute_w2_interval_audit(wt, wp_np)
     if w3_band_patches is not None:
+        from scripts.v0_2_29m.eval_w2_adjacent_and_w4 import compute_w4_singular_activation
+
+        full_p = w3_band_patches["full"]
+        out["w4_b0_native"] = compute_w4_singular_activation(
+            wt, full_p, np.ones(full_p.shape[:3], dtype=bool), edge_n=16
+        )
         out["w3_continuous_b0"] = {
             "max_additivity_err": w3_max_id_err,
             **_eval_w3_model(model, w3_band_patches, dev),
@@ -1014,6 +1076,7 @@ def _evaluate_model_into_payload(
     dev: torch.device,
     run_w3b_nonlinear: bool,
     resume: bool,
+    prev_bundle: Optional[Path] = None,
 ) -> None:
     regimes: List[float] = [1.0]
     if component == "student":
@@ -1036,7 +1099,15 @@ def _evaluate_model_into_payload(
         for mod_name in modules:
             if rname != "native" and mod_name == "w123":
                 continue
-            if not (resume and mod_name in bucket):
+            if not resume:
+                need_any = True
+            elif mod_name == "bnci":
+                if _missing_tracks_for_module(bucket, "bnci", bnci_tracks, BNCI_TRACK_MAP):
+                    need_any = True
+            elif mod_name == "eegmmidb":
+                if _missing_tracks_for_module(bucket, "eegmmidb", eegmmidb_tracks, EEGMMIDB_TRACK_MAP):
+                    need_any = True
+            elif mod_name not in bucket:
                 need_any = True
     if not need_any:
         print(f"[skip] component={component}: all requested cells already present", flush=True)
@@ -1044,6 +1115,8 @@ def _evaluate_model_into_payload(
 
     w0_proj: Optional[torch.Tensor] = None
     w0_src: Optional[str] = None
+    w_prev_proj: Optional[torch.Tensor] = None
+    w_prev_src: Optional[str] = None
     if "w123" in modules and component in ("student", "teacher_ema"):
         w0_proj, w0_src = _load_step0_proj_weight(
             step0_bundle=step0_bundle,
@@ -1051,6 +1124,7 @@ def _evaluate_model_into_payload(
             current_step=current_step,
             component=component,
         )
+        w_prev_proj, w_prev_src = _load_prev_proj_weight(prev_bundle, component)
 
     print(f"[load] component={component} bundle={bundle_dir or ref_config_bundle} device={dev}", flush=True)
     model = _load_component_model(
@@ -1081,7 +1155,26 @@ def _evaluate_model_into_payload(
                 for mod_name in modules:
                     if rname != "native" and mod_name == "w123":
                         continue
-                    if resume and mod_name in bucket:
+                    req_tracks: Optional[List[str]] = None
+                    if mod_name == "bnci":
+                        req_tracks = (
+                            _missing_tracks_for_module(bucket, "bnci", bnci_tracks, BNCI_TRACK_MAP)
+                            if resume
+                            else list(bnci_tracks)
+                        )
+                        if not req_tracks:
+                            print(f"[resume-skip] {component}/{rname}/bnci (all tracks present)", flush=True)
+                            continue
+                    elif mod_name == "eegmmidb":
+                        req_tracks = (
+                            _missing_tracks_for_module(bucket, "eegmmidb", eegmmidb_tracks, EEGMMIDB_TRACK_MAP)
+                            if resume
+                            else list(eegmmidb_tracks)
+                        )
+                        if not req_tracks:
+                            print(f"[resume-skip] {component}/{rname}/eegmmidb (all tracks present)", flush=True)
+                            continue
+                    elif resume and mod_name in bucket:
                         print(f"[resume-skip] {component}/{rname}/{mod_name}", flush=True)
                         continue
                     t0 = time.perf_counter()
@@ -1098,6 +1191,8 @@ def _evaluate_model_into_payload(
                             w3_max_id_err=None if w3c is None else w3c["max_id_err"],
                             dev=dev,
                             run_w3b_nonlinear=run_w3b_nonlinear,
+                            w_prev_proj=w_prev_proj,
+                            w_prev_source=w_prev_src,
                         )
                     elif mod_name == "gram":
                         g_out: Dict[str, Any] = {}
@@ -1111,9 +1206,21 @@ def _evaluate_model_into_payload(
                             )
                         bucket[mod_name] = g_out
                     elif mod_name == "bnci":
-                        bucket[mod_name] = run_bnci_eval(model, caches["bnci"], bnci_tracks, dev)
+                        assert req_tracks is not None
+                        new_bnci = run_bnci_eval(model, caches["bnci"], req_tracks, dev)
+                        bucket[mod_name] = (
+                            _merge_track_module_result(bucket[mod_name], new_bnci)
+                            if (resume and mod_name in bucket)
+                            else new_bnci
+                        )
                     elif mod_name == "eegmmidb":
-                        bucket[mod_name] = run_eegmmidb_eval(model, caches["eegmmidb"], eegmmidb_tracks, dev)
+                        assert req_tracks is not None
+                        new_eegm = run_eegmmidb_eval(model, caches["eegmmidb"], req_tracks, dev)
+                        bucket[mod_name] = (
+                            _merge_track_module_result(bucket[mod_name], new_eegm)
+                            if (resume and mod_name in bucket)
+                            else new_eegm
+                        )
                     elif mod_name == "sleep_edf":
                         bucket[mod_name] = run_sleep_edf_eval(model, caches["sleep_edf"], sleep_window_modes, dev)
                     elif mod_name == "seizure":
@@ -1244,6 +1351,7 @@ def main() -> int:
     parser.add_argument("--milestones-root", type=Path, default=None)
     parser.add_argument("--labels", type=str, default="")
     parser.add_argument("--step0-bundle", type=Path, default=None)
+    parser.add_argument("--prev-bundle", type=Path, default=None)
     parser.add_argument("--components", type=str, default=None)
     parser.add_argument("--include-v01-anchors", action="store_true")
     parser.add_argument("--ref-config-bundle", type=Path, default=DEFAULT_REF_CONFIG_BUNDLE)
@@ -1333,6 +1441,7 @@ def main() -> int:
                 dev=dev,
                 run_w3b_nonlinear=args.w3b_nonlinear,
                 resume=args.resume,
+                prev_bundle=args.prev_bundle,
             )
         print(f"[complete] baselines written to {out_path}", flush=True)
         return 0
@@ -1407,6 +1516,7 @@ def main() -> int:
                 dev=dev,
                 run_w3b_nonlinear=args.w3b_nonlinear,
                 resume=args.resume,
+                prev_bundle=args.prev_bundle,
             )
         print(f"[complete] milestone {args.variant}/{label} written to {out_path}", flush=True)
     return 0

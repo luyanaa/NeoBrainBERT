@@ -26,7 +26,12 @@ from scripts.ablation_5m.eval_covariance_depth_decomp import _extract_d0b_raw_pa
 from scripts.run_alignment_v2_29m import _probe_linear_oof
 from scripts.v0_2_29m.compare_v0_2_arms import build_comparison, render_markdown
 from scripts.v0_2_29m.eval_v0_2_milestone_suite import (
+    BENCHMARK_ROLES,
+    BNCI_TRACK_MAP,
+    EEGMMIDB_TRACK_MAP,
     _load_step0_proj_weight,
+    _merge_track_module_result,
+    _missing_tracks_for_module,
     _probe_linear_oof_ncg,
     apply_spectral_gamma,
     compute_w123_module,
@@ -311,6 +316,72 @@ class TestNewtonCGParity(unittest.TestCase):
         # Verify inner-CV multi-C selection executes cleanly
         r_cv = _probe_linear_oof_ncg(feats, ds, splits, torch.device("cpu"), c_grid=(0.01, 0.1, 1.0), inner_folds=3)
         self.assertEqual(len(r_cv["best_cs"]), len(splits))
+
+
+class TestMilestoneSuiteUpgrades(unittest.TestCase):
+    def test_confirmation_pilot_roles(self) -> None:
+        self.assertEqual(BENCHMARK_ROLES["chb_mit"], "confirmation_pilot")
+        self.assertEqual(BENCHMARK_ROLES["siena"], "confirmation_pilot")
+        self.assertEqual(BENCHMARK_ROLES["sleep_edf"], "confirmation")
+
+    def test_track_aware_resume_and_merge(self) -> None:
+        bucket: dict = {}
+        self.assertEqual(_missing_tracks_for_module(bucket, "bnci", ("b3", "b0", "b6"), BNCI_TRACK_MAP), ["b3", "b0", "b6"])
+        r_b3 = {"benchmark_role": "development", "tracks": {"B3_mi_8_30": {"ok": 1}}}
+        bucket["bnci"] = r_b3
+        self.assertEqual(_missing_tracks_for_module(bucket, "bnci", ("b3",), BNCI_TRACK_MAP), [])
+        self.assertEqual(_missing_tracks_for_module(bucket, "bnci", ("b3", "b0", "b6"), BNCI_TRACK_MAP), ["b0", "b6"])
+        r_06 = {"benchmark_role": "development", "tracks": {"B0_native": {"ok": 2}, "B6_eog_regressed_native": {"ok": 3}}}
+        bucket["bnci"] = _merge_track_module_result(bucket["bnci"], r_06)
+        self.assertEqual(_missing_tracks_for_module(bucket, "bnci", ("b3", "b0", "b6"), BNCI_TRACK_MAP), [])
+        self.assertEqual(set(bucket["bnci"]["tracks"].keys()), {"B3_mi_8_30", "B0_native", "B6_eog_regressed_native"})
+
+        bucket["eegmmidb"] = {"tracks": {"P2_native": {"ok": 1}}}
+        self.assertEqual(_missing_tracks_for_module(bucket, "eegmmidb", ("p2", "p3"), EEGMMIDB_TRACK_MAP), ["p3"])
+        bucket["eegmmidb"] = _merge_track_module_result(bucket["eegmmidb"], {"tracks": {"P3_clean_4_40": {"ok": 2}}})
+        self.assertEqual(_missing_tracks_for_module(bucket, "eegmmidb", ("p2", "p3"), EEGMMIDB_TRACK_MAP), [])
+
+    def test_w123_prev_bundle_and_w4_no_circular_import(self) -> None:
+        # Ensure reverse import order succeeds without circular import errors
+        import scripts.v0_2_29m.eval_w2_adjacent_and_w4  # noqa: F401
+
+        torch.manual_seed(29)
+        cfg = EEGModelConfig(
+            hidden_size=32, num_hidden_layers=2, num_attention_heads=2,
+            intermediate_size=64, patch_len=128, stem_type="hybrid",
+            layer_types=("t", "s"), qk_norm=True, layer_scale_init=0.1,
+        )
+        model = EEGNeoBERT(cfg).eval()
+        w0 = model.stem.proj.weight.detach().float().cpu().clone()
+        w_prev = w0 + 0.01 * torch.randn_like(w0)
+        with torch.no_grad():
+            model.stem.proj.weight.copy_(w_prev + 0.02 * torch.randn_like(w0))
+        rng = np.random.default_rng(17)
+        from scripts.ablation_5m.eval_spectral_intervention import W3_BANDS
+
+        arr = rng.normal(size=(2, 4, 4, 128)).astype(np.float32)
+        band_patches = {"full": arr, "residual": np.zeros_like(arr)}
+        for bname, _, _ in W3_BANDS:
+            band_patches[bname] = np.zeros_like(arr)
+        band_patches[W3_BANDS[0][0]] = arr.copy()
+        res = compute_w123_module(
+            model,
+            w0_proj=w0,
+            w0_source="s0",
+            w3_band_patches=band_patches,
+            w3a_dft_patches=None,
+            w3a_dft_err=None,
+            w3_max_id_err=0.0,
+            dev=torch.device("cpu"),
+            w_prev_proj=w_prev,
+            w_prev_source="prev",
+        )
+        self.assertEqual(res["w2_prev_source"], "prev")
+        self.assertFalse(res["w2_prev_delta"]["zero_diff"])
+        self.assertGreater(res["w2_prev_delta"]["energy"], 0.0)
+        self.assertIn("E_edge_act", res["w4_b0_native"])
+        self.assertGreaterEqual(res["w4_b0_native"]["E_edge_act"], 0.0)
+        self.assertLessEqual(res["w4_b0_native"]["E_edge_act"], 1.0)
 
 
 if __name__ == "__main__":
