@@ -53,7 +53,13 @@ def _build_components(l1_dir: Path) -> Tuple[torch.nn.Module, torch.nn.Module, t
     tcfg = yaml.safe_load((l1_dir / "training_config.yaml").read_text(encoding="utf-8"))
     mcfg = dict(mcfg_raw)
     model_type = str(mcfg.get("model_type", "neobert")).lower()
-    if model_type == "neobert_pilot":
+    if model_type == "neobert_scout":
+        from neobert.eeg.scout_model import build_scout_trunk
+
+        student = build_scout_trunk(mcfg)
+        teacher = build_scout_trunk(mcfg)
+        cfg = student.config
+    elif model_type == "neobert_pilot":
         from neobert.eeg.pilot_model import build_pilot_trunk
 
         student, cfg = build_pilot_trunk(mcfg)

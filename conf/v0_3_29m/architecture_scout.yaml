@@ -1,0 +1,60 @@
+# Inherit the executed Safe recipe; the fields below are acceptance checks, not overrides.
+# No host paths or automatic launch. Only the six temporal slots may change.
+reference:
+  arm: A0
+  label: T29V2_000000M
+  final_label: T29V2_FINAL
+  final_sums_sha256: d749b4da73f3a2ba7c1ff83223a951965cdbeedb709caf511a28c5612f37b8a3
+  final_valid_tokens: 2184061200
+  final_fresh_valid_tokens: 1531475460
+  sha256:
+    dataset_manifest.json: 74644140c38021368352a1077d97d152ec1c05794f5f7988a009be0998a6cb3b
+    training_config.yaml: 1606afc69f7d5e9ab6f209b253e826191f79e78d36875d1f97be7b4b2273030f
+    metrics.json: db4a36cff560f7d78617295e54de0e3a0c0edc3ee283d72f45dac51670b43ce6
+    model_config.yaml: aba91cf018f382d53cddaf34f43370da08c719a8a04505af37d61dd1cae105a3
+    student.safetensors: 9a7a6a9f867761766ef2a89c16e02505b4e13bf6e028d1f985695375cddc8d15
+    teacher_ema.safetensors: 9a7a6a9f867761766ef2a89c16e02505b4e13bf6e028d1f985695375cddc8d15
+    predictor.safetensors: 9dc58508c6173f70a684fbb9f68962ec597085aee9a703b8850daa6c4479de19
+arms:
+  A0: {layout: tstststststs, role: reuse_completed_safe}
+  A1: {layout: cscscscscscs, role: first, temporal_conv_width: 896}
+  A2: {layout: xsxsxsxsxsxs, role: second, convnext_hidden_size: 2688}
+  A3_X: {layout: xsxstsxsxsts, role: offline_only, convnext_hidden_size: 2688}
+  A3_C: {layout: cscstscscsts, role: offline_only, temporal_conv_width: 896}
+temporal_conv_kernel: 7
+max_trunk_parameter_delta_fraction: 0.01
+training:
+  trainer: {seed: 42, max_steps: 11000, gradient_accumulation_steps: 2, mixed_precision: bf16, grad_clip: 1.0, strict_resume: true}
+  optimizer: {lr: 0.0005, stem_linear_lr_scale: 0.25, stem_conv_lr_scale: 1.0, stem_spectral_lr_scale: 0.5, betas: [0.9, 0.95], eps: 1.0e-8, weight_decay: 0.05}
+  scheduler: {decay: cosine, warmup_steps: 990, decay_steps: 11000, final_ratio: 0.1}
+  objective: {depths: [3, 7, 12], sigreg_weight: 0.05, sigreg_temporally_centered: true, momentum: 0.996, final_momentum: 0.9999}
+  masking: {span_choices: [3, 4, 5], channel_consistent: true, guard_span_prob: 0.0, long_span_prob: 0.0}
+  data: {data_seed: 42, augment_seed: 42, bucket_batch_sizes: {0: 32, 1: 24, 2: 16, 3: 8}}
+  stream: {growing: false, append_only: true, eof_policy: freeze_snapshot, sampling: {new_data_fraction: 1.0, historical_fraction: 0.0, max_window_exposure: 4}}
+  private_frozen_root: data/eeg_v0_3_29m_g2499
+pairing:
+  # The v0.1 donor was g2499; its frozen Safe view is generation 0.
+  world_size: 4
+  generation: 2499
+  synthetic_panel: {batches: 32, batch_size: 8, times: 30, channels: 8}
+  compare_steps: [20, 500, 8070, 11000]
+  require_equal: [window_order, mask_rng, valid_tokens, fresh_valid_tokens, effective_target_tokens]
+  # All new time layers use private, absolute-position seeds. Never copy a same-shaped attention wo to a mixer.
+  x_residual: pw2_normal_0.02_zero_bias_no_depth_division_gamma_0.1
+  c_residual: original_wo_div_sqrt_2_layer
+  gates: [matched_step0, strict_reload, context_audit, padding_and_leakage, musa_bf16, zero2_full_update]
+evaluation:
+  # Only the A1 contrast isolates the mixer. A2 is a full-block comparison.
+  hypotheses: {A1-A0: local_mixer_vs_attention, A2-A0: single_residual_block_vs_transformer}
+  primary: {dataset: EEGMMIDB, task: mi, split: locked_84, folds: 5, grouping: subject, metric: subject_macro_balanced_accuracy, checkpoint: FINAL, component: student, tap: final_norm, pooling: valid_mean}
+  readout: {preprocessing: native_p2, confound_filter: none, epoch_seconds: 4.0, classifier: frozen_linear, regularization: inner_subject_cv, c_grid: [0.001, 0.01, 0.1, 1.0, 10.0, 100.0], inner_folds: 4, seed: 42, development_21: diagnostics_only}
+  split:
+    file: evaluation/ablation_5m_v1/eegmmidb_splits_v1.json
+    fold_key: locked_eval_5folds
+    file_sha256: 8e7b302807756759dbc633a6a61b708de7c1d4c520b029d29ecc4f815ee7846c
+    assignment_sha256: 6cc3ab35b548ef52321fc8c859efa6ca38d9465ca368392984420b2fc9732e9e
+  report: [BA_final, BA_step0, BA_final_minus_step0, paired_delta_vs_A0_pp, paired_gain_delta_vs_A0_pp]
+  uncertainty: {unit: paired_subject, bootstrap: 10000, seed: 20261225, confidence: 0.95, practical_margin_pp: 1.0, test: paired_sign_flip, family: [A1-A0, A2-A0], correction: Holm}
+  interpretation: single_seed_transfer_scout_not_seed_generalization_or_ood
+  secondary: [EMA, fixed_panel_JEPA, reachable_vs_unreachable_loss, effective_rank, gram_vs_step0, endpoint_norms, peak_memory, valid_tokens_per_second, GPU_hours]
+  selection: no_dev_or_intermediate_checkpoint_selection

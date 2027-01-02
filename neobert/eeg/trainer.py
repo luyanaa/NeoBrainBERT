@@ -1129,6 +1129,7 @@ class EEGTrainer:
         self,
         out: Dict[str, torch.Tensor],
         *,
+        batch: EEGBatch,
         lrs_for_step: Dict[str, float],
         eff_wd_for_step: Dict[str, float],
         update_rel_norms: Dict[str, float],
@@ -1193,6 +1194,20 @@ class EEGTrainer:
                 "guard_min_context_dist_mean": float(getattr(self.masker, "last_guard_min_context_dist_mean", 0.0)),
             },
         }
+        from .scout_model import ScoutConfig
+
+        objective = self.accelerator.unwrap_model(self.objective)
+        config = getattr(objective.trunk, "config", None)
+        if isinstance(config, ScoutConfig):
+            from .scout_context import context_report
+
+            rec["rank0_last_microbatch_context"] = context_report(
+                batch.valid.cpu(), batch.mask.cpu(),
+                None if batch.jepa_mask is None else batch.jepa_mask.cpu(),
+                config.layer_types, kernel_size=config.temporal_conv_kernel,
+                depths=objective.depths,
+                mask_modes=None if batch.mask_modes is None else batch.mask_modes.cpu(),
+            )
         path = os.path.join(self.output_dir, "step_telemetry.jsonl")
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, sort_keys=True) + "\n")
@@ -1883,6 +1898,7 @@ class EEGTrainer:
                                 if self.step_telemetry:
                                     self._write_step_telemetry(
                                         out,
+                                        batch=batch,
                                         lrs_for_step=lrs_for_step,
                                         eff_wd_for_step=eff_wd_for_step,
                                         update_rel_norms=update_rel_norms,
@@ -2034,7 +2050,13 @@ def build_trainer(
     """
     model_cfg = _as_dict(_get(cfg, "model"))
     model_type = str(model_cfg.get("model_type", "neobert")).lower()
-    if model_type == "neobert_pilot":
+    if model_type == "neobert_scout":
+        from .scout_init import load_matched_scout
+
+        if initial_state_hook is not None:
+            raise ValueError("scout initialization is fixed by the matched step-0 bundle")
+        model, predictor_state = load_matched_scout(cfg, stream_consumer)
+    elif model_type == "neobert_pilot":
         from .pilot_model import build_pilot_trunk
 
         model, pilot_cfg = build_pilot_trunk(model_cfg)
@@ -2050,7 +2072,7 @@ def build_trainer(
         model_cfg.pop("model_type", None)
         model = LUNAEGNeoBERT(EEGModelConfig(**model_cfg))
     else:
-        raise ValueError("model.model_type must be 'neobert', 'luna' or 'neobert_pilot'")
+        raise ValueError(f"unsupported model.model_type: {model_type!r}")
 
     if initial_state_hook is not None:
         initial_state_hook(model)
@@ -2088,6 +2110,8 @@ def build_trainer(
     objective_cfg.setdefault("hidden_size", model_cfg["hidden_size"])
     objective_cfg.setdefault("patch_len", model_cfg["patch_len"])
     objective = EEGPretrainObjective(model, **objective_cfg)
+    if model_type == "neobert_scout":
+        objective.predictors.load_state_dict(predictor_state, strict=True)
     masker = EEGMasker(**_as_dict(_get(cfg, "masking")))
     schedule = MaskSchedule(**_as_dict(_get(cfg, "schedule")))
 

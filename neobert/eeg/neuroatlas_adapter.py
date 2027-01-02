@@ -168,7 +168,12 @@ def load_l1_trunk(
     raw_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     raw_cfg = dict(raw_cfg)
     model_type = str(raw_cfg.get("model_type", "neobert")).lower()
-    if model_type == "neobert_pilot":
+    if model_type == "neobert_scout":
+        from .scout_model import build_scout_trunk
+
+        model = build_scout_trunk(raw_cfg)
+        model_cfg = model.config
+    elif model_type == "neobert_pilot":
         from .pilot_model import build_pilot_trunk
 
         model, model_cfg = build_pilot_trunk(raw_cfg)
@@ -204,7 +209,7 @@ def load_l1_trunk(
     if not weight_path.is_file():
         raise FileNotFoundError(f"missing {weight_name} in {bundle}")
 
-    if model_type != "neobert_pilot":
+    if model is None:
         if model_type in ("luna", "lunaegneobert", "luna_neobert"):
             model = LUNAEGNeoBERT(model_cfg)
         else:
