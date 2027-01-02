@@ -2158,6 +2158,7 @@ def build_trainer(
     stem_linear_lr_scale = float(optimizer_cfg.pop("stem_linear_lr_scale", 1.0))
     stem_conv_lr_scale = float(optimizer_cfg.pop("stem_conv_lr_scale", 1.0))
     stem_spectral_lr_scale = float(optimizer_cfg.pop("stem_spectral_lr_scale", 1.0))
+    force_branch_param_groups = bool(optimizer_cfg.pop("force_branch_param_groups", False))
     for _sname, _sval in (
         ("stem_linear_lr_scale", stem_linear_lr_scale),
         ("stem_conv_lr_scale", stem_conv_lr_scale),
@@ -2181,7 +2182,7 @@ def build_trainer(
         )
         parameters.append((name, parameter, no_decay))
 
-    use_branch_scales = (
+    use_branch_scales = bool(force_branch_param_groups) or (
         stem_linear_lr_scale != 1.0
         or stem_conv_lr_scale != 1.0
         or stem_spectral_lr_scale != 1.0
