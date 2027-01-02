@@ -1,0 +1,4324 @@
+{
+  "arms": {
+    "A0_TS": {
+      "depths": [
+        3,
+        7,
+        12
+      ],
+      "empirical_verification": {
+        "device": "musa:0",
+        "dtype": "torch.float32",
+        "eps": 0.01,
+        "panels": {
+          "J4": {
+            "depths": {
+              "12": {
+                "reachable_perturbation": {
+                  "frac_gt_1e-6": 1.0,
+                  "max": 138.11154174804688,
+                  "mean": 39.42062622168814,
+                  "median": 38.46154594421387,
+                  "n": 2982
+                },
+                "unreachable_max_abs_grad_on_visible_keys": null,
+                "unreachable_perturbation": {
+                  "frac_gt_1e-6": null,
+                  "max": null,
+                  "mean": null,
+                  "median": null,
+                  "n": 0
+                }
+              },
+              "3": {
+                "reachable_perturbation": {
+                  "frac_gt_1e-6": 1.0,
+                  "max": 11.066215515136719,
+                  "mean": 2.0893615286155165,
+                  "median": 1.9309685230255127,
+                  "n": 2982
+                },
+                "unreachable_max_abs_grad_on_visible_keys": null,
+                "unreachable_perturbation": {
+                  "frac_gt_1e-6": null,
+                  "max": null,
+                  "mean": null,
+                  "median": null,
+                  "n": 0
+                }
+              },
+              "7": {
+                "reachable_perturbation": {
+                  "frac_gt_1e-6": 1.0,
+                  "max": 19.579177856445312,
+                  "mean": 4.554898970403742,
+                  "median": 4.433206558227539,
+                  "n": 2982
+                },
+                "unreachable_max_abs_grad_on_visible_keys": null,
+                "unreachable_perturbation": {
+                  "frac_gt_1e-6": null,
+                  "max": null,
+                  "mean": null,
+                  "median": null,
+                  "n": 0
+                }
+              }
+            }
+          },
+          "M_train_span345": {
+            "depths": {
+              "12": {
+                "reachable_perturbation": {
+                  "frac_gt_1e-6": 1.0,
+                  "max": 89.38848876953125,
+                  "mean": 40.41693541373629,
+                  "median": 39.69186019897461,
+                  "n": 6407
+                },
+                "unreachable_max_abs_grad_on_visible_keys": null,
+                "unreachable_perturbation": {
+                  "frac_gt_1e-6": null,
+                  "max": null,
+                  "mean": null,
+                  "median": null,
+                  "n": 0
+                }
+              },
+              "3": {
+                "reachable_perturbation": {
+                  "frac_gt_1e-6": 1.0,
+                  "max": 8.051933288574219,
+                  "mean": 2.2774522938630835,
+                  "median": 2.1087939739227295,
+                  "n": 6407
+                },
+                "unreachable_max_abs_grad_on_visible_keys": null,
+                "unreachable_perturbation": {
+                  "frac_gt_1e-6": null,
+                  "max": null,
+                  "mean": null,
+                  "median": null,
+                  "n": 0
+                }
+              },
+              "7": {
+                "reachable_perturbation": {
+                  "frac_gt_1e-6": 1.0,
+                  "max": 14.644234657287598,
+                  "mean": 4.8331252292033495,
+                  "median": 4.682510852813721,
+                  "n": 6407
+                },
+                "unreachable_max_abs_grad_on_visible_keys": null,
+                "unreachable_perturbation": {
+                  "frac_gt_1e-6": null,
+                  "max": null,
+                  "mean": null,
+                  "median": null,
+                  "n": 0
+                }
+              }
+            }
+          }
+        }
+      },
+      "kernel_size": 7,
+      "layer_types": [
+        "t",
+        "s",
+        "t",
+        "s",
+        "t",
+        "s",
+        "t",
+        "s",
+        "t",
+        "s",
+        "t",
+        "s"
+      ],
+      "panels": {
+        "J1": {
+          "depths": {
+            "12": {
+              "all": {
+                "cosine": 0.6767903537175146,
+                "count": 639234,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.3608133034123342,
+                "pred_var": 0.31444140299096185,
+                "smooth_l1": 0.24933544615347544,
+                "target_var": 0.8714795159080402
+              },
+              "dist_1": {
+                "cosine": 0.6794569971967193,
+                "count": 584863,
+                "frac": 0.9149435105141466,
+                "pred_to_target_var_ratio": 0.3631645315356819,
+                "pred_var": 0.3164652950744395,
+                "smooth_l1": 0.24794665189646167,
+                "target_var": 0.8714102496084366
+              },
+              "dist_2": {
+                "cosine": 0.6521735900994332,
+                "count": 48648,
+                "frac": 0.07610358648006833,
+                "pred_to_target_var_ratio": 0.3423256552673543,
+                "pred_var": 0.2983135781381987,
+                "smooth_l1": 0.2620987506453766,
+                "target_var": 0.8714321393914153
+              },
+              "dist_3": {
+                "cosine": 0.6193917181180871,
+                "count": 4600,
+                "frac": 0.0071961128475644285,
+                "pred_to_target_var_ratio": 0.28226992949465546,
+                "pred_var": 0.24390881811684853,
+                "smooth_l1": 0.2799297624858825,
+                "target_var": 0.8640977753227758
+              },
+              "dist_ge3": {
+                "cosine": 0.6135258478820896,
+                "count": 5723,
+                "frac": 0.00895290300578505,
+                "pred_to_target_var_ratio": 0.2745128981085984,
+                "pred_var": 0.23650587365854037,
+                "smooth_l1": 0.2827704314994537,
+                "target_var": 0.8615474000969444
+              },
+              "dist_ge4": {
+                "cosine": 0.5894982133289585,
+                "count": 1123,
+                "frac": 0.0017567901582206202,
+                "pred_to_target_var_ratio": 0.24037162399715434,
+                "pred_var": 0.20241197604690228,
+                "smooth_l1": 0.2944062829601478,
+                "target_var": 0.8420793298351162
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.6767903537175146,
+                "count": 639234,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.3608133034123342,
+                "pred_var": 0.31444140299096185,
+                "smooth_l1": 0.24933544615347544,
+                "target_var": 0.8714795159080402
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            },
+            "3": {
+              "all": {
+                "cosine": 0.9366963493412501,
+                "count": 639234,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.4701324841887676,
+                "pred_var": 0.1034816216458499,
+                "smooth_l1": 0.06064214826376442,
+                "target_var": 0.2201116177377353
+              },
+              "dist_1": {
+                "cosine": 0.9387626059043755,
+                "count": 584863,
+                "frac": 0.9149435105141466,
+                "pred_to_target_var_ratio": 0.48170447519875,
+                "pred_var": 0.10501009068142272,
+                "smooth_l1": 0.058861037697367974,
+                "target_var": 0.2179969173798849
+              },
+              "dist_2": {
+                "cosine": 0.916427778758573,
+                "count": 48648,
+                "frac": 0.07610358648006833,
+                "pred_to_target_var_ratio": 0.36738631829130175,
+                "pred_var": 0.0870876773156342,
+                "smooth_l1": 0.0781495731343561,
+                "target_var": 0.23704659912398293
+              },
+              "dist_3": {
+                "cosine": 0.8996161855044572,
+                "count": 4600,
+                "frac": 0.0071961128475644285,
+                "pred_to_target_var_ratio": 0.29399897604581077,
+                "pred_var": 0.07630182837113181,
+                "smooth_l1": 0.09206714876158081,
+                "target_var": 0.25953093237726954
+              },
+              "dist_ge3": {
+                "cosine": 0.8978263569236448,
+                "count": 5723,
+                "frac": 0.00895290300578505,
+                "pred_to_target_var_ratio": 0.2935583953236004,
+                "pred_var": 0.07739795563803377,
+                "smooth_l1": 0.09384248536402334,
+                "target_var": 0.2636543763387012
+              },
+              "dist_ge4": {
+                "cosine": 0.8904948705875332,
+                "count": 1123,
+                "frac": 0.0017567901582206202,
+                "pred_to_target_var_ratio": 0.28009600621568465,
+                "pred_var": 0.07496938594511955,
+                "smooth_l1": 0.10111456388941006,
+                "target_var": 0.26765603322237397
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.9366963493412501,
+                "count": 639234,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.4701324841887676,
+                "pred_var": 0.1034816216458499,
+                "smooth_l1": 0.06064214826376442,
+                "target_var": 0.2201116177377353
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            },
+            "7": {
+              "all": {
+                "cosine": 0.9103777550621439,
+                "count": 639234,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.6113723346965421,
+                "pred_var": 0.2536455327371864,
+                "smooth_l1": 0.08408813761685204,
+                "target_var": 0.41487898346444596
+              },
+              "dist_1": {
+                "cosine": 0.9121776675013245,
+                "count": 584863,
+                "frac": 0.9149435105141466,
+                "pred_to_target_var_ratio": 0.6184726206333188,
+                "pred_var": 0.25491399502302076,
+                "smooth_l1": 0.08262776097769535,
+                "target_var": 0.4121669844689126
+              },
+              "dist_2": {
+                "cosine": 0.8943253419956395,
+                "count": 48648,
+                "frac": 0.07610358648006833,
+                "pred_to_target_var_ratio": 0.5487892761403117,
+                "pred_var": 0.23897540001694637,
+                "smooth_l1": 0.09709436433647692,
+                "target_var": 0.4354593108992281
+              },
+              "dist_3": {
+                "cosine": 0.866408696356027,
+                "count": 4600,
+                "frac": 0.0071961128475644285,
+                "pred_to_target_var_ratio": 0.4881982537359168,
+                "pred_var": 0.23015306589745027,
+                "smooth_l1": 0.11982610128576988,
+                "target_var": 0.47143361152198626
+              },
+              "dist_ge3": {
+                "cosine": 0.8628880993669608,
+                "count": 5723,
+                "frac": 0.00895290300578505,
+                "pred_to_target_var_ratio": 0.47985316104938824,
+                "pred_var": 0.2295786912913698,
+                "smooth_l1": 0.12277317519371125,
+                "target_var": 0.4784353004767238
+              },
+              "dist_ge4": {
+                "cosine": 0.8484671296334543,
+                "count": 1123,
+                "frac": 0.0017567901582206202,
+                "pred_to_target_var_ratio": 0.44176674905927704,
+                "pred_var": 0.2161780676334219,
+                "smooth_l1": 0.13484488924565532,
+                "target_var": 0.48934888851133235
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.9103777550621439,
+                "count": 639234,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.6113723346965421,
+                "pred_var": 0.2536455327371864,
+                "smooth_l1": 0.08408813761685204,
+                "target_var": 0.41487898346444596
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            }
+          },
+          "macro_all_smooth_l1": 0.13135524401136398,
+          "macro_reachable_smooth_l1": 0.13135524401136398,
+          "macro_unreachable_smooth_l1": null,
+          "masked_fraction": 0.3,
+          "masked_tokens": 639234,
+          "valid_tokens": 2130780
+        },
+        "J2": {
+          "depths": {
+            "12": {
+              "all": {
+                "cosine": 0.6275168697908692,
+                "count": 1278468,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.32741431703649876,
+                "pred_var": 0.28525830603281643,
+                "smooth_l1": 0.2756237869791321,
+                "target_var": 0.8712456700572964
+              },
+              "dist_1": {
+                "cosine": 0.6378376424322595,
+                "count": 828259,
+                "frac": 0.6478527425011811,
+                "pred_to_target_var_ratio": 0.34334086028616745,
+                "pred_var": 0.29900470834297516,
+                "smooth_l1": 0.27050018784158475,
+                "target_var": 0.8708684078375086
+              },
+              "dist_2": {
+                "cosine": 0.6149324761371415,
+                "count": 293817,
+                "frac": 0.22981959657965628,
+                "pred_to_target_var_ratio": 0.30878195698488003,
+                "pred_var": 0.2689875585911067,
+                "smooth_l1": 0.2819417917833345,
+                "target_var": 0.8711245994346686
+              },
+              "dist_3": {
+                "cosine": 0.6018131122890185,
+                "count": 100856,
+                "frac": 0.07888816927760413,
+                "pred_to_target_var_ratio": 0.2830944893594341,
+                "pred_var": 0.24670384555397162,
+                "smooth_l1": 0.28841694200399176,
+                "target_var": 0.8714540721445881
+              },
+              "dist_ge3": {
+                "cosine": 0.5965001603710517,
+                "count": 156392,
+                "frac": 0.12232766091916263,
+                "pred_to_target_var_ratio": 0.2773307730378095,
+                "pred_var": 0.24198435428028092,
+                "smooth_l1": 0.2908888624272061,
+                "target_var": 0.8725477942085075
+              },
+              "dist_ge4": {
+                "cosine": 0.5868515830773574,
+                "count": 55536,
+                "frac": 0.04343949164155849,
+                "pred_to_target_var_ratio": 0.26641734421256613,
+                "pred_var": 0.23267068344019964,
+                "smooth_l1": 0.29537798472320875,
+                "target_var": 0.8733315923101422
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.6275168697908692,
+                "count": 1278468,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.32741431703649876,
+                "pred_var": 0.28525830603281643,
+                "smooth_l1": 0.2756237869791321,
+                "target_var": 0.8712456700572964
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            },
+            "3": {
+              "all": {
+                "cosine": 0.92506163126767,
+                "count": 1278468,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.48205850601398403,
+                "pred_var": 0.10583341840977313,
+                "smooth_l1": 0.07105271242995548,
+                "target_var": 0.21954475875735924
+              },
+              "dist_1": {
+                "cosine": 0.9308132892194357,
+                "count": 828259,
+                "frac": 0.6478527425011811,
+                "pred_to_target_var_ratio": 0.5319933019557203,
+                "pred_var": 0.11517593640904508,
+                "smooth_l1": 0.06607143509078403,
+                "target_var": 0.21649884685696963
+              },
+              "dist_2": {
+                "cosine": 0.9169024862798248,
+                "count": 293817,
+                "frac": 0.22981959657965628,
+                "pred_to_target_var_ratio": 0.41479990588712434,
+                "pred_var": 0.09159558341654925,
+                "smooth_l1": 0.07816788289264982,
+                "target_var": 0.22081871793257907
+              },
+              "dist_3": {
+                "cosine": 0.9120840774781832,
+                "count": 100856,
+                "frac": 0.07888816927760413,
+                "pred_to_target_var_ratio": 0.36408293390065505,
+                "pred_var": 0.08304507161026208,
+                "smooth_l1": 0.08213975521217773,
+                "target_var": 0.22809383214023993
+              },
+              "dist_ge3": {
+                "cosine": 0.9099293691775727,
+                "count": 156392,
+                "frac": 0.12232766091916263,
+                "pred_to_target_var_ratio": 0.3549365614912493,
+                "pred_var": 0.08232939312583104,
+                "smooth_l1": 0.08406636894424874,
+                "target_var": 0.23195523385905345
+              },
+              "dist_ge4": {
+                "cosine": 0.9060162994092976,
+                "count": 55536,
+                "frac": 0.04343949164155849,
+                "pred_to_target_var_ratio": 0.33860890828206625,
+                "pred_var": 0.08047934478543767,
+                "smooth_l1": 0.08756519027637359,
+                "target_var": 0.2376763954431972
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.92506163126767,
+                "count": 1278468,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.48205850601398403,
+                "pred_var": 0.10583341840977313,
+                "smooth_l1": 0.07105271242995548,
+                "target_var": 0.21954475875735924
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            },
+            "7": {
+              "all": {
+                "cosine": 0.8946657131702566,
+                "count": 1278468,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.5783373246922263,
+                "pred_var": 0.23959318690609469,
+                "smooth_l1": 0.09759785802895123,
+                "target_var": 0.4142793084184891
+              },
+              "dist_1": {
+                "cosine": 0.8998538670348243,
+                "count": 828259,
+                "frac": 0.6478527425011811,
+                "pred_to_target_var_ratio": 0.6035758926639687,
+                "pred_var": 0.2474465430935548,
+                "smooth_l1": 0.09336222560101312,
+                "target_var": 0.4099675717686702
+              },
+              "dist_2": {
+                "cosine": 0.889309393217753,
+                "count": 293817,
+                "frac": 0.22981959657965628,
+                "pred_to_target_var_ratio": 0.5456809161380464,
+                "pred_var": 0.2266183735780031,
+                "smooth_l1": 0.10202899327763228,
+                "target_var": 0.4152946655746216
+              },
+              "dist_3": {
+                "cosine": 0.8814985971291192,
+                "count": 100856,
+                "frac": 0.07888816927760413,
+                "pred_to_target_var_ratio": 0.5167276125670203,
+                "pred_var": 0.22022732306556747,
+                "smooth_l1": 0.1082360452979075,
+                "target_var": 0.4261961577232409
+              },
+              "dist_ge3": {
+                "cosine": 0.8772520492360918,
+                "count": 156392,
+                "frac": 0.12232766091916263,
+                "pred_to_target_var_ratio": 0.5091537184951729,
+                "pred_var": 0.22060953435821565,
+                "smooth_l1": 0.11170510122696102,
+                "target_var": 0.43328669976178746
+              },
+              "dist_ge4": {
+                "cosine": 0.869540120984525,
+                "count": 55536,
+                "frac": 0.04343949164155849,
+                "pred_to_target_var_ratio": 0.4951326650490776,
+                "pred_var": 0.21995512923605334,
+                "smooth_l1": 0.1180050703942415,
+                "target_var": 0.4442347369956926
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.8946657131702566,
+                "count": 1278468,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.5783373246922263,
+                "pred_var": 0.23959318690609469,
+                "smooth_l1": 0.09759785802895123,
+                "target_var": 0.4142793084184891
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            }
+          },
+          "macro_all_smooth_l1": 0.14809145247934627,
+          "macro_reachable_smooth_l1": 0.14809145247934627,
+          "macro_unreachable_smooth_l1": null,
+          "masked_fraction": 0.6,
+          "masked_tokens": 1278468,
+          "valid_tokens": 2130780
+        },
+        "J3": {
+          "depths": {
+            "12": {
+              "all": {
+                "cosine": -0.015605377077783108,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.26014439811556045,
+                "pred_var": 0.22610102542259547,
+                "smooth_l1": 0.5737409432330767,
+                "target_var": 0.8691366297349891
+              },
+              "dist_1": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_2": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_3": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_ge3": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_ge4": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_inf": {
+                "cosine": -0.015605377077783108,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.26014439811556045,
+                "pred_var": 0.22610102542259547,
+                "smooth_l1": 0.5737409432330767,
+                "target_var": 0.8691366297349891
+              },
+              "reachable": {
+                "cosine": -0.015605377077783108,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.26014439811556045,
+                "pred_var": 0.22610102542259547,
+                "smooth_l1": 0.5737409432330767,
+                "target_var": 0.8691366297349891
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            },
+            "3": {
+              "all": {
+                "cosine": 0.1712549284347013,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.16755431811711125,
+                "pred_var": 0.035780333669266404,
+                "smooth_l1": 0.3201069770470816,
+                "target_var": 0.21354468253249026
+              },
+              "dist_1": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_2": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_3": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_ge3": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_ge4": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_inf": {
+                "cosine": 0.1712549284347013,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.16755431811711125,
+                "pred_var": 0.035780333669266404,
+                "smooth_l1": 0.3201069770470816,
+                "target_var": 0.21354468253249026
+              },
+              "reachable": {
+                "cosine": 0.1712549284347013,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.16755431811711125,
+                "pred_var": 0.035780333669266404,
+                "smooth_l1": 0.3201069770470816,
+                "target_var": 0.21354468253249026
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            },
+            "7": {
+              "all": {
+                "cosine": 0.03319906361558063,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.1943583166248324,
+                "pred_var": 0.07774702769723793,
+                "smooth_l1": 0.384252454729683,
+                "target_var": 0.40001904239226416
+              },
+              "dist_1": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_2": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_3": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_ge3": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_ge4": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_inf": {
+                "cosine": 0.03319906361558063,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.1943583166248324,
+                "pred_var": 0.07774702769723793,
+                "smooth_l1": 0.384252454729683,
+                "target_var": 0.40001904239226416
+              },
+              "reachable": {
+                "cosine": 0.03319906361558063,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.1943583166248324,
+                "pred_var": 0.07774702769723793,
+                "smooth_l1": 0.384252454729683,
+                "target_var": 0.40001904239226416
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            }
+          },
+          "macro_all_smooth_l1": 0.4260334583366137,
+          "macro_reachable_smooth_l1": 0.4260334583366137,
+          "macro_unreachable_smooth_l1": null,
+          "masked_fraction": 0.3399036972376313,
+          "masked_tokens": 724260,
+          "valid_tokens": 2130780
+        },
+        "J4": {
+          "depths": {
+            "12": {
+              "all": {
+                "cosine": 0.6877223972909954,
+                "count": 426156,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.37686693616422834,
+                "pred_var": 0.327629532534713,
+                "smooth_l1": 0.24309359627890947,
+                "target_var": 0.8693506940920415
+              },
+              "dist_1": {
+                "cosine": 0.7172316329977877,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.42516710181327627,
+                "pred_var": 0.3695726796166833,
+                "smooth_l1": 0.22593763979601658,
+                "target_var": 0.8692410067488975
+              },
+              "dist_2": {
+                "cosine": 0.6849249232484068,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.3753988864022713,
+                "pred_var": 0.32606777468832376,
+                "smooth_l1": 0.2448843028252845,
+                "target_var": 0.8685901490366034
+              },
+              "dist_3": {
+                "cosine": 0.6699274726245513,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.3407712744004983,
+                "pred_var": 0.2960368056515277,
+                "smooth_l1": 0.25368948308287254,
+                "target_var": 0.8687258225398554
+              },
+              "dist_ge3": {
+                "cosine": 0.6636477449199611,
+                "count": 152060,
+                "frac": 0.35681769117412404,
+                "pred_to_target_var_ratio": 0.3345071342840055,
+                "pred_var": 0.2910172602737083,
+                "smooth_l1": 0.2569419272213598,
+                "target_var": 0.8699882018857835
+              },
+              "dist_ge4": {
+                "cosine": 0.6063186668758865,
+                "count": 15012,
+                "frac": 0.03522653676118605,
+                "pred_to_target_var_ratio": 0.27181878114161945,
+                "pred_var": 0.23596532299874537,
+                "smooth_l1": 0.2866342295762256,
+                "target_var": 0.8680979364549715
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.6877223972909954,
+                "count": 426156,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.37686693616422834,
+                "pred_var": 0.327629532534713,
+                "smooth_l1": 0.24309359627890947,
+                "target_var": 0.8693506940920415
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            },
+            "3": {
+              "all": {
+                "cosine": 0.9342409557724611,
+                "count": 426156,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.3918138581921624,
+                "pred_var": 0.08376650424972847,
+                "smooth_l1": 0.06286416374912913,
+                "target_var": 0.21379158112535612
+              },
+              "dist_1": {
+                "cosine": 0.9467877149512323,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.49192000157573207,
+                "pred_var": 0.10453208388758425,
+                "smooth_l1": 0.051568707752486606,
+                "target_var": 0.21249813699939854
+              },
+              "dist_2": {
+                "cosine": 0.9314546011130396,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.3709083014542086,
+                "pred_var": 0.07900710374369896,
+                "smooth_l1": 0.06548267088613664,
+                "target_var": 0.21300980170553818
+              },
+              "dist_3": {
+                "cosine": 0.9266212003103427,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.3214192575431914,
+                "pred_var": 0.06832934377738963,
+                "smooth_l1": 0.06963790393911842,
+                "target_var": 0.2125863406557329
+              },
+              "dist_ge3": {
+                "cosine": 0.9254441540883777,
+                "count": 152060,
+                "frac": 0.35681769117412404,
+                "pred_to_target_var_ratio": 0.3210132545610219,
+                "pred_var": 0.06919793896655965,
+                "smooth_l1": 0.07068448854627718,
+                "target_var": 0.21556100249251767
+              },
+              "dist_ge4": {
+                "cosine": 0.9146986246553701,
+                "count": 15012,
+                "frac": 0.03522653676118605,
+                "pred_to_target_var_ratio": 0.301699549614071,
+                "pred_var": 0.07028749616269897,
+                "smooth_l1": 0.08023900092824353,
+                "target_var": 0.2329718299301724
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.9342409557724611,
+                "count": 426156,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.3918138581921624,
+                "pred_var": 0.08376650424972847,
+                "smooth_l1": 0.06286416374912913,
+                "target_var": 0.21379158112535612
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            },
+            "7": {
+              "all": {
+                "cosine": 0.9205383734602406,
+                "count": 426156,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.6008894821089614,
+                "pred_var": 0.24085812459751374,
+                "smooth_l1": 0.07547548149176847,
+                "target_var": 0.40083598027405326
+              },
+              "dist_1": {
+                "cosine": 0.9323806034538167,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.6594709497934523,
+                "pred_var": 0.26346950838229055,
+                "smooth_l1": 0.06492085909974007,
+                "target_var": 0.3995164737200475
+              },
+              "dist_2": {
+                "cosine": 0.9195924939503012,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.5952683598543677,
+                "pred_var": 0.23722315841497948,
+                "smooth_l1": 0.07644256733009537,
+                "target_var": 0.39851464383730406
+              },
+              "dist_3": {
+                "cosine": 0.9143198403381896,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.5614424557265979,
+                "pred_var": 0.2230578034767725,
+                "smooth_l1": 0.08108521935762525,
+                "target_var": 0.39729415045411803
+              },
+              "dist_ge3": {
+                "cosine": 0.9107177611198862,
+                "count": 152060,
+                "frac": 0.35681769117412404,
+                "pred_to_target_var_ratio": 0.5532261791303614,
+                "pred_var": 0.22348455406561665,
+                "smooth_l1": 0.08411649672125149,
+                "target_var": 0.40396597720108085
+              },
+              "dist_ge4": {
+                "cosine": 0.8778335513860234,
+                "count": 15012,
+                "frac": 0.03522653676118605,
+                "pred_to_target_var_ratio": 0.47206323171103987,
+                "pred_var": 0.21038857009149572,
+                "smooth_l1": 0.11178972611395861,
+                "target_var": 0.44567879037924973
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.9205383734602406,
+                "count": 426156,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.6008894821089614,
+                "pred_var": 0.24085812459751374,
+                "smooth_l1": 0.07547548149176847,
+                "target_var": 0.40083598027405326
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            }
+          },
+          "macro_all_smooth_l1": 0.1271444138399357,
+          "macro_reachable_smooth_l1": 0.1271444138399357,
+          "macro_unreachable_smooth_l1": null,
+          "masked_fraction": 0.2,
+          "masked_tokens": 426156,
+          "valid_tokens": 2130780
+        },
+        "M_train_span345": {
+          "depths": {
+            "12": {
+              "all": {
+                "cosine": 0.6718374846431626,
+                "count": 890114,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.36514936336629494,
+                "pred_var": 0.3177468041206114,
+                "smooth_l1": 0.25185935165663736,
+                "target_var": 0.8701830976543912
+              },
+              "dist_1": {
+                "cosine": 0.6997629756355254,
+                "count": 336248,
+                "frac": 0.37775835454784445,
+                "pred_to_target_var_ratio": 0.40727557773874073,
+                "pred_var": 0.35450262826688594,
+                "smooth_l1": 0.23627415256442377,
+                "target_var": 0.8704244684523962
+              },
+              "dist_2": {
+                "cosine": 0.6684928787224753,
+                "count": 296410,
+                "frac": 0.33300228959436656,
+                "pred_to_target_var_ratio": 0.35929030432915116,
+                "pred_var": 0.3122996426068945,
+                "smooth_l1": 0.2539561293532337,
+                "target_var": 0.8692125527573163
+              },
+              "dist_3": {
+                "cosine": 0.6490971651148615,
+                "count": 142093,
+                "frac": 0.1596346086006961,
+                "pred_to_target_var_ratio": 0.3283561554118461,
+                "pred_var": 0.28552975672348707,
+                "smooth_l1": 0.26471046527652814,
+                "target_var": 0.8695733337642374
+              },
+              "dist_ge3": {
+                "cosine": 0.6392163061886724,
+                "count": 257456,
+                "frac": 0.289239355857789,
+                "pred_to_target_var_ratio": 0.31667347152673125,
+                "pred_var": 0.2757320559048788,
+                "smooth_l1": 0.26980022124344877,
+                "target_var": 0.8707140973177588
+              },
+              "dist_ge4": {
+                "cosine": 0.6270460211600242,
+                "count": 115363,
+                "frac": 0.12960474725709292,
+                "pred_to_target_var_ratio": 0.30201467729233206,
+                "pred_var": 0.2632722754996729,
+                "smooth_l1": 0.276069291692334,
+                "target_var": 0.8717201357894311
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.6718374846431626,
+                "count": 890114,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.36514936336629494,
+                "pred_var": 0.3177468041206114,
+                "smooth_l1": 0.25185935165663736,
+                "target_var": 0.8701830976543912
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            },
+            "3": {
+              "all": {
+                "cosine": 0.933862637176787,
+                "count": 890114,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.4149594085648614,
+                "pred_var": 0.08877421181776285,
+                "smooth_l1": 0.0632203748252222,
+                "target_var": 0.21393468851517014
+              },
+              "dist_1": {
+                "cosine": 0.9449644255061235,
+                "count": 336248,
+                "frac": 0.37775835454784445,
+                "pred_to_target_var_ratio": 0.5075360918716506,
+                "pred_var": 0.10700465522900941,
+                "smooth_l1": 0.053259248992341815,
+                "target_var": 0.21083161757897115
+              },
+              "dist_2": {
+                "cosine": 0.9316530756282604,
+                "count": 296410,
+                "frac": 0.33300228959436656,
+                "pred_to_target_var_ratio": 0.3878146742463442,
+                "pred_var": 0.0815323575702919,
+                "smooth_l1": 0.06534465749990205,
+                "target_var": 0.2102353597855393
+              },
+              "dist_3": {
+                "cosine": 0.9239790735638522,
+                "count": 142093,
+                "frac": 0.1596346086006961,
+                "pred_to_target_var_ratio": 0.33146000619035254,
+                "pred_var": 0.07223289087146206,
+                "smooth_l1": 0.07196299300237127,
+                "target_var": 0.21792339806444036
+              },
+              "dist_ge3": {
+                "cosine": 0.9219071291223633,
+                "count": 257456,
+                "frac": 0.289239355857789,
+                "pred_to_target_var_ratio": 0.32870548155619433,
+                "pred_var": 0.07292569284845117,
+                "smooth_l1": 0.07378431404910687,
+                "target_var": 0.22185724589440425
+              },
+              "dist_ge4": {
+                "cosine": 0.9193551181412845,
+                "count": 115363,
+                "frac": 0.12960474725709292,
+                "pred_to_target_var_ratio": 0.32414765753730285,
+                "pred_var": 0.0733525126903009,
+                "smooth_l1": 0.07602764149771767,
+                "target_var": 0.22629351465191294
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.933862637176787,
+                "count": 890114,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.4149594085648614,
+                "pred_var": 0.08877421181776285,
+                "smooth_l1": 0.0632203748252222,
+                "target_var": 0.21393468851517014
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            },
+            "7": {
+              "all": {
+                "cosine": 0.9140893499721753,
+                "count": 890114,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.5940051440843896,
+                "pred_var": 0.24084857099805854,
+                "smooth_l1": 0.08097855568366852,
+                "target_var": 0.40546546338299294
+              },
+              "dist_1": {
+                "cosine": 0.9258075798608084,
+                "count": 336248,
+                "frac": 0.37775835454784445,
+                "pred_to_target_var_ratio": 0.644577075884007,
+                "pred_var": 0.25926642179172793,
+                "smooth_l1": 0.0707784217579861,
+                "target_var": 0.4022271835158833
+              },
+              "dist_2": {
+                "cosine": 0.9142322906682553,
+                "count": 296410,
+                "frac": 0.33300228959436656,
+                "pred_to_target_var_ratio": 0.5866290328161353,
+                "pred_var": 0.2341384758401996,
+                "smooth_l1": 0.08106275164645366,
+                "target_var": 0.39912527805896136
+              },
+              "dist_3": {
+                "cosine": 0.9039053923944796,
+                "count": 142093,
+                "frac": 0.1596346086006961,
+                "pred_to_target_var_ratio": 0.5495166357143625,
+                "pred_var": 0.2243668497206825,
+                "smooth_l1": 0.08980818594700195,
+                "target_var": 0.4082985575659767
+              },
+              "dist_ge3": {
+                "cosine": 0.898620292595298,
+                "count": 257456,
+                "frac": 0.289239355857789,
+                "pred_to_target_var_ratio": 0.537643517545507,
+                "pred_var": 0.2238899434147968,
+                "smooth_l1": 0.09420340879064452,
+                "target_var": 0.4164282393600075
+              },
+              "dist_ge4": {
+                "cosine": 0.8921106130890418,
+                "count": 115363,
+                "frac": 0.12960474725709292,
+                "pred_to_target_var_ratio": 0.5225268913959549,
+                "pred_var": 0.2224522329567309,
+                "smooth_l1": 0.09961701985795898,
+                "target_var": 0.4257239897499618
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.9140893499721753,
+                "count": 890114,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.5940051440843896,
+                "pred_var": 0.24084857099805854,
+                "smooth_l1": 0.08097855568366852,
+                "target_var": 0.40546546338299294
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            }
+          },
+          "macro_all_smooth_l1": 0.13201942738850936,
+          "macro_reachable_smooth_l1": 0.13201942738850936,
+          "macro_unreachable_smooth_l1": null,
+          "masked_fraction": 0.4177409211650194,
+          "masked_tokens": 890114,
+          "valid_tokens": 2130780
+        }
+      }
+    },
+    "A1_CONV": {
+      "depths": [
+        3,
+        7,
+        12
+      ],
+      "empirical_verification": {
+        "device": "musa:0",
+        "dtype": "torch.float32",
+        "eps": 0.01,
+        "panels": {
+          "J4": {
+            "depths": {
+              "12": {
+                "reachable_perturbation": {
+                  "frac_gt_1e-6": 1.0,
+                  "max": 162.1625518798828,
+                  "mean": 52.10086150014502,
+                  "median": 49.131858825683594,
+                  "n": 2925
+                },
+                "unreachable_max_abs_grad_on_visible_keys": null,
+                "unreachable_perturbation": {
+                  "frac_gt_1e-6": 0.0,
+                  "max": 0.0,
+                  "mean": 0.0,
+                  "median": 0.0,
+                  "n": 57
+                }
+              },
+              "3": {
+                "reachable_perturbation": {
+                  "frac_gt_1e-6": 1.0,
+                  "max": 8.56458854675293,
+                  "mean": 2.7444914407505947,
+                  "median": 2.4689748287200928,
+                  "n": 2925
+                },
+                "unreachable_max_abs_grad_on_visible_keys": null,
+                "unreachable_perturbation": {
+                  "frac_gt_1e-6": 0.0,
+                  "max": 0.0,
+                  "mean": 0.0,
+                  "median": 0.0,
+                  "n": 57
+                }
+              },
+              "7": {
+                "reachable_perturbation": {
+                  "frac_gt_1e-6": 1.0,
+                  "max": 14.14016342163086,
+                  "mean": 5.0001851813406,
+                  "median": 4.597815990447998,
+                  "n": 2925
+                },
+                "unreachable_max_abs_grad_on_visible_keys": null,
+                "unreachable_perturbation": {
+                  "frac_gt_1e-6": 0.0,
+                  "max": 0.0,
+                  "mean": 0.0,
+                  "median": 0.0,
+                  "n": 57
+                }
+              }
+            }
+          },
+          "M_train_span345": {
+            "depths": {
+              "12": {
+                "reachable_perturbation": {
+                  "frac_gt_1e-6": 1.0,
+                  "max": 137.88706970214844,
+                  "mean": 51.693517419335606,
+                  "median": 49.98623847961426,
+                  "n": 5824
+                },
+                "unreachable_max_abs_grad_on_visible_keys": 0.0,
+                "unreachable_perturbation": {
+                  "frac_gt_1e-6": 0.0,
+                  "max": 0.0,
+                  "mean": 0.0,
+                  "median": 0.0,
+                  "n": 583
+                }
+              },
+              "3": {
+                "reachable_perturbation": {
+                  "frac_gt_1e-6": 1.0,
+                  "max": 11.96629524230957,
+                  "mean": 3.1391009888969936,
+                  "median": 2.7844938039779663,
+                  "n": 5824
+                },
+                "unreachable_max_abs_grad_on_visible_keys": 0.0,
+                "unreachable_perturbation": {
+                  "frac_gt_1e-6": 0.0,
+                  "max": 0.0,
+                  "mean": 0.0,
+                  "median": 0.0,
+                  "n": 583
+                }
+              },
+              "7": {
+                "reachable_perturbation": {
+                  "frac_gt_1e-6": 1.0,
+                  "max": 18.054637908935547,
+                  "mean": 5.612629898782861,
+                  "median": 5.208403587341309,
+                  "n": 5824
+                },
+                "unreachable_max_abs_grad_on_visible_keys": 0.0,
+                "unreachable_perturbation": {
+                  "frac_gt_1e-6": 0.0,
+                  "max": 0.0,
+                  "mean": 0.0,
+                  "median": 0.0,
+                  "n": 583
+                }
+              }
+            }
+          }
+        }
+      },
+      "kernel_size": 7,
+      "layer_types": [
+        "c",
+        "s",
+        "c",
+        "s",
+        "c",
+        "s",
+        "c",
+        "s",
+        "c",
+        "s",
+        "c",
+        "s"
+      ],
+      "panels": {
+        "J1": {
+          "depths": {
+            "12": {
+              "all": {
+                "cosine": 0.7009608391733156,
+                "count": 639234,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.5358527247183636,
+                "pred_var": 0.48469111806556653,
+                "smooth_l1": 0.2337736477484015,
+                "target_var": 0.9045230073623552
+              },
+              "dist_1": {
+                "cosine": 0.7061603851057203,
+                "count": 584863,
+                "frac": 0.9149435105141466,
+                "pred_to_target_var_ratio": 0.5403939319829009,
+                "pred_var": 0.4885906400258795,
+                "smooth_l1": 0.23117392055934152,
+                "target_var": 0.9041379096043208
+              },
+              "dist_2": {
+                "cosine": 0.663862420106636,
+                "count": 48648,
+                "frac": 0.07610358648006833,
+                "pred_to_target_var_ratio": 0.4987046668972386,
+                "pred_var": 0.45188267126562753,
+                "smooth_l1": 0.25301415457876814,
+                "target_var": 0.9061127782843488
+              },
+              "dist_3": {
+                "cosine": 0.5359320594953454,
+                "count": 4600,
+                "frac": 0.0071961128475644285,
+                "pred_to_target_var_ratio": 0.433646348700107,
+                "pred_var": 0.391401033787502,
+                "smooth_l1": 0.3218279204647178,
+                "target_var": 0.9025811815567247
+              },
+              "dist_ge3": {
+                "cosine": 0.48494514718289855,
+                "count": 5723,
+                "frac": 0.00895290300578505,
+                "pred_to_target_var_ratio": 0.3545460589375758,
+                "pred_var": 0.3193408893688145,
+                "smooth_l1": 0.33590109419795616,
+                "target_var": 0.9007035371532368
+              },
+              "dist_ge4": {
+                "cosine": 0.2760940326289842,
+                "count": 1123,
+                "frac": 0.0017567901582206202,
+                "pred_to_target_var_ratio": 9.574840999142635e-18,
+                "pred_var": 8.436245007540519e-18,
+                "smooth_l1": 0.393547226065307,
+                "target_var": 0.8810846058222721
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.70170855382679,
+                "count": 638111,
+                "frac": 0.9982432098417794,
+                "pred_to_target_var_ratio": 0.5367360688785037,
+                "pred_var": 0.4854676315023289,
+                "smooth_l1": 0.23349246598915374,
+                "target_var": 0.9044811028196804
+              },
+              "unreachable": {
+                "cosine": 0.2760940326289842,
+                "count": 1123,
+                "frac": 0.0017567901582206202,
+                "pred_to_target_var_ratio": 9.574840999142635e-18,
+                "pred_var": 8.436245007540519e-18,
+                "smooth_l1": 0.393547226065307,
+                "target_var": 0.8810846058222721
+              }
+            },
+            "3": {
+              "all": {
+                "cosine": 0.9168791735323364,
+                "count": 639234,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.6887021904379157,
+                "pred_var": 0.2897019487484209,
+                "smooth_l1": 0.078340826855207,
+                "target_var": 0.4206490886346856
+              },
+              "dist_1": {
+                "cosine": 0.9198391902465968,
+                "count": 584863,
+                "frac": 0.9149435105141466,
+                "pred_to_target_var_ratio": 0.695643134424557,
+                "pred_var": 0.29116515044645375,
+                "smooth_l1": 0.07606627832288017,
+                "target_var": 0.4185553425856901
+              },
+              "dist_2": {
+                "cosine": 0.8955332000403395,
+                "count": 48648,
+                "frac": 0.07610358648006833,
+                "pred_to_target_var_ratio": 0.6332159671177792,
+                "pred_var": 0.27506544531068683,
+                "smooth_l1": 0.09512177360521455,
+                "target_var": 0.4343943608413845
+              },
+              "dist_3": {
+                "cosine": 0.8356870959634366,
+                "count": 4600,
+                "frac": 0.0071961128475644285,
+                "pred_to_target_var_ratio": 0.5473162075654896,
+                "pred_var": 0.2331575829287113,
+                "smooth_l1": 0.1426118900132892,
+                "target_var": 0.42600160511565455
+              },
+              "dist_ge3": {
+                "cosine": 0.7958303394797547,
+                "count": 5723,
+                "frac": 0.00895290300578505,
+                "pred_to_target_var_ratio": 0.48035239104201266,
+                "pred_var": 0.2032698439172986,
+                "smooth_l1": 0.16814359434556966,
+                "target_var": 0.42316817342441454
+              },
+              "dist_ge4": {
+                "cosine": 0.6325702408224159,
+                "count": 1123,
+                "frac": 0.0017567901582206202,
+                "pred_to_target_var_ratio": 3.5497424842860185e-16,
+                "pred_var": 1.349799201206483e-16,
+                "smooth_l1": 0.27272581361492937,
+                "target_var": 0.38025271049428716
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.9173795248842568,
+                "count": 638111,
+                "frac": 0.9982432098417794,
+                "pred_to_target_var_ratio": 0.6897925456646586,
+                "pred_var": 0.2900026058443803,
+                "smooth_l1": 0.07799873247709073,
+                "target_var": 0.42042003449739296
+              },
+              "unreachable": {
+                "cosine": 0.6325702408224159,
+                "count": 1123,
+                "frac": 0.0017567901582206202,
+                "pred_to_target_var_ratio": 3.5497424842860185e-16,
+                "pred_var": 1.349799201206483e-16,
+                "smooth_l1": 0.27272581361492937,
+                "target_var": 0.38025271049428716
+              }
+            },
+            "7": {
+              "all": {
+                "cosine": 0.9131106422470219,
+                "count": 639234,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.7841462067716068,
+                "pred_var": 0.43548493701993995,
+                "smooth_l1": 0.08045346889184038,
+                "target_var": 0.5553619124332266
+              },
+              "dist_1": {
+                "cosine": 0.9156732702582264,
+                "count": 584863,
+                "frac": 0.9149435105141466,
+                "pred_to_target_var_ratio": 0.7906732783831788,
+                "pred_var": 0.43722009716686916,
+                "smooth_l1": 0.07857336224178235,
+                "target_var": 0.5529718900592238
+              },
+              "dist_2": {
+                "cosine": 0.8991080239853798,
+                "count": 48648,
+                "frac": 0.07610358648006833,
+                "pred_to_target_var_ratio": 0.7404674795570557,
+                "pred_var": 0.4231386432044015,
+                "smooth_l1": 0.091608850195357,
+                "target_var": 0.5714479769692534
+              },
+              "dist_3": {
+                "cosine": 0.8366414910814036,
+                "count": 4600,
+                "frac": 0.0071961128475644285,
+                "pred_to_target_var_ratio": 0.6599288971037374,
+                "pred_var": 0.38411769076058166,
+                "smooth_l1": 0.14070572471246123,
+                "target_var": 0.5820592073576077
+              },
+              "dist_ge3": {
+                "cosine": 0.7702510285664954,
+                "count": 5723,
+                "frac": 0.00895290300578505,
+                "pred_to_target_var_ratio": 0.5521514664076863,
+                "pred_var": 0.3210564272523092,
+                "smooth_l1": 0.17776584340851456,
+                "target_var": 0.5814644110992075
+              },
+              "dist_ge4": {
+                "cosine": 0.4983043585732274,
+                "count": 1123,
+                "frac": 0.0017567901582206202,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.32957042197722575,
+                "target_var": 0.5514135817084588
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.9138406516008836,
+                "count": 638111,
+                "frac": 0.9982432098417794,
+                "pred_to_target_var_ratio": 0.7855815500422343,
+                "pred_var": 0.43608458930432015,
+                "smooth_l1": 0.08001505248135846,
+                "target_var": 0.5551105283479169
+              },
+              "unreachable": {
+                "cosine": 0.4983043585732274,
+                "count": 1123,
+                "frac": 0.0017567901582206202,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.32957042197722575,
+                "target_var": 0.5514135817084588
+              }
+            }
+          },
+          "macro_all_smooth_l1": 0.13085598116514963,
+          "macro_reachable_smooth_l1": 0.130502083649201,
+          "macro_unreachable_smooth_l1": 0.33194782055248734,
+          "masked_fraction": 0.3,
+          "masked_tokens": 639234,
+          "valid_tokens": 2130780
+        },
+        "J2": {
+          "depths": {
+            "12": {
+              "all": {
+                "cosine": 0.630540684307663,
+                "count": 1278468,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.41974187817454617,
+                "pred_var": 0.37968216013202816,
+                "smooth_l1": 0.2690448585445673,
+                "target_var": 0.9045610644886392
+              },
+              "dist_1": {
+                "cosine": 0.6589102496712042,
+                "count": 828259,
+                "frac": 0.6478527425011811,
+                "pred_to_target_var_ratio": 0.4578074627158602,
+                "pred_var": 0.41366925084194994,
+                "smooth_l1": 0.2577020588016001,
+                "target_var": 0.9035878279220957
+              },
+              "dist_2": {
+                "cosine": 0.632267229431676,
+                "count": 293817,
+                "frac": 0.22981959657965628,
+                "pred_to_target_var_ratio": 0.40072671036101326,
+                "pred_var": 0.36240353038263784,
+                "smooth_l1": 0.27058912306348365,
+                "target_var": 0.9043657959713985
+              },
+              "dist_3": {
+                "cosine": 0.6005688555945845,
+                "count": 100856,
+                "frac": 0.07888816927760413,
+                "pred_to_target_var_ratio": 0.37410805280625953,
+                "pred_var": 0.3387147970059871,
+                "smooth_l1": 0.2867118179041071,
+                "target_var": 0.905392959240571
+              },
+              "dist_ge3": {
+                "cosine": 0.4770505086949636,
+                "count": 156392,
+                "frac": 0.12232766091916263,
+                "pred_to_target_var_ratio": 0.2473463349611068,
+                "pred_var": 0.2246789622441738,
+                "smooth_l1": 0.32621563600085735,
+                "target_var": 0.9083577578762294
+              },
+              "dist_ge4": {
+                "cosine": 0.25273534951791127,
+                "count": 55536,
+                "frac": 0.04343949164155849,
+                "pred_to_target_var_ratio": 5.995505038507702e-17,
+                "pred_var": 5.458889739825988e-17,
+                "smooth_l1": 0.39795643227666966,
+                "target_var": 0.9104970648452196
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.6476976480415477,
+                "count": 1222932,
+                "frac": 0.9565605083584415,
+                "pred_to_target_var_ratio": 0.4375443776125133,
+                "pred_var": 0.3955276315825397,
+                "smooth_l1": 0.2631907112386412,
+                "target_var": 0.9039714639707166
+              },
+              "unreachable": {
+                "cosine": 0.25273534951791127,
+                "count": 55536,
+                "frac": 0.04343949164155849,
+                "pred_to_target_var_ratio": 5.995505038507702e-17,
+                "pred_var": 5.458889739825988e-17,
+                "smooth_l1": 0.39795643227666966,
+                "target_var": 0.9104970648452196
+              }
+            },
+            "3": {
+              "all": {
+                "cosine": 0.8987720536419279,
+                "count": 1278468,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.6162374143789131,
+                "pred_var": 0.25921309351698635,
+                "smooth_l1": 0.09209160102642559,
+                "target_var": 0.42063835701738317
+              },
+              "dist_1": {
+                "cosine": 0.9145319698039285,
+                "count": 828259,
+                "frac": 0.6478527425011811,
+                "pred_to_target_var_ratio": 0.6572742788471758,
+                "pred_var": 0.2738382627430774,
+                "smooth_l1": 0.08041951986342061,
+                "target_var": 0.4166270787644013
+              },
+              "dist_2": {
+                "cosine": 0.9015058877877349,
+                "count": 293817,
+                "frac": 0.22981959657965628,
+                "pred_to_target_var_ratio": 0.598379204111973,
+                "pred_var": 0.2520853471478104,
+                "smooth_l1": 0.09115468648106811,
+                "target_var": 0.4212802607702897
+              },
+              "dist_3": {
+                "cosine": 0.8865592955710858,
+                "count": 100856,
+                "frac": 0.07888816927760413,
+                "pred_to_target_var_ratio": 0.5597059913267545,
+                "pred_var": 0.24090555291646906,
+                "smooth_l1": 0.10318215499752696,
+                "target_var": 0.43041446160941527
+              },
+              "dist_ge3": {
+                "cosine": 0.8101706954852242,
+                "count": 156392,
+                "frac": 0.12232766091916263,
+                "pred_to_target_var_ratio": 0.4068826876440756,
+                "pred_var": 0.17714078255242857,
+                "smooth_l1": 0.15566768548856547,
+                "target_var": 0.4353608249544992
+              },
+              "dist_ge4": {
+                "cosine": 0.6714453989990298,
+                "count": 55536,
+                "frac": 0.04343949164155849,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.2509838869120122,
+                "target_var": 0.4360694558519959
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.909095448261953,
+                "count": 1222932,
+                "frac": 0.9565605083584415,
+                "pred_to_target_var_ratio": 0.6355409410424624,
+                "pred_var": 0.2663016601434036,
+                "smooth_l1": 0.08487596006372213,
+                "target_var": 0.41901574382697593
+              },
+              "unreachable": {
+                "cosine": 0.6714453989990298,
+                "count": 55536,
+                "frac": 0.04343949164155849,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.2509838869120122,
+                "target_var": 0.4360694558519959
+              }
+            },
+            "7": {
+              "all": {
+                "cosine": 0.8777548211481193,
+                "count": 1278468,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.6829705029471601,
+                "pred_var": 0.3794654980178936,
+                "smooth_l1": 0.10797060061421024,
+                "target_var": 0.5556103761149579
+              },
+              "dist_1": {
+                "cosine": 0.8961457901752716,
+                "count": 828259,
+                "frac": 0.6478527425011811,
+                "pred_to_target_var_ratio": 0.7304373837269851,
+                "pred_var": 0.4024267102232183,
+                "smooth_l1": 0.0958522960751374,
+                "target_var": 0.5509393675469832
+              },
+              "dist_2": {
+                "cosine": 0.8874638176567428,
+                "count": 293817,
+                "frac": 0.22981959657965628,
+                "pred_to_target_var_ratio": 0.674467947133952,
+                "pred_var": 0.37439039860604595,
+                "smooth_l1": 0.10282122638749251,
+                "target_var": 0.5550899789930129
+              },
+              "dist_3": {
+                "cosine": 0.8730159877756827,
+                "count": 100856,
+                "frac": 0.07888816927760413,
+                "pred_to_target_var_ratio": 0.6432865269337487,
+                "pred_var": 0.36384370656381204,
+                "smooth_l1": 0.11412673004422501,
+                "target_var": 0.5656013165674211
+              },
+              "dist_ge3": {
+                "cosine": 0.7621149356496066,
+                "count": 156392,
+                "frac": 0.12232766091916263,
+                "pred_to_target_var_ratio": 0.43685923372928176,
+                "pred_var": 0.25198615561555415,
+                "smooth_l1": 0.1818239339778584,
+                "target_var": 0.5768131612200464
+              },
+              "dist_ge4": {
+                "cosine": 0.5607133841040636,
+                "count": 55536,
+                "frac": 0.04343949164155849,
+                "pred_to_target_var_ratio": 2.2238070739471773e-16,
+                "pred_var": 1.310133537558237e-16,
+                "smooth_l1": 0.3047652520492643,
+                "target_var": 0.5891399271577985
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.892152362996458,
+                "count": 1222932,
+                "frac": 0.9565605083584415,
+                "pred_to_target_var_ratio": 0.7102913421958892,
+                "pred_var": 0.39296412149902593,
+                "smooth_l1": 0.09903372992602809,
+                "target_var": 0.5532435750718351
+              },
+              "unreachable": {
+                "cosine": 0.5607133841040636,
+                "count": 55536,
+                "frac": 0.04343949164155849,
+                "pred_to_target_var_ratio": 2.2238070739471773e-16,
+                "pred_var": 1.310133537558237e-16,
+                "smooth_l1": 0.3047652520492643,
+                "target_var": 0.5891399271577985
+              }
+            }
+          },
+          "macro_all_smooth_l1": 0.15636902006173437,
+          "macro_reachable_smooth_l1": 0.14903346707613047,
+          "macro_unreachable_smooth_l1": 0.3179018570793154,
+          "masked_fraction": 0.6,
+          "masked_tokens": 1278468,
+          "valid_tokens": 2130780
+        },
+        "J3": {
+          "depths": {
+            "12": {
+              "all": {
+                "cosine": -0.09222380456647129,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.15819126020385604,
+                "pred_var": 0.14295676872639088,
+                "smooth_l1": 0.5921469123250319,
+                "target_var": 0.9036957448987197
+              },
+              "dist_1": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_2": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_3": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_ge3": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_ge4": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_inf": {
+                "cosine": -0.09222380456647129,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.15819126020385604,
+                "pred_var": 0.14295676872639088,
+                "smooth_l1": 0.5921469123250319,
+                "target_var": 0.9036957448987197
+              },
+              "reachable": {
+                "cosine": -0.09222380456647129,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.15819126020385604,
+                "pred_var": 0.14295676872639088,
+                "smooth_l1": 0.5921469123250319,
+                "target_var": 0.9036957448987197
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            },
+            "3": {
+              "all": {
+                "cosine": -0.06453587951865043,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.05169133579029838,
+                "pred_var": 0.021178548279451783,
+                "smooth_l1": 0.4328680976888296,
+                "target_var": 0.40971176224520495
+              },
+              "dist_1": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_2": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_3": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_ge3": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_ge4": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_inf": {
+                "cosine": -0.06453587951865043,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.05169133579029838,
+                "pred_var": 0.021178548279451783,
+                "smooth_l1": 0.4328680976888296,
+                "target_var": 0.40971176224520495
+              },
+              "reachable": {
+                "cosine": -0.06453587951865043,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.05169133579029838,
+                "pred_var": 0.021178548279451783,
+                "smooth_l1": 0.4328680976888296,
+                "target_var": 0.40971176224520495
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            },
+            "7": {
+              "all": {
+                "cosine": 0.03314484392365811,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.11690520487622255,
+                "pred_var": 0.06380728176014223,
+                "smooth_l1": 0.45411822846925165,
+                "target_var": 0.5458036006839936
+              },
+              "dist_1": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_2": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_3": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_ge3": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_ge4": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_inf": {
+                "cosine": 0.03314484392365811,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.11690520487622255,
+                "pred_var": 0.06380728176014223,
+                "smooth_l1": 0.45411822846925165,
+                "target_var": 0.5458036006839936
+              },
+              "reachable": {
+                "cosine": 0.03314484392365811,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.11690520487622255,
+                "pred_var": 0.06380728176014223,
+                "smooth_l1": 0.45411822846925165,
+                "target_var": 0.5458036006839936
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            }
+          },
+          "macro_all_smooth_l1": 0.49304441282770445,
+          "macro_reachable_smooth_l1": 0.49304441282770445,
+          "macro_unreachable_smooth_l1": null,
+          "masked_fraction": 0.3399036972376313,
+          "masked_tokens": 724260,
+          "valid_tokens": 2130780
+        },
+        "J4": {
+          "depths": {
+            "12": {
+              "all": {
+                "cosine": 0.7294929388455863,
+                "count": 426156,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.47682055383165994,
+                "pred_var": 0.42854458592438655,
+                "smooth_l1": 0.2121779997368238,
+                "target_var": 0.8987544317892029
+              },
+              "dist_1": {
+                "cosine": 0.7680799724633859,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.541882510372313,
+                "pred_var": 0.48694101015499686,
+                "smooth_l1": 0.1909567332663406,
+                "target_var": 0.8986099400411219
+              },
+              "dist_2": {
+                "cosine": 0.745453430595752,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.4953973082577133,
+                "pred_var": 0.4443626286966498,
+                "smooth_l1": 0.20654406134506917,
+                "target_var": 0.8969823236614873
+              },
+              "dist_3": {
+                "cosine": 0.7272948942907596,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.44347807086097535,
+                "pred_var": 0.3974634642862552,
+                "smooth_l1": 0.21871829211094734,
+                "target_var": 0.8962415289545508
+              },
+              "dist_ge3": {
+                "cosine": 0.6803305640089563,
+                "count": 152060,
+                "frac": 0.35681769117412404,
+                "pred_to_target_var_ratio": 0.40091147066315924,
+                "pred_var": 0.3609339480816161,
+                "smooth_l1": 0.23638194855162928,
+                "target_var": 0.9002834153998758
+              },
+              "dist_ge4": {
+                "cosine": 0.25158240526414316,
+                "count": 15012,
+                "frac": 0.03522653676118605,
+                "pred_to_target_var_ratio": 9.005326171885191e-17,
+                "pred_var": 8.077935001091821e-17,
+                "smooth_l1": 0.39763752687916004,
+                "target_var": 0.8970174813113707
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.7469427672399845,
+                "count": 411144,
+                "frac": 0.964773463238814,
+                "pred_to_target_var_ratio": 0.49371759537032084,
+                "pred_var": 0.44302360931930684,
+                "smooth_l1": 0.20540636229272216,
+                "target_var": 0.8973218971201742
+              },
+              "unreachable": {
+                "cosine": 0.25158240526414316,
+                "count": 15012,
+                "frac": 0.03522653676118605,
+                "pred_to_target_var_ratio": 9.005326171885191e-17,
+                "pred_var": 8.077935001091821e-17,
+                "smooth_l1": 0.39763752687916004,
+                "target_var": 0.8970174813113707
+              }
+            },
+            "3": {
+              "all": {
+                "cosine": 0.9194708920573357,
+                "count": 426156,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.6229542284450135,
+                "pred_var": 0.25416236355567,
+                "smooth_l1": 0.07443617228895356,
+                "target_var": 0.40799524579855106
+              },
+              "dist_1": {
+                "cosine": 0.9405911140381772,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.6976198705669002,
+                "pred_var": 0.28429765376856014,
+                "smooth_l1": 0.05717156140719682,
+                "target_var": 0.407525166302293
+              },
+              "dist_2": {
+                "cosine": 0.9287067279945941,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.6403007248604248,
+                "pred_var": 0.25856786730230313,
+                "smooth_l1": 0.06805424690435771,
+                "target_var": 0.40382254347543767
+              },
+              "dist_3": {
+                "cosine": 0.9181667726697205,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.5849376481109729,
+                "pred_var": 0.23559518399611645,
+                "smooth_l1": 0.07762131845416217,
+                "target_var": 0.4027697392311119
+              },
+              "dist_ge3": {
+                "cosine": 0.8921117018198287,
+                "count": 152060,
+                "frac": 0.35681769117412404,
+                "pred_to_target_var_ratio": 0.5370073534493597,
+                "pred_var": 0.22112499178662023,
+                "smooth_l1": 0.09574822227689964,
+                "target_var": 0.41177274457466534
+              },
+              "dist_ge4": {
+                "cosine": 0.6542489886315638,
+                "count": 15012,
+                "frac": 0.03522653676118605,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.2612328974189137,
+                "target_var": 0.3935842785194847
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.9291548690066999,
+                "count": 411144,
+                "frac": 0.964773463238814,
+                "pred_to_target_var_ratio": 0.6416881859591507,
+                "pred_var": 0.2597330162755301,
+                "smooth_l1": 0.06761570928239824,
+                "target_var": 0.40476515223246523
+              },
+              "unreachable": {
+                "cosine": 0.6542489886315638,
+                "count": 15012,
+                "frac": 0.03522653676118605,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.2612328974189137,
+                "target_var": 0.3935842785194847
+              }
+            },
+            "7": {
+              "all": {
+                "cosine": 0.9266913772442793,
+                "count": 426156,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.7457816123860844,
+                "pred_var": 0.399685342638319,
+                "smooth_l1": 0.06563706788984784,
+                "target_var": 0.5359281269479804
+              },
+              "dist_1": {
+                "cosine": 0.947902946963173,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.8010379625851357,
+                "pred_var": 0.42899910449550405,
+                "smooth_l1": 0.049873474501976905,
+                "target_var": 0.5355540243199264
+              },
+              "dist_2": {
+                "cosine": 0.9415753894648029,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.7804437724875541,
+                "pred_var": 0.4137270013801852,
+                "smooth_l1": 0.05612288804683604,
+                "target_var": 0.530117627899687
+              },
+              "dist_3": {
+                "cosine": 0.934344034549561,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.7412699784081003,
+                "pred_var": 0.3912750635553424,
+                "smooth_l1": 0.06311035156279901,
+                "target_var": 0.5278442065003327
+              },
+              "dist_ge3": {
+                "cosine": 0.8941592904747779,
+                "count": 152060,
+                "frac": 0.35681769117412404,
+                "pred_to_target_var_ratio": 0.6641325101728484,
+                "pred_var": 0.3593447796758309,
+                "smooth_l1": 0.08841931478059262,
+                "target_var": 0.5410739184900121
+              },
+              "dist_ge4": {
+                "cosine": 0.5273035261239047,
+                "count": 15012,
+                "frac": 0.03522653676118605,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.3194706608696902,
+                "target_var": 0.5497561388433088
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.9412741243272131,
+                "count": 411144,
+                "frac": 0.964773463238814,
+                "pred_to_target_var_ratio": 0.7745813883838337,
+                "pred_var": 0.4114858863706738,
+                "smooth_l1": 0.056368904247179545,
+                "target_var": 0.5312364750065067
+              },
+              "unreachable": {
+                "cosine": 0.5273035261239047,
+                "count": 15012,
+                "frac": 0.03522653676118605,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.3194706608696902,
+                "target_var": 0.5497561388433088
+              }
+            }
+          },
+          "macro_all_smooth_l1": 0.11741707997187507,
+          "macro_reachable_smooth_l1": 0.10979699194076664,
+          "macro_unreachable_smooth_l1": 0.32611369505592136,
+          "masked_fraction": 0.2,
+          "masked_tokens": 426156,
+          "valid_tokens": 2130780
+        },
+        "M_train_span345": {
+          "depths": {
+            "12": {
+              "all": {
+                "cosine": 0.657058245806945,
+                "count": 890114,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.4130304010880451,
+                "pred_var": 0.37252323639037005,
+                "smooth_l1": 0.24512054050395904,
+                "target_var": 0.9019269172657336
+              },
+              "dist_1": {
+                "cosine": 0.7280408265642797,
+                "count": 336248,
+                "frac": 0.37775835454784445,
+                "pred_to_target_var_ratio": 0.4875291369153418,
+                "pred_var": 0.43949476712580743,
+                "smooth_l1": 0.2153763563486375,
+                "target_var": 0.9014738481202296
+              },
+              "dist_2": {
+                "cosine": 0.7175841704476986,
+                "count": 296410,
+                "frac": 0.33300228959436656,
+                "pred_to_target_var_ratio": 0.470437265264317,
+                "pred_var": 0.4237644097871283,
+                "smooth_l1": 0.22260726738774797,
+                "target_var": 0.900788353892489
+              },
+              "dist_3": {
+                "cosine": 0.6910055643933651,
+                "count": 142093,
+                "frac": 0.1596346086006961,
+                "pred_to_target_var_ratio": 0.4291887398821179,
+                "pred_var": 0.3867823099529517,
+                "smooth_l1": 0.23813496779728288,
+                "target_var": 0.9011939829996154
+              },
+              "dist_ge3": {
+                "cosine": 0.4946684143021837,
+                "count": 257456,
+                "frac": 0.289239355857789,
+                "pred_to_target_var_ratio": 0.2445357722148336,
+                "pred_var": 0.2209195564041686,
+                "smooth_l1": 0.3098872547453988,
+                "target_var": 0.9034242900465406
+              },
+              "dist_ge4": {
+                "cosine": 0.25283928121792604,
+                "count": 115363,
+                "frac": 0.12960474725709292,
+                "pred_to_target_var_ratio": 3.4831056520827897e-17,
+                "pred_var": 3.153505722884905e-17,
+                "smooth_l1": 0.39826478850548774,
+                "target_var": 0.905371825571586
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.7172478005373486,
+                "count": 774751,
+                "frac": 0.8703952527429071,
+                "pred_to_target_var_ratio": 0.4703287729697576,
+                "pred_var": 0.423856439440847,
+                "smooth_l1": 0.22231685160801312,
+                "target_var": 0.9011918126218937
+              },
+              "unreachable": {
+                "cosine": 0.25283928121792604,
+                "count": 115363,
+                "frac": 0.12960474725709292,
+                "pred_to_target_var_ratio": 3.4831056520827897e-17,
+                "pred_var": 3.153505722884905e-17,
+                "smooth_l1": 0.39826478850548774,
+                "target_var": 0.905371825571586
+              }
+            },
+            "3": {
+              "all": {
+                "cosine": 0.8940573871788868,
+                "count": 890114,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.5835672872293783,
+                "pred_var": 0.24048580197892344,
+                "smooth_l1": 0.09317940608451675,
+                "target_var": 0.4120960979850084
+              },
+              "dist_1": {
+                "cosine": 0.9330231832949129,
+                "count": 336248,
+                "frac": 0.37775835454784445,
+                "pred_to_target_var_ratio": 0.6749778337521576,
+                "pred_var": 0.2759713801536276,
+                "smooth_l1": 0.06404435494273177,
+                "target_var": 0.40885991562051865
+              },
+              "dist_2": {
+                "cosine": 0.9247979923916355,
+                "count": 296410,
+                "frac": 0.33300228959436656,
+                "pred_to_target_var_ratio": 0.6372923149178256,
+                "pred_var": 0.25865231011041645,
+                "smooth_l1": 0.07148231417616849,
+                "target_var": 0.4058613356160867
+              },
+              "dist_3": {
+                "cosine": 0.9101544161167671,
+                "count": 142093,
+                "frac": 0.1596346086006961,
+                "pred_to_target_var_ratio": 0.5769478834208279,
+                "pred_var": 0.23862490116370297,
+                "smooth_l1": 0.08399011419207053,
+                "target_var": 0.41359871146220856
+              },
+              "dist_ge3": {
+                "cosine": 0.8077746913977003,
+                "count": 257456,
+                "frac": 0.289239355857789,
+                "pred_to_target_var_ratio": 0.37006909784403597,
+                "pred_var": 0.1562409637324323,
+                "smooth_l1": 0.1562109020045272,
+                "target_var": 0.4221940298248825
+              },
+              "dist_ge4": {
+                "cosine": 0.6816732515108723,
+                "count": 115363,
+                "frac": 0.12960474725709292,
+                "pred_to_target_var_ratio": 5.862587715936932e-16,
+                "pred_var": 2.522804578307924e-16,
+                "smooth_l1": 0.24516549408508156,
+                "target_var": 0.43032270057979694
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.9256820927952275,
+                "count": 774751,
+                "frac": 0.8703952527429071,
+                "pred_to_target_var_ratio": 0.6425716782126552,
+                "pred_var": 0.26257722206829587,
+                "smooth_l1": 0.07054817209521531,
+                "target_var": 0.4086349133822197
+              },
+              "unreachable": {
+                "cosine": 0.6816732515108723,
+                "count": 115363,
+                "frac": 0.12960474725709292,
+                "pred_to_target_var_ratio": 5.862587715936932e-16,
+                "pred_var": 2.522804578307924e-16,
+                "smooth_l1": 0.24516549408508156,
+                "target_var": 0.43032270057979694
+              }
+            },
+            "7": {
+              "all": {
+                "cosine": 0.8839057494469064,
+                "count": 890114,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.65633815688862,
+                "pred_var": 0.3571090160377173,
+                "smooth_l1": 0.09731531497318603,
+                "target_var": 0.544093029316774
+              },
+              "dist_1": {
+                "cosine": 0.9306725663134318,
+                "count": 336248,
+                "frac": 0.37775835454784445,
+                "pred_to_target_var_ratio": 0.7522999495279,
+                "pred_var": 0.40719791269806965,
+                "smooth_l1": 0.06542880227997568,
+                "target_var": 0.5412706899071354
+              },
+              "dist_2": {
+                "cosine": 0.9289737049567507,
+                "count": 296410,
+                "frac": 0.33300228959436656,
+                "pred_to_target_var_ratio": 0.7454941917814086,
+                "pred_var": 0.4002821031892536,
+                "smooth_l1": 0.0672676152813644,
+                "target_var": 0.5369352405452718
+              },
+              "dist_3": {
+                "cosine": 0.9176552343320542,
+                "count": 142093,
+                "frac": 0.1596346086006961,
+                "pred_to_target_var_ratio": 0.7030407687442305,
+                "pred_var": 0.38215045870099007,
+                "smooth_l1": 0.07687527080376803,
+                "target_var": 0.5435679916309636
+              },
+              "dist_ge3": {
+                "cosine": 0.7709394920739813,
+                "count": 257456,
+                "frac": 0.289239355857789,
+                "pred_to_target_var_ratio": 0.41391755517919354,
+                "pred_var": 0.22970282406515266,
+                "smooth_l1": 0.1735544187971722,
+                "target_var": 0.5549482528367503
+              },
+              "dist_ge4": {
+                "cosine": 0.5902292059170599,
+                "count": 115363,
+                "frac": 0.12960474725709292,
+                "pred_to_target_var_ratio": 2.225903315922803e-16,
+                "pred_var": 1.261402289153962e-16,
+                "smooth_l1": 0.2926344541594668,
+                "target_var": 0.5666923087497251
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.9276351610733743,
+                "count": 774751,
+                "frac": 0.8703952527429071,
+                "pred_to_target_var_ratio": 0.7406467529795283,
+                "pred_var": 0.4000037006324112,
+                "smooth_l1": 0.0682316462700307,
+                "target_var": 0.540073522260439
+              },
+              "unreachable": {
+                "cosine": 0.5902292059170599,
+                "count": 115363,
+                "frac": 0.12960474725709292,
+                "pred_to_target_var_ratio": 2.225903315922803e-16,
+                "pred_var": 1.261402289153962e-16,
+                "smooth_l1": 0.2926344541594668,
+                "target_var": 0.5666923087497251
+              }
+            }
+          },
+          "macro_all_smooth_l1": 0.1452050871872206,
+          "macro_reachable_smooth_l1": 0.12036555665775305,
+          "macro_unreachable_smooth_l1": 0.3120215789166787,
+          "masked_fraction": 0.4177409211650194,
+          "masked_tokens": 890114,
+          "valid_tokens": 2130780
+        }
+      }
+    },
+    "A2_CNX": {
+      "depths": [
+        3,
+        7,
+        12
+      ],
+      "empirical_verification": {
+        "device": "musa:0",
+        "dtype": "torch.float32",
+        "eps": 0.01,
+        "panels": {
+          "J4": {
+            "depths": {
+              "12": {
+                "reachable_perturbation": {
+                  "frac_gt_1e-6": 1.0,
+                  "max": 172.33319091796875,
+                  "mean": 53.74792401403443,
+                  "median": 51.36491012573242,
+                  "n": 2925
+                },
+                "unreachable_max_abs_grad_on_visible_keys": null,
+                "unreachable_perturbation": {
+                  "frac_gt_1e-6": 0.0,
+                  "max": 0.0,
+                  "mean": 0.0,
+                  "median": 0.0,
+                  "n": 57
+                }
+              },
+              "3": {
+                "reachable_perturbation": {
+                  "frac_gt_1e-6": 1.0,
+                  "max": 18.35708999633789,
+                  "mean": 4.707199896624965,
+                  "median": 4.306177139282227,
+                  "n": 2925
+                },
+                "unreachable_max_abs_grad_on_visible_keys": null,
+                "unreachable_perturbation": {
+                  "frac_gt_1e-6": 0.0,
+                  "max": 0.0,
+                  "mean": 0.0,
+                  "median": 0.0,
+                  "n": 57
+                }
+              },
+              "7": {
+                "reachable_perturbation": {
+                  "frac_gt_1e-6": 1.0,
+                  "max": 32.93559265136719,
+                  "mean": 10.547681411514935,
+                  "median": 10.067217826843262,
+                  "n": 2925
+                },
+                "unreachable_max_abs_grad_on_visible_keys": null,
+                "unreachable_perturbation": {
+                  "frac_gt_1e-6": 0.0,
+                  "max": 0.0,
+                  "mean": 0.0,
+                  "median": 0.0,
+                  "n": 57
+                }
+              }
+            }
+          },
+          "M_train_span345": {
+            "depths": {
+              "12": {
+                "reachable_perturbation": {
+                  "frac_gt_1e-6": 1.0,
+                  "max": 187.6278076171875,
+                  "mean": 50.3306128561988,
+                  "median": 48.16679573059082,
+                  "n": 5824
+                },
+                "unreachable_max_abs_grad_on_visible_keys": 0.0,
+                "unreachable_perturbation": {
+                  "frac_gt_1e-6": 0.0,
+                  "max": 0.0,
+                  "mean": 0.0,
+                  "median": 0.0,
+                  "n": 583
+                }
+              },
+              "3": {
+                "reachable_perturbation": {
+                  "frac_gt_1e-6": 1.0,
+                  "max": 17.328414916992188,
+                  "mean": 4.670837237653169,
+                  "median": 4.247915029525757,
+                  "n": 5824
+                },
+                "unreachable_max_abs_grad_on_visible_keys": 0.0,
+                "unreachable_perturbation": {
+                  "frac_gt_1e-6": 0.0,
+                  "max": 0.0,
+                  "mean": 0.0,
+                  "median": 0.0,
+                  "n": 583
+                }
+              },
+              "7": {
+                "reachable_perturbation": {
+                  "frac_gt_1e-6": 1.0,
+                  "max": 30.197988510131836,
+                  "mean": 10.052624454742277,
+                  "median": 9.569761753082275,
+                  "n": 5824
+                },
+                "unreachable_max_abs_grad_on_visible_keys": 0.0,
+                "unreachable_perturbation": {
+                  "frac_gt_1e-6": 0.0,
+                  "max": 0.0,
+                  "mean": 0.0,
+                  "median": 0.0,
+                  "n": 583
+                }
+              }
+            }
+          }
+        }
+      },
+      "kernel_size": 7,
+      "layer_types": [
+        "x",
+        "s",
+        "x",
+        "s",
+        "x",
+        "s",
+        "x",
+        "s",
+        "x",
+        "s",
+        "x",
+        "s"
+      ],
+      "panels": {
+        "J1": {
+          "depths": {
+            "12": {
+              "all": {
+                "cosine": 0.6466389896331702,
+                "count": 639234,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.45537807303303074,
+                "pred_var": 0.4113792487674102,
+                "smooth_l1": 0.26274916958777683,
+                "target_var": 0.9033795721156098
+              },
+              "dist_1": {
+                "cosine": 0.6485718896747441,
+                "count": 584863,
+                "frac": 0.9149435105141466,
+                "pred_to_target_var_ratio": 0.455846754165395,
+                "pred_var": 0.41171417882007855,
+                "smooth_l1": 0.261871930727528,
+                "target_var": 0.9031855005173431
+              },
+              "dist_2": {
+                "cosine": 0.6390519869933295,
+                "count": 48648,
+                "frac": 0.07610358648006833,
+                "pred_to_target_var_ratio": 0.46120153189409496,
+                "pred_var": 0.41696736251465844,
+                "smooth_l1": 0.2663901819421912,
+                "target_var": 0.9040892834900774
+              },
+              "dist_3": {
+                "cosine": 0.5675753857778466,
+                "count": 4600,
+                "frac": 0.0071961128475644285,
+                "pred_to_target_var_ratio": 0.410449352516817,
+                "pred_var": 0.36598510793568756,
+                "smooth_l1": 0.3046556362347758,
+                "target_var": 0.8916693513865206
+              },
+              "dist_ge3": {
+                "cosine": 0.5135991398779512,
+                "count": 5723,
+                "frac": 0.00895290300578505,
+                "pred_to_target_var_ratio": 0.33457885914874885,
+                "pred_var": 0.2972682823176115,
+                "smooth_l1": 0.3214492419164705,
+                "target_var": 0.8884849541119703
+              },
+              "dist_ge4": {
+                "cosine": 0.2925032191476117,
+                "count": 1123,
+                "frac": 0.0017567901582206202,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.39023872098005574,
+                "target_var": 0.8597832437541886
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.6472622265835889,
+                "count": 638111,
+                "frac": 0.9982432098417794,
+                "pred_to_target_var_ratio": 0.45614441461875244,
+                "pred_var": 0.41206388612438166,
+                "smooth_l1": 0.26252480304398235,
+                "target_var": 0.9033627792390849
+              },
+              "unreachable": {
+                "cosine": 0.2925032191476117,
+                "count": 1123,
+                "frac": 0.0017567901582206202,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.39023872098005574,
+                "target_var": 0.8597832437541886
+              }
+            },
+            "3": {
+              "all": {
+                "cosine": 0.9488764925116765,
+                "count": 639234,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.5599467233947436,
+                "pred_var": 0.12220756049787646,
+                "smooth_l1": 0.0494413378111926,
+                "target_var": 0.21824855007093993
+              },
+              "dist_1": {
+                "cosine": 0.9504990744385263,
+                "count": 584863,
+                "frac": 0.9149435105141466,
+                "pred_to_target_var_ratio": 0.564659243015328,
+                "pred_var": 0.12182755728157818,
+                "smooth_l1": 0.04803901343596169,
+                "target_var": 0.21575411859196486
+              },
+              "dist_2": {
+                "cosine": 0.9381738647664187,
+                "count": 48648,
+                "frac": 0.07610358648006833,
+                "pred_to_target_var_ratio": 0.5392431699511374,
+                "pred_var": 0.12676618499732473,
+                "smooth_l1": 0.05870803219623542,
+                "target_var": 0.23508167012817507
+              },
+              "dist_3": {
+                "cosine": 0.8940791391289753,
+                "count": 4600,
+                "frac": 0.0071961128475644285,
+                "pred_to_target_var_ratio": 0.40493640968744116,
+                "pred_var": 0.1056227862457328,
+                "smooth_l1": 0.09822948476704567,
+                "target_var": 0.26083795805682186
+              },
+              "dist_ge3": {
+                "cosine": 0.8740342098704672,
+                "count": 5723,
+                "frac": 0.00895290300578505,
+                "pred_to_target_var_ratio": 0.3485046382558809,
+                "pred_var": 0.09117461811347416,
+                "smooth_l1": 0.11398128589031664,
+                "target_var": 0.2616166561505889
+              },
+              "dist_ge4": {
+                "cosine": 0.7919267499860864,
+                "count": 1123,
+                "frac": 0.0017567901582206202,
+                "pred_to_target_var_ratio": 5.494688824097728e-16,
+                "pred_var": 1.349799201206483e-16,
+                "smooth_l1": 0.17850335017974528,
+                "target_var": 0.2456552580897301
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.9491527074359755,
+                "count": 638111,
+                "frac": 0.9982432098417794,
+                "pred_to_target_var_ratio": 0.5612869282541116,
+                "pred_var": 0.1223581121473714,
+                "smooth_l1": 0.04921420391833506,
+                "target_var": 0.2179956560327665
+              },
+              "unreachable": {
+                "cosine": 0.7919267499860864,
+                "count": 1123,
+                "frac": 0.0017567901582206202,
+                "pred_to_target_var_ratio": 5.494688824097728e-16,
+                "pred_var": 1.349799201206483e-16,
+                "smooth_l1": 0.17850335017974528,
+                "target_var": 0.2456552580897301
+              }
+            },
+            "7": {
+              "all": {
+                "cosine": 0.9000705000768773,
+                "count": 639234,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.6295252916156405,
+                "pred_var": 0.2934356938836231,
+                "smooth_l1": 0.09170177082573874,
+                "target_var": 0.466122168230187
+              },
+              "dist_1": {
+                "cosine": 0.9016795321567962,
+                "count": 584863,
+                "frac": 0.9149435105141466,
+                "pred_to_target_var_ratio": 0.6307475448238363,
+                "pred_var": 0.29216510854696465,
+                "smooth_l1": 0.09047337514222284,
+                "target_var": 0.4632045117647893
+              },
+              "dist_2": {
+                "cosine": 0.8939117841315963,
+                "count": 48648,
+                "frac": 0.07610358648006833,
+                "pred_to_target_var_ratio": 0.6408970234506665,
+                "pred_var": 0.3114314186401554,
+                "smooth_l1": 0.09683794502343948,
+                "target_var": 0.48593051183694264
+              },
+              "dist_3": {
+                "cosine": 0.8390797592246014,
+                "count": 4600,
+                "frac": 0.0071961128475644285,
+                "pred_to_target_var_ratio": 0.5460991213361814,
+                "pred_var": 0.28728304905810814,
+                "smooth_l1": 0.14241655206793677,
+                "target_var": 0.526063928385732
+              },
+              "dist_ge3": {
+                "cosine": 0.7879869396736963,
+                "count": 5723,
+                "frac": 0.00895290300578505,
+                "pred_to_target_var_ratio": 0.4466878761418581,
+                "pred_var": 0.23740041916972926,
+                "smooth_l1": 0.173578478054199,
+                "target_var": 0.5314682395685532
+              },
+              "dist_ge4": {
+                "cosine": 0.5787020379267732,
+                "count": 1123,
+                "frac": 0.0017567901582206202,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.30122304732313354,
+                "target_var": 0.5296198958960322
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.9006360708136343,
+                "count": 638111,
+                "frac": 0.9982432098417794,
+                "pred_to_target_var_ratio": 0.6309134077257582,
+                "pred_var": 0.29388053041637646,
+                "smooth_l1": 0.09133303807678544,
+                "target_var": 0.4658016881836798
+              },
+              "unreachable": {
+                "cosine": 0.5787020379267732,
+                "count": 1123,
+                "frac": 0.0017567901582206202,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.30122304732313354,
+                "target_var": 0.5296198958960322
+              }
+            }
+          },
+          "macro_all_smooth_l1": 0.13463075940823607,
+          "macro_reachable_smooth_l1": 0.13435734834636762,
+          "macro_unreachable_smooth_l1": 0.28998837282764484,
+          "masked_fraction": 0.3,
+          "masked_tokens": 639234,
+          "valid_tokens": 2130780
+        },
+        "J2": {
+          "depths": {
+            "12": {
+              "all": {
+                "cosine": 0.5543787374960053,
+                "count": 1278468,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.3198188435445293,
+                "pred_var": 0.28890391003138227,
+                "smooth_l1": 0.305114835814576,
+                "target_var": 0.9033361099974003
+              },
+              "dist_1": {
+                "cosine": 0.5716531670934836,
+                "count": 828259,
+                "frac": 0.6478527425011811,
+                "pred_to_target_var_ratio": 0.34129501692445224,
+                "pred_var": 0.30817347334425016,
+                "smooth_l1": 0.29933020880881395,
+                "target_var": 0.9029533338087566
+              },
+              "dist_2": {
+                "cosine": 0.564460633001217,
+                "count": 293817,
+                "frac": 0.22981959657965628,
+                "pred_to_target_var_ratio": 0.3210427917465227,
+                "pred_var": 0.2899528578383085,
+                "smooth_l1": 0.30181250385556285,
+                "target_var": 0.9031595329112354
+              },
+              "dist_3": {
+                "cosine": 0.5411013035446304,
+                "count": 100856,
+                "frac": 0.07888816927760413,
+                "pred_to_target_var_ratio": 0.3015466500624989,
+                "pred_var": 0.272342215424649,
+                "smooth_l1": 0.3128484938335951,
+                "target_var": 0.9031511886078092
+              },
+              "dist_ge3": {
+                "cosine": 0.4439515157443275,
+                "count": 156392,
+                "frac": 0.12232766091916263,
+                "pred_to_target_var_ratio": 0.19836532571288554,
+                "pred_var": 0.17934943921118895,
+                "smooth_l1": 0.34195469142693324,
+                "target_var": 0.9041370439447657
+              },
+              "dist_ge4": {
+                "cosine": 0.26752291263454897,
+                "count": 55536,
+                "frac": 0.04343949164155849,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.3948129218826202,
+                "target_var": 0.9033962023339163
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.5674054863998532,
+                "count": 1222932,
+                "frac": 0.9565605083584415,
+                "pred_to_target_var_ratio": 0.33355975934632603,
+                "pred_var": 0.3012277338989806,
+                "smooth_l1": 0.3010414575461159,
+                "target_var": 0.9030697662370719
+              },
+              "unreachable": {
+                "cosine": 0.26752291263454897,
+                "count": 55536,
+                "frac": 0.04343949164155849,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.3948129218826202,
+                "target_var": 0.9033962023339163
+              }
+            },
+            "3": {
+              "all": {
+                "cosine": 0.9353558723821298,
+                "count": 1278468,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.4804425574005024,
+                "pred_var": 0.1049625300878136,
+                "smooth_l1": 0.06144852802038656,
+                "target_var": 0.21847050905674795
+              },
+              "dist_1": {
+                "cosine": 0.9416808077624199,
+                "count": 828259,
+                "frac": 0.6478527425011811,
+                "pred_to_target_var_ratio": 0.5058570653851449,
+                "pred_var": 0.10833407543160345,
+                "smooth_l1": 0.056199279700523866,
+                "target_var": 0.2141594589553099
+              },
+              "dist_2": {
+                "cosine": 0.9384275858674828,
+                "count": 293817,
+                "frac": 0.22981959657965628,
+                "pred_to_target_var_ratio": 0.49780446038821513,
+                "pred_var": 0.10841064221289039,
+                "smooth_l1": 0.058815305777489474,
+                "target_var": 0.21777756295784462
+              },
+              "dist_3": {
+                "cosine": 0.9308946224002954,
+                "count": 100856,
+                "frac": 0.07888816927760413,
+                "pred_to_target_var_ratio": 0.44426814203889214,
+                "pred_var": 0.10114055878268542,
+                "smooth_l1": 0.0654866519092877,
+                "target_var": 0.22765656416082017
+              },
+              "dist_ge3": {
+                "cosine": 0.8960878945499486,
+                "count": 156392,
+                "frac": 0.12232766091916263,
+                "pred_to_target_var_ratio": 0.30656148466990946,
+                "pred_var": 0.07319876844431644,
+                "smooth_l1": 0.09419587680441498,
+                "target_var": 0.23877353191687903
+              },
+              "dist_ge4": {
+                "cosine": 0.8328772272235273,
+                "count": 55536,
+                "frac": 0.04343949164155849,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.1463331871196999,
+                "target_var": 0.2522459098223157
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.9400096518906669,
+                "count": 1222932,
+                "frac": 0.9565605083584415,
+                "pred_to_target_var_ratio": 0.5004704792426863,
+                "pred_var": 0.10821601192305177,
+                "smooth_l1": 0.057593732497043366,
+                "target_var": 0.21622856174614863
+              },
+              "unreachable": {
+                "cosine": 0.8328772272235273,
+                "count": 55536,
+                "frac": 0.04343949164155849,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.1463331871196999,
+                "target_var": 0.2522459098223157
+              }
+            },
+            "7": {
+              "all": {
+                "cosine": 0.8569811177666905,
+                "count": 1278468,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.5138942760075111,
+                "pred_var": 0.23953773220540497,
+                "smooth_l1": 0.126284237375038,
+                "target_var": 0.46612259250364535
+              },
+              "dist_1": {
+                "cosine": 0.8675729280520099,
+                "count": 828259,
+                "frac": 0.6478527425011811,
+                "pred_to_target_var_ratio": 0.5413108666449069,
+                "pred_var": 0.24959395034395687,
+                "smooth_l1": 0.11912903987868724,
+                "target_var": 0.4610917048293571
+              },
+              "dist_2": {
+                "cosine": 0.8663772402644612,
+                "count": 293817,
+                "frac": 0.22981959657965628,
+                "pred_to_target_var_ratio": 0.5321757940281269,
+                "pred_var": 0.2473803269385276,
+                "smooth_l1": 0.11997076256546763,
+                "target_var": 0.4648470105452653
+              },
+              "dist_3": {
+                "cosine": 0.8529583073214573,
+                "count": 100856,
+                "frac": 0.07888816927760413,
+                "pred_to_target_var_ratio": 0.5055409614791364,
+                "pred_var": 0.2401433120284014,
+                "smooth_l1": 0.130600996720749,
+                "target_var": 0.47502246173243484
+              },
+              "dist_ge3": {
+                "cosine": 0.7832337136073236,
+                "count": 156392,
+                "frac": 0.12232766091916263,
+                "pred_to_target_var_ratio": 0.3323578986328273,
+                "pred_var": 0.16341295422563606,
+                "smooth_l1": 0.17603976790097642,
+                "target_var": 0.49167766103301397
+              },
+              "dist_ge4": {
+                "cosine": 0.6566105465472036,
+                "count": 55536,
+                "frac": 0.04343949164155849,
+                "pred_to_target_var_ratio": 1.6948763743656543e-16,
+                "pred_var": 8.734223583721581e-17,
+                "smooth_l1": 0.2585587195061454,
+                "target_var": 0.5153310126817102
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.8660803789860595,
+                "count": 1222932,
+                "frac": 0.9565605083584415,
+                "pred_to_target_var_ratio": 0.5368438961775636,
+                "pred_var": 0.2486775420521012,
+                "smooth_l1": 0.1202773683449052,
+                "target_var": 0.4632213271357564
+              },
+              "unreachable": {
+                "cosine": 0.6566105465472036,
+                "count": 55536,
+                "frac": 0.04343949164155849,
+                "pred_to_target_var_ratio": 1.6948763743656543e-16,
+                "pred_var": 8.734223583721581e-17,
+                "smooth_l1": 0.2585587195061454,
+                "target_var": 0.5153310126817102
+              }
+            }
+          },
+          "macro_all_smooth_l1": 0.16428253373666685,
+          "macro_reachable_smooth_l1": 0.15963751946268814,
+          "macro_unreachable_smooth_l1": 0.26656827616948847,
+          "masked_fraction": 0.6,
+          "masked_tokens": 1278468,
+          "valid_tokens": 2130780
+        },
+        "J3": {
+          "depths": {
+            "12": {
+              "all": {
+                "cosine": -0.05520432543360209,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.15573404720374603,
+                "pred_var": 0.14082259847496065,
+                "smooth_l1": 0.5278887812218861,
+                "target_var": 0.9042505540918947
+              },
+              "dist_1": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_2": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_3": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_ge3": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_ge4": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_inf": {
+                "cosine": -0.05520432543360209,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.15573404720374603,
+                "pred_var": 0.14082259847496065,
+                "smooth_l1": 0.5278887812218861,
+                "target_var": 0.9042505540918947
+              },
+              "reachable": {
+                "cosine": -0.05520432543360209,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.15573404720374603,
+                "pred_var": 0.14082259847496065,
+                "smooth_l1": 0.5278887812218861,
+                "target_var": 0.9042505540918947
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            },
+            "3": {
+              "all": {
+                "cosine": 0.5813938514933427,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.04276278512130685,
+                "pred_var": 0.009207540732722742,
+                "smooth_l1": 0.285970361954077,
+                "target_var": 0.21531667562352064
+              },
+              "dist_1": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_2": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_3": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_ge3": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_ge4": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_inf": {
+                "cosine": 0.5813938514933427,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.04276278512130685,
+                "pred_var": 0.009207540732722742,
+                "smooth_l1": 0.285970361954077,
+                "target_var": 0.21531667562352064
+              },
+              "reachable": {
+                "cosine": 0.5813938514933427,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.04276278512130685,
+                "pred_var": 0.009207540732722742,
+                "smooth_l1": 0.285970361954077,
+                "target_var": 0.21531667562352064
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            },
+            "7": {
+              "all": {
+                "cosine": 0.0033243579720712104,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.10161010746138363,
+                "pred_var": 0.04710124285120775,
+                "smooth_l1": 0.4604006041776135,
+                "target_var": 0.46354879478016814
+              },
+              "dist_1": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_2": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_3": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_ge3": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_ge4": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "dist_inf": {
+                "cosine": 0.0033243579720712104,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.10161010746138363,
+                "pred_var": 0.04710124285120775,
+                "smooth_l1": 0.4604006041776135,
+                "target_var": 0.46354879478016814
+              },
+              "reachable": {
+                "cosine": 0.0033243579720712104,
+                "count": 724260,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.10161010746138363,
+                "pred_var": 0.04710124285120775,
+                "smooth_l1": 0.4604006041776135,
+                "target_var": 0.46354879478016814
+              },
+              "unreachable": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              }
+            }
+          },
+          "macro_all_smooth_l1": 0.4247532491178589,
+          "macro_reachable_smooth_l1": 0.4247532491178589,
+          "macro_unreachable_smooth_l1": null,
+          "masked_fraction": 0.3399036972376313,
+          "masked_tokens": 724260,
+          "valid_tokens": 2130780
+        },
+        "J4": {
+          "depths": {
+            "12": {
+              "all": {
+                "cosine": 0.7257609383975472,
+                "count": 426156,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.4735688488663409,
+                "pred_var": 0.42601385876068487,
+                "smooth_l1": 0.21258262663175853,
+                "target_var": 0.8995816759917884
+              },
+              "dist_1": {
+                "cosine": 0.762744153028166,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.5267648787065924,
+                "pred_var": 0.47363261891636643,
+                "smooth_l1": 0.192847285132113,
+                "target_var": 0.8991347716258423
+              },
+              "dist_2": {
+                "cosine": 0.7435624150343043,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.4928182158432021,
+                "pred_var": 0.4427511622362804,
+                "smooth_l1": 0.2054710812560288,
+                "target_var": 0.898406649759774
+              },
+              "dist_3": {
+                "cosine": 0.722362995732235,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.45135947116183994,
+                "pred_var": 0.4052475423952106,
+                "smooth_l1": 0.2191496933017503,
+                "target_var": 0.8978376843451782
+              },
+              "dist_ge3": {
+                "cosine": 0.6763848241655259,
+                "count": 152060,
+                "frac": 0.35681769117412404,
+                "pred_to_target_var_ratio": 0.407883082386139,
+                "pred_var": 0.3674340217896075,
+                "smooth_l1": 0.23677908047733848,
+                "target_var": 0.9008317276610193
+              },
+              "dist_ge4": {
+                "cosine": 0.2566395557120486,
+                "count": 15012,
+                "frac": 0.03522653676118605,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.39772181215284347,
+                "target_var": 0.8925968464567143
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.7428898493189102,
+                "count": 411144,
+                "frac": 0.964773463238814,
+                "pred_to_target_var_ratio": 0.4904172493731856,
+                "pred_var": 0.4406439649657116,
+                "smooth_l1": 0.2058226850695352,
+                "target_var": 0.8985082917228331
+              },
+              "unreachable": {
+                "cosine": 0.2566395557120486,
+                "count": 15012,
+                "frac": 0.03522653676118605,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.39772181215284347,
+                "target_var": 0.8925968464567143
+              }
+            },
+            "3": {
+              "all": {
+                "cosine": 0.9626023175788258,
+                "count": 426156,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.6256886312229807,
+                "pred_var": 0.12432830510355984,
+                "smooth_l1": 0.03581484733129741,
+                "target_var": 0.1987063515291077
+              },
+              "dist_1": {
+                "cosine": 0.9740609115619291,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.7140109454696877,
+                "pred_var": 0.1417353138045367,
+                "smooth_l1": 0.025389052915282366,
+                "target_var": 0.1985057998113754
+              },
+              "dist_2": {
+                "cosine": 0.9693734109606984,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.663156032235847,
+                "pred_var": 0.12782033861082484,
+                "smooth_l1": 0.029967578257368344,
+                "target_var": 0.19274549638020394
+              },
+              "dist_3": {
+                "cosine": 0.9614299363106286,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.5903189680549358,
+                "pred_var": 0.11203672085102206,
+                "smooth_l1": 0.0376881085574924,
+                "target_var": 0.18979014213311843
+              },
+              "dist_ge3": {
+                "cosine": 0.9461723412430069,
+                "count": 152060,
+                "frac": 0.35681769117412404,
+                "pred_to_target_var_ratio": 0.5123405785841354,
+                "pred_var": 0.10446995261414269,
+                "smooth_l1": 0.05048136584219177,
+                "target_var": 0.2039072386240569
+              },
+              "dist_ge4": {
+                "cosine": 0.8068822705202537,
+                "count": 15012,
+                "frac": 0.03522653676118605,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.16727395353319166,
+                "target_var": 0.2393474194699434
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.9682880899519395,
+                "count": 411144,
+                "frac": 0.964773463238814,
+                "pred_to_target_var_ratio": 0.6574345517089132,
+                "pred_var": 0.12737193303809216,
+                "smooth_l1": 0.031014913358781548,
+                "target_var": 0.1937408563438077
+              },
+              "unreachable": {
+                "cosine": 0.8068822705202537,
+                "count": 15012,
+                "frac": 0.03522653676118605,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.16727395353319166,
+                "target_var": 0.2393474194699434
+              }
+            },
+            "7": {
+              "all": {
+                "cosine": 0.939440728549744,
+                "count": 426156,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.7394089325093984,
+                "pred_var": 0.324811244557961,
+                "smooth_l1": 0.05458825369934146,
+                "target_var": 0.43928498869444266
+              },
+              "dist_1": {
+                "cosine": 0.9553144232946063,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.7883911495681679,
+                "pred_var": 0.345851619324935,
+                "smooth_l1": 0.042173204526709564,
+                "target_var": 0.438680240784503
+              },
+              "dist_2": {
+                "cosine": 0.9522287408188425,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.7763168397068818,
+                "pred_var": 0.3350277823511571,
+                "smooth_l1": 0.04553233734476363,
+                "target_var": 0.4315606273305309
+              },
+              "dist_3": {
+                "cosine": 0.9469298584908934,
+                "count": 137048,
+                "frac": 0.321591154412938,
+                "pred_to_target_var_ratio": 0.7575002093511441,
+                "pred_var": 0.3242174197566319,
+                "smooth_l1": 0.05087193975182795,
+                "target_var": 0.4280096767687344
+              },
+              "dist_ge3": {
+                "cosine": 0.9136086272892318,
+                "count": 152060,
+                "frac": 0.35681769117412404,
+                "pred_to_target_var_ratio": 0.6626281917021194,
+                "pred_var": 0.2957832622807354,
+                "smooth_l1": 0.07393951644467105,
+                "target_var": 0.44637892861296047
+              },
+              "dist_ge4": {
+                "cosine": 0.60941145955611,
+                "count": 15012,
+                "frac": 0.03522653676118605,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.2845287276811594,
+                "target_var": 0.5126785348072799
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.9514910072378767,
+                "count": 411144,
+                "frac": 0.964773463238814,
+                "pred_to_target_var_ratio": 0.7743986506714977,
+                "pred_var": 0.3351638239090635,
+                "smooth_l1": 0.04619249374088217,
+                "target_var": 0.43280527880367015
+              },
+              "unreachable": {
+                "cosine": 0.60941145955611,
+                "count": 15012,
+                "frac": 0.03522653676118605,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.2845287276811594,
+                "target_var": 0.5126785348072799
+              }
+            }
+          },
+          "macro_all_smooth_l1": 0.10099524255413246,
+          "macro_reachable_smooth_l1": 0.09434336405639963,
+          "macro_unreachable_smooth_l1": 0.2831748311223982,
+          "masked_fraction": 0.2,
+          "masked_tokens": 426156,
+          "valid_tokens": 2130780
+        },
+        "M_train_span345": {
+          "depths": {
+            "12": {
+              "all": {
+                "cosine": 0.6409742220576543,
+                "count": 890114,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.3844534216006658,
+                "pred_var": 0.3467307375616314,
+                "smooth_l1": 0.25274120227673297,
+                "target_var": 0.9018797026646906
+              },
+              "dist_1": {
+                "cosine": 0.7019793708359998,
+                "count": 336248,
+                "frac": 0.37775835454784445,
+                "pred_to_target_var_ratio": 0.446951230021874,
+                "pred_var": 0.403041981442423,
+                "smooth_l1": 0.22776412453298298,
+                "target_var": 0.9017583001677788
+              },
+              "dist_2": {
+                "cosine": 0.6980136342523374,
+                "count": 296410,
+                "frac": 0.33300228959436656,
+                "pred_to_target_var_ratio": 0.4403190109555101,
+                "pred_var": 0.3969135015337737,
+                "smooth_l1": 0.23099622791708732,
+                "target_var": 0.901422586030195
+              },
+              "dist_3": {
+                "cosine": 0.678976779103436,
+                "count": 142093,
+                "frac": 0.1596346086006961,
+                "pred_to_target_var_ratio": 0.41379224934737346,
+                "pred_var": 0.3728098968361561,
+                "smooth_l1": 0.2421725062080588,
+                "target_var": 0.9009591103365178
+              },
+              "dist_ge3": {
+                "cosine": 0.4956293403454087,
+                "count": 257456,
+                "frac": 0.289239355857789,
+                "pred_to_target_var_ratio": 0.23446614566156632,
+                "pred_var": 0.21152801601987176,
+                "smooth_l1": 0.31039733138044445,
+                "target_var": 0.9021686922989557
+              },
+              "dist_ge4": {
+                "cosine": 0.2697996715452637,
+                "count": 115363,
+                "frac": 0.12960474725709292,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.39443008278578595,
+                "target_var": 0.9029524923787978
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.69624334267741,
+                "count": 774751,
+                "frac": 0.8703952527429071,
+                "pred_to_target_var_ratio": 0.4383888030568604,
+                "pred_var": 0.39521530267456995,
+                "smooth_l1": 0.2316432552805845,
+                "target_var": 0.9015177849405731
+              },
+              "unreachable": {
+                "cosine": 0.2697996715452637,
+                "count": 115363,
+                "frac": 0.12960474725709292,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.39443008278578595,
+                "target_var": 0.9029524923787978
+              }
+            },
+            "3": {
+              "all": {
+                "cosine": 0.9478006197296954,
+                "count": 890114,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.5577855283948197,
+                "pred_var": 0.11540761773615094,
+                "smooth_l1": 0.049120307005110525,
+                "target_var": 0.2069032125452733
+              },
+              "dist_1": {
+                "cosine": 0.9647990126887865,
+                "count": 336248,
+                "frac": 0.37775835454784445,
+                "pred_to_target_var_ratio": 0.6570515507440926,
+                "pred_var": 0.13378240255075188,
+                "smooth_l1": 0.03426360294775408,
+                "target_var": 0.2036102074475694
+              },
+              "dist_2": {
+                "cosine": 0.9630863655965212,
+                "count": 296410,
+                "frac": 0.33300228959436656,
+                "pred_to_target_var_ratio": 0.6287521754313167,
+                "pred_var": 0.12594514041203494,
+                "smooth_l1": 0.03593540991048221,
+                "target_var": 0.2003096694268104
+              },
+              "dist_3": {
+                "cosine": 0.9536283449188263,
+                "count": 142093,
+                "frac": 0.1596346086006961,
+                "pred_to_target_var_ratio": 0.5479891745607195,
+                "pred_var": 0.11311113131403644,
+                "smooth_l1": 0.044799768796466126,
+                "target_var": 0.20641125147172637
+              },
+              "dist_ge3": {
+                "cosine": 0.9080015018561045,
+                "count": 257456,
+                "frac": 0.289239355857789,
+                "pred_to_target_var_ratio": 0.3323252257904341,
+                "pred_var": 0.07240947832108507,
+                "smooth_l1": 0.0837035840054105,
+                "target_var": 0.21788739674774746
+              },
+              "dist_ge4": {
+                "cosine": 0.8518027626542133,
+                "count": 115363,
+                "frac": 0.12960474725709292,
+                "pred_to_target_var_ratio": 1.4616589650264404e-15,
+                "pred_var": 3.3637394377438986e-16,
+                "smooth_l1": 0.13162154580518753,
+                "target_var": 0.2301316188132196
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.9620950260885484,
+                "count": 774751,
+                "frac": 0.8703952527429071,
+                "pred_to_target_var_ratio": 0.6261784227401486,
+                "pred_var": 0.12705009074909088,
+                "smooth_l1": 0.03683559840988195,
+                "target_var": 0.20289758659061
+              },
+              "unreachable": {
+                "cosine": 0.8518027626542133,
+                "count": 115363,
+                "frac": 0.12960474725709292,
+                "pred_to_target_var_ratio": 1.4616589650264404e-15,
+                "pred_var": 3.3637394377438986e-16,
+                "smooth_l1": 0.13162154580518753,
+                "target_var": 0.2301316188132196
+              }
+            },
+            "7": {
+              "all": {
+                "cosine": 0.8982858489818878,
+                "count": 890114,
+                "frac": 1.0,
+                "pred_to_target_var_ratio": 0.6134351524281921,
+                "pred_var": 0.27709263300388187,
+                "smooth_l1": 0.08851944810683814,
+                "target_var": 0.4517064793353491
+              },
+              "dist_1": {
+                "cosine": 0.9291333071053466,
+                "count": 336248,
+                "frac": 0.37775835454784445,
+                "pred_to_target_var_ratio": 0.7027762549298384,
+                "pred_var": 0.31514227537447737,
+                "smooth_l1": 0.06575029253905945,
+                "target_var": 0.4484247627375224
+              },
+              "dist_2": {
+                "cosine": 0.931781498149783,
+                "count": 296410,
+                "frac": 0.33300228959436656,
+                "pred_to_target_var_ratio": 0.7077603794666965,
+                "pred_var": 0.3144421361907353,
+                "smooth_l1": 0.06385610615716769,
+                "target_var": 0.4442776754862573
+              },
+              "dist_3": {
+                "cosine": 0.9240413875523054,
+                "count": 142093,
+                "frac": 0.1596346086006961,
+                "pred_to_target_var_ratio": 0.6768983890004948,
+                "pred_var": 0.30409249744516026,
+                "smooth_l1": 0.07075628028417154,
+                "target_var": 0.4492439373274058
+              },
+              "dist_ge3": {
+                "cosine": 0.8194341540121765,
+                "count": 257456,
+                "frac": 0.289239355857789,
+                "pred_to_target_var_ratio": 0.3834940960906197,
+                "pred_var": 0.17783792590813519,
+                "smooth_l1": 0.14665187834977056,
+                "target_var": 0.46373054427964927
+              },
+              "dist_ge4": {
+                "cosine": 0.6905890779637509,
+                "count": 115363,
+                "frac": 0.12960474725709292,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.24013274649821023,
+                "target_var": 0.47982121640288183
+              },
+              "dist_inf": {
+                "cosine": null,
+                "count": 0,
+                "frac": 0.0,
+                "pred_to_target_var_ratio": null,
+                "pred_var": null,
+                "smooth_l1": null,
+                "target_var": null
+              },
+              "reachable": {
+                "cosine": 0.9292125866333663,
+                "count": 774751,
+                "frac": 0.8703952527429071,
+                "pred_to_target_var_ratio": 0.6999705122278006,
+                "pred_var": 0.3129032511557693,
+                "smooth_l1": 0.06594372346205572,
+                "target_var": 0.4470234755459771
+              },
+              "unreachable": {
+                "cosine": 0.6905890779637509,
+                "count": 115363,
+                "frac": 0.12960474725709292,
+                "pred_to_target_var_ratio": 0.0,
+                "pred_var": 0.0,
+                "smooth_l1": 0.24013274649821023,
+                "target_var": 0.47982121640288183
+              }
+            }
+          },
+          "macro_all_smooth_l1": 0.1301269857962272,
+          "macro_reachable_smooth_l1": 0.11147419238417405,
+          "macro_unreachable_smooth_l1": 0.25539479169639456,
+          "masked_fraction": 0.4177409211650194,
+          "masked_tokens": 890114,
+          "valid_tokens": 2130780
+        }
+      }
+    }
+  },
+  "batches_evaluated": 345,
+  "device": "musa:0",
+  "generated_utc": "2027-01-02T12:31:58.626359+00:00",
+  "panels": [
+    "J1",
+    "J2",
+    "J3",
+    "J4",
+    "M_train_span345"
+  ],
+  "schema": "neobrainbert-v0-3-context-reachability-diag/1",
+  "use_bf16": true
+}

@@ -1,0 +1,90 @@
+{
+  "corpus_dir": "/root/autodl-tmp/NeoBERT_data/eeg_ablation_5m_g2499/corpus",
+  "device": "musa:0",
+  "health_gate_passed": true,
+  "l1_dir": "/root/autodl-tmp/NeoBERT_archive/l1_5m_v0_3_A2_CNX_lr1e-3/CN5V3_A2_CNX_lr1e-3_FINAL",
+  "mean_j1_j4_smooth_l1": 0.20616545,
+  "model_type": "neobert_scout",
+  "panel_b_health": {
+    "all_finite": true,
+    "batches_evaluated": 345,
+    "channel_wise_variance": 1.16156426,
+    "global_mean_pairwise_cosine": 0.114079,
+    "global_repr_eff_rank": 135.885071,
+    "global_subsample_tokens": 4096,
+    "mean_pairwise_cosine": 0.1486403,
+    "online_target_cos": 0.83034037,
+    "repr_eff_rank": 126.03660802,
+    "repr_std_mean": 1.16034606,
+    "repr_std_min": 0.63428161,
+    "student_feature_norm": 17.78440582,
+    "teacher_feature_norm": 17.43751716,
+    "teacher_std_mean": 1.14762242,
+    "teacher_std_min": 0.63513909,
+    "temporal_centered_std": 0.73904276,
+    "temporal_variance": 0.59415245
+  },
+  "panels": {
+    "J1": {
+      "cosine_similarity": 0.83186199,
+      "mask_sha256": "713024a558bd0495aaff4b82b8dc952cca31036ddb8d12ce32838f6f2331225b",
+      "masked_tokens": 639234,
+      "per_depth_smooth_l1": {
+        "12": 0.26274917,
+        "3": 0.04944134,
+        "7": 0.09170177
+      },
+      "realized_mask_ratio": 0.3,
+      "smooth_l1": 0.13463076,
+      "target_rms": 0.8289825,
+      "valid_tokens": 2130780
+    },
+    "J2": {
+      "cosine_similarity": 0.78223857,
+      "mask_sha256": "537152bca453a40bca9939bf3b91ccba658ca3779dbec2002baca4509dbf7381",
+      "masked_tokens": 1278468,
+      "per_depth_smooth_l1": {
+        "12": 0.30511484,
+        "3": 0.06144853,
+        "7": 0.12628424
+      },
+      "realized_mask_ratio": 0.6,
+      "smooth_l1": 0.16428253,
+      "target_rms": 0.82886796,
+      "valid_tokens": 2130780
+    },
+    "J3": {
+      "cosine_similarity": 0.17650463,
+      "mask_sha256": "9bb90d231d7b0140b591daf8372af69ceed2285ab558902643ce94d82f83d0dc",
+      "masked_tokens": 724260,
+      "per_depth_smooth_l1": {
+        "12": 0.52788878,
+        "3": 0.28597036,
+        "7": 0.4604006
+      },
+      "realized_mask_ratio": 0.339904,
+      "smooth_l1": 0.42475325,
+      "target_rms": 0.8297611,
+      "valid_tokens": 2130780
+    },
+    "J4": {
+      "cosine_similarity": 0.87593466,
+      "mask_sha256": "3da2a54c813f79c853fb112f6857dfdeb03786dc2de644ccca28a5ac49dac59c",
+      "masked_tokens": 426156,
+      "per_depth_smooth_l1": {
+        "12": 0.21258263,
+        "3": 0.03581485,
+        "7": 0.05458825
+      },
+      "realized_mask_ratio": 0.2,
+      "smooth_l1": 0.10099524,
+      "target_rms": 0.8387624,
+      "valid_tokens": 2130780
+    }
+  },
+  "predictor_params": 149568,
+  "schema": "neobrainbert-5m-fixed-jepa-eval/1",
+  "strict_load_ok": true,
+  "student_params": 5390786,
+  "use_bf16": true
+}

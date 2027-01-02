@@ -1,0 +1,51 @@
+{
+  "arm": "A2_CNX_lr1e-3",
+  "budgets": {
+    "global_effective_target_token_draws": 417821265,
+    "global_valid_token_draws": 1000392810,
+    "gpu_hours": 5.2517,
+    "peak_temp_c": 62.0,
+    "peak_vram_max_mib": 7431,
+    "wall_seconds": 4726.5
+  },
+  "eval_exit_code": 0,
+  "exit_code": 0,
+  "fixed_jepa_val": {
+    "health_gate_passed": true,
+    "mean_j1_j4_smooth_l1": 0.20616545,
+    "panel_b_health": {
+      "all_finite": true,
+      "batches_evaluated": 345,
+      "channel_wise_variance": 1.16156426,
+      "global_mean_pairwise_cosine": 0.114079,
+      "global_repr_eff_rank": 135.885071,
+      "global_subsample_tokens": 4096,
+      "mean_pairwise_cosine": 0.1486403,
+      "online_target_cos": 0.83034037,
+      "repr_eff_rank": 126.03660802,
+      "repr_std_mean": 1.16034606,
+      "repr_std_min": 0.63428161,
+      "student_feature_norm": 17.78440582,
+      "teacher_feature_norm": 17.43751716,
+      "teacher_std_mean": 1.14762242,
+      "teacher_std_min": 0.63513909,
+      "temporal_centered_std": 0.73904276,
+      "temporal_variance": 0.59415245
+    },
+    "strict_load_ok": true
+  },
+  "l1_final_step": 5045,
+  "l1_final_valid_tokens": 1000392810,
+  "l2_committed_sha256": "fef562a53aa681416c43e798e71cfad499dc4255afe94e90391cd00bcdb84c00",
+  "l2_step": 5045,
+  "l2_valid_tokens": 1000392810,
+  "max_steps": 5045,
+  "pilot_only": false,
+  "published_data_exhausted": null,
+  "published_l2_final": true,
+  "reasons": [],
+  "recorded_utc": "2027-01-02T12:08:42.648973+00:00",
+  "schema": "neobrainbert-29m-v0-3-run-status/1",
+  "terminal_state": "COMPLETED",
+  "updated_utc": "2027-01-02T12:11:19.935740+00:00"
+}

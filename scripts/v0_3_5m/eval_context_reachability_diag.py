@@ -552,6 +552,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--corpus-dir", type=Path, required=True)
     parser.add_argument("--out-prefix", type=Path, required=True)
     parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--max-batches", type=int, default=0, help="0 = full validation loader")
     parser.add_argument("--empirical-batches", type=int, default=4)
@@ -562,13 +563,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     dev = _resolve_device(args.device)
     use_bf16 = (dev.type in ("musa", "cuda")) and (not args.no_bf16)
 
-    # Load deterministic validation batches once from first bundle's data config.
+    # Load deterministic validation batches identically to eval_fixed_jepa.py.
     first_tcfg = yaml.safe_load((bundles[0][1] / "training_config.yaml").read_text(encoding="utf-8"))
     dcfg_raw = dict(first_tcfg["data"])
     dcfg_raw["corpus_dir"] = str(args.corpus_dir)
+    dcfg_raw["val_batch_size"] = int(args.batch_size)
     dcfg_raw["num_workers"] = int(args.num_workers)
-    dcfg = EEGDataConfig(**{k: v for k, v in dcfg_raw.items() if k in EEGDataConfig.__dataclass_fields__})
-    loader = build_val_loader(dcfg)
+    dcfg_raw["verify_manifest"] = False
+    dcfg_raw["augment"] = None
+    dcfg_raw.pop("coord_jitter_std", None)
+    dcfg_raw.pop("channel_dropout", None)
+    dcfg_raw.pop("scale_jitter", None)
+    dcfg_raw.pop("sign_flip_prob", None)
+    dcfg = EEGDataConfig.from_mapping(dcfg_raw)
+    loader = build_val_loader(dcfg, args.corpus_dir, world_size=1, rank=0, seed=BASE_SEED)
+    if loader is None:
+        raise RuntimeError(f"no validation split found in {args.corpus_dir}")
     batches: List[dict] = []
     for batch in loader:
         batches.append({
