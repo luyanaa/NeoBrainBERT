@@ -1,0 +1,62 @@
+# ConvNeXt-5M architecture scout — preparation & acceptance spec (HOLD until user GO).
+# Inherits the completed Stage 2 / 2.5 A0_TS (seed 42, g2499) contract; no host paths
+# or automatic launch. Only the six temporal slots (t -> x) may change.
+reference:
+  arm: A0_TS
+  label: CN5_A0_TS_S42_000000M
+  source_archive: /root/autodl-tmp/NeoBERT_archive/ablation_5m_v1/stage2_5_lr_cross/seed_42/a0_ts/CN5_A0_TS_S42_000000M
+  sha256:
+    dataset_manifest.json: 74644140c38021368352a1077d97d152ec1c05794f5f7988a009be0998a6cb3b
+    training_config.yaml: f61da865bb833bf09e2f8a88417647788626ed17f7dc12b1dc8486dd918a273a
+    metrics.json: ecb9bd126bee2c737226db4176150b6fbbc86fe6fe08f1ca2b3aa5b910922ff5
+    model_config.yaml: 0616105a4be3d0a3d416f0558745e656d848b1174dae3cdb672d34c36f3ad99f
+    student.safetensors: a7df34cffcd1ef6286f054e624e37172bb24ef5a77a0892fb4217798440b2409
+    teacher_ema.safetensors: a7df34cffcd1ef6286f054e624e37172bb24ef5a77a0892fb4217798440b2409
+    predictor.safetensors: 1d8d7a980b1529478d93ca047b4ed2d2b702073d7b6b346277dfa205c3d29912
+arms:
+  A0_TS: {layout: tstststststs, role: reuse_completed_stage2_and_2_5, expected_params: 5376962}
+  A1_CONV: {layout: cscscscscscs, role: reuse_completed_stage2_and_2_5, temporal_conv_width: 384, expected_params: 5391938}
+  A2_CNX: {layout: xsxsxsxsxsxs, role: primary_5m_scout, convnext_hidden_size: 1152, expected_params: 5390786}
+  A3_CNXH: {layout: xsxstsxsxsts, role: hybrid_reachability_followup, convnext_hidden_size: 1152, expected_params: 5386178}
+temporal_conv_kernel: 7
+max_trunk_parameter_delta_fraction: 0.01
+profiles:
+  A2_CNX_lr1e-3: {arm: A2_CNX, lr: 0.001, role: matched_vs_A0_and_A1_at_1e-3}
+  A2_CNX_lr5e-4: {arm: A2_CNX, lr: 0.0005, role: mid_lr_stability_check}
+  A2_CNX_lr1p5e-4: {arm: A2_CNX, lr: 0.00015, role: matched_vs_A0_and_A1_at_1p5e-4}
+  A3_CNXH_lr1e-3: {arm: A3_CNXH, lr: 0.001, role: hybrid_100pct_reachability_at_1e-3}
+training:
+  trainer: {seed: 42, max_steps: 5045, gradient_accumulation_steps: 2, mixed_precision: bf16, grad_clip: 1.0, save_steps: 1000}
+  optimizer: {betas: [0.9, 0.95], eps: 1.0e-8, weight_decay: 0.05}
+  scheduler: {decay: cosine, warmup_steps: 252, decay_steps: 5045, final_ratio: 0.1}
+  objective: {depths: [3, 7, 12], sigreg_weight: 0.05, sigreg_temporally_centered: true, momentum: 0.996, final_momentum: 0.9999}
+  masking: {span_choices: [3, 4, 5], channel_consistent: true}
+  data: {data_seed: 42, augment_seed: 42, bucket_batch_sizes: {0: 32, 1: 24, 2: 16, 3: 8}}
+  stream: {growing: false, append_only: true, eof_policy: freeze_snapshot, sampling: {new_data_fraction: 1.0, historical_fraction: 0.0, max_window_exposure: 4}}
+  milestones: [0, 100000000, 250000000, 500000000, 750000000, 1000000000]
+  lr_scout: {max_steps: 505, warmup_steps: 25, decay_steps: 505, milestones: [0, 100000000]}
+  private_frozen_root: data/eeg_v0_3_5m_g2499
+pairing:
+  world_size: 4
+  generation: 2499
+  synthetic_panel: {batches: 32, batch_size: 8, times: 30, channels: 8}
+  x_residual: pw2_normal_0.02_zero_bias_no_depth_division_gamma_0.1
+baselines_completed_seed42:
+  A0_TS_lr1p5e-4: {source: stage2_main, val_l1: 0.26076, global_repr_eff_rank: 88.33, repr_eff_rank: 84.28, tok_s: 36674.85, peak_vram_mib: 7980, wall_s: 6993.88}
+  A0_TS_lr1e-3: {source: stage2_5_lr_cross, val_l1: 0.20816, global_repr_eff_rank: 153.55, repr_eff_rank: 147.16, tok_s: 39547.09, peak_vram_mib: 7964, wall_s: 6492.88}
+  A1_CONV_lr1p5e-4: {source: stage2_5_lr_cross, val_l1: 0.27583, global_repr_eff_rank: 91.21, repr_eff_rank: 87.23, tok_s: 46354.47, peak_vram_mib: 7670, wall_s: 5544.38}
+  A1_CONV_lr1e-3: {source: stage2_main, val_l1: 0.22442, global_repr_eff_rank: 147.23, repr_eff_rank: 137.66, tok_s: 45515.20, peak_vram_mib: 7690, wall_s: 5663.83}
+go_nogo_gate_to_29m:
+  engineering:
+    max_skipped_steps: 0
+    require_health_gate_passed: true
+    min_steady_tok_s: 39500.0
+    max_peak_vram_mib: 8192
+  representation_1b_seed42_lr1e-3:
+    max_val_l1_beat_a1: 0.2244
+    max_val_l1_near_a0: 0.2132
+    min_global_repr_eff_rank: 140.0
+    require_stem_pr_not_worse_than_a0: true
+  downstream_sanity:
+    benchmarks: [BNCI_B3_B0_B6, EEGMMIDB_P2_P3, Sleep_EDF_20]
+    rule: non_inferior_or_positive_vs_A0_TS_and_A1_CONV_before_8.75h_29m_run
